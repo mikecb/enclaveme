@@ -126,7 +126,7 @@ fn info(name: &KeyName, record: KeyRecord) -> KeyInfo {
 impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
     fn capabilities(&self) -> KeyCapabilities {
         let mut capabilities = KeyCapabilities::new(self.source.provider());
-        capabilities.persistent = true;
+        capabilities.persistent = self.store.persistent();
         capabilities.sealing = true;
         capabilities
     }

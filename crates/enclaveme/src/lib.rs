@@ -29,10 +29,17 @@
 //!
 //! # Status
 //!
-//! [`detect`] finds a TPM 2.0 on Linux, where keys reach
-//! [`Protection::HardwareSealed`], and returns [`Error::NoEnclave`]
-//! everywhere else for now. The other backend is the software one, behind the
-//! `software` cargo feature: it has no hardware protection and reports
+//! [`detect`] works on Linux and returns [`Error::NoEnclave`] everywhere else
+//! for now. It finds:
+//!
+//! - an AMD SEV-SNP or Intel TDX confidential VM the process runs in. Keys
+//!   are then held in the VM's protected memory ([`Protection::TeeMemory`])
+//!   and last as long as the process, and results can be attested
+//!   ([`Enclave::at_least`]);
+//! - otherwise a TPM 2.0, where keys reach [`Protection::HardwareSealed`].
+//!
+//! The other backend is the software one, behind the `software` cargo
+//! feature: it has no hardware protection and reports
 //! [`Protection::Software`] on every key. It is never chosen automatically;
 //! code that wants it as a fallback says so:
 //!
@@ -46,23 +53,27 @@
 mod config;
 mod enclave;
 mod keys;
+mod place;
 #[cfg(feature = "software")]
 mod software;
 mod store;
+mod tee;
 
 pub use enclaveme_core::{
-    Algorithm, AttestationEvidence, ComputeEnclave, Error, EvidenceKind, KemAlgorithm,
-    KeyCapabilities, KeyEnclave, KeyInfo, KeyName, KeyPolicy, KeyStore, Protection, Provider,
-    Result, SharedSecret, SigAlgorithm, TeeKind,
+    Algorithm, Attestation, AttestationEvidence, Axis, ComputeEnclave, Error, EvidenceKind,
+    KemAlgorithm, KeyCapabilities, KeyEnclave, KeyInfo, KeyName, KeyPolicy, KeyStore, Level,
+    Levels, Protection, Provider, Result, SharedSecret, SigAlgorithm, TeeKind,
 };
 pub use zeroize::Zeroizing;
 
 pub use config::Config;
 pub use enclave::{Enclave, KemKeyBuilder, SigningKeyBuilder};
 pub use keys::{EncapsulationKey, KemKey, SigningKey, VerifyingKey};
+pub use place::{Attested, Place};
 #[cfg(feature = "software")]
 pub use software::{SoftwareEnclave, SoftwareSeeds};
 pub use store::{FileStore, MemoryStore};
+pub use tee::{TeeMemoryEnclave, TeeMemorySeeds};
 
 /// Finds the best enclave available to this process.
 ///

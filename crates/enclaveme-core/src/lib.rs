@@ -24,6 +24,7 @@ mod error;
 #[cfg(feature = "soft")]
 mod hybrid;
 mod key;
+mod level;
 mod name;
 mod protection;
 pub mod record;
@@ -35,10 +36,12 @@ mod store;
 
 pub use algorithm::{Algorithm, KemAlgorithm, SigAlgorithm};
 pub use compute::{
-    AttestationEvidence, ComputeEnclave, Endorsements, EvidenceKind, ReferenceValues, TeeKind,
+    Attestation, AttestationEvidence, ComputeEnclave, DIGEST_LEN, Endorsements, EvidenceKind,
+    ReferenceValues, TeeKind, digest,
 };
 pub use error::{Error, Result};
 pub use key::{KeyCapabilities, KeyEnclave, KeyInfo, KeyPolicy, Provider, SharedSecret};
+pub use level::{Axis, Level, Levels};
 pub use name::KeyName;
 pub use protection::Protection;
 pub use store::KeyStore;

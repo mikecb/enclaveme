@@ -53,13 +53,27 @@ impl Config {
     /// Finds the best enclave available to this process.
     ///
     /// Fails with [`Error::NoEnclave`] if there is none. It never falls back
-    /// to software.
+    /// to software. Today it looks, on Linux, for:
     ///
-    /// Today that means a TPM 2.0 on Linux; other backends add their probes
-    /// here as they land.
+    /// 1. A confidential VM the process runs in (SEV-SNP or TDX). Keys are
+    ///    then held in the VM's protected memory and are **not stored**:
+    ///    they last as long as the process, and the store settings here are
+    ///    not used. A TPM is deliberately not used for keys there, because a
+    ///    confidential VM's TPM is usually run by the host the VM is
+    ///    protected from.
+    /// 2. Otherwise a TPM 2.0, with key records in the store.
+    ///
+    /// Other backends add their probes here as they land.
     pub fn detect(self) -> Result<Enclave> {
         #[cfg(target_os = "linux")]
         {
+            if let Some(vm) = enclaveme_cvm::Cvm::detect() {
+                let keys = crate::TeeMemoryEnclave::new(
+                    crate::TeeMemorySeeds,
+                    Arc::new(crate::MemoryStore::new()),
+                );
+                return Ok(Enclave::from_parts(Arc::new(keys), Some(Arc::new(vm))));
+            }
             let seeds = enclaveme_tpm::TpmSeeds::open()?;
             let keys = enclaveme_tpm::TpmEnclave::new(seeds, self.key_store()?);
             Ok(Enclave::from_parts(Arc::new(keys), None))

@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use core::fmt;
 
-use crate::Protection;
+use crate::{Axis, Level, Protection};
 
 /// Result alias used throughout EnclaveMe.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -40,6 +40,15 @@ pub enum Error {
         required: Protection,
         /// The best this provider offers for that algorithm.
         available: Protection,
+    },
+    /// This process is not running in a place as good as the caller required.
+    LevelUnavailable {
+        /// Which requirement was not met.
+        axis: Axis,
+        /// What the caller asked for.
+        required: Level,
+        /// What this place offers.
+        available: Level,
     },
     /// A key name is empty, too long, or contains characters that are not allowed.
     InvalidName,
@@ -88,6 +97,14 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "required protection {required:?} is not available (best available: {available:?})"
+            ),
+            Error::LevelUnavailable {
+                axis,
+                required,
+                available,
+            } => write!(
+                f,
+                "required {axis:?} level {required:?} is not available here (this place: {available:?})"
             ),
             Error::InvalidName => f.write_str("invalid key name"),
             Error::InvalidInput(what) => write!(f, "invalid input: {what}"),

@@ -237,6 +237,7 @@ name = "enclaveme"
 version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
+ "enclaveme-cvm",
  "enclaveme-tpm",
  "sha2",
  "tempfile",
@@ -277,6 +278,11 @@ dependencies = [
 [[package]]
 name = "enclaveme-cvm"
 version = "0.1.0-dev"
+dependencies = [
+ "enclaveme-core",
+ "tempfile",
+ "zeroize",
+]
 
 [[package]]
 name = "enclaveme-ffi"
