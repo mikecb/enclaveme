@@ -491,6 +491,21 @@ mod tests {
     }
 
     #[test]
+    fn a_real_report_is_refused_under_another_root() {
+        // AMD's intermediates are at hand, but its roots are not trusted.
+        let (_, intermediates) = snp::amd();
+        assert!(matches!(
+            snp::verify(
+                &real_evidence(),
+                &Cert::from_pem(TEST_ROOT),
+                &intermediates,
+                test_time()
+            ),
+            Err(Rejection::Untrusted(_))
+        ));
+    }
+
+    #[test]
     fn a_real_report_is_not_about_our_attestation() {
         // Genuine evidence attached to an attestation it was not made for.
         let mut attestation = Attestation::new(b"label", digest(b"in"), digest(b"out"), b"nonce");
