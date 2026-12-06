@@ -29,10 +29,10 @@ function and arithmetic in a prime field and nothing else, so nothing it
 publishes about a secret can be undone by a quantum computer.
 
 [SPEC.md](SPEC.md) is the specification: what is computed, why it holds, what
-it does not give, and **what has not been checked yet**. In particular, it has
-not been compared line by line with the paper the construction comes from.
-`reference/sharing_v1.py` is a second implementation, written from the
-specification, that the Rust code is tested against.
+it does not give, and how it differs from the paper the construction comes
+from (Π_LA, IACR ePrint 2023/1669). `reference/sharing_v1.py` is a second
+implementation, written from the specification, that the Rust code is tested
+against.
 
 ## Releasing a share to an attested enclave
 

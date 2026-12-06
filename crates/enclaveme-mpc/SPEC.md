@@ -199,7 +199,8 @@ output cannot be predicted. SHA-512 keeps a wide margin on all three (the
 best known quantum collision search on a 512-bit hash takes about 2^170
 operations, and finding a 32-byte salt takes about 2^128). The field
 arithmetic involves no hardness assumption at all. What is *not* given here
-is a formal proof in the quantum random-oracle model.
+is a formal proof in the quantum random-oracle model; 1.10 says what the
+paper offers on that.
 
 ### 1.9 What it does not give
 
@@ -217,27 +218,96 @@ is a formal proof in the quantum random-oracle model.
 
 ### 1.10 Where it comes from, and what has been checked
 
-The construction is not new. Committing to each share together with a share
-of a random mask, deriving a challenge from the commitments, and publishing
-the masked polynomial goes back to Gennaro, Rabin and Rabin (*Simplified VSS
-and fast-track multiparty computations*, PODC 1998). The hash-based form
-with a single field-sized challenge is, as far as we can tell, the scheme
-called Π_LA in Karim Baghery's *Π: A Unified Framework for Computational
-Verifiable Secret Sharing* (IACR ePrint 2023/1669), which builds on Atapoor,
+The construction is published work. It is the scheme **Π_LA** of Karim
+Baghery, *Π: A Unified Framework for Computational Verifiable Secret
+Sharing* (IACR ePrint 2023/1669, version of 26 February 2025), in the form
+that adds a random value to each commitment: Figure 2 of the paper with the
+changes of Figure 5. The paper presents it as a stronger version of the
+simple scheme of Gennaro, Rabin and Rabin (*Simplified VSS and fast-track
+multiparty computations*, PODC 1998) and as an improvement on Atapoor,
 Baghery, Cozzo and Pedersen, *VSS from Distributed ZK Proofs and
-Applications* (Asiacrypt 2023).
+Applications* (Asiacrypt 2023, ePrint 2023/992).
 
-**Status of that claim:** this section was written from the papers'
-abstracts and from memory of the construction. The full text of ePrint
-2023/1669 could not be fetched while writing it, so the scheme above has
-**not been compared line by line with the paper**, and the argument in 1.8
-is our own, not the paper's proof. The header, the labels, the field and the
-encodings are ours. Comparing this section with the paper is an open item
-(DESIGN.md, section 15), and it is in scope for the external review.
+This section has been **compared with the paper line by line**. The core is
+the same:
+
+| | Paper (Figures 2 and 5) | Here |
+|---|---|---|
+| Polynomials | *f* with *f*(0) the secret, and a random *r* of the same degree | the same (1.3, steps 1 and 2) |
+| Commitments | c_i = H(f_i, r_i, γ_i) | the same, with a label, `header` and *i* hashed in front |
+| Challenge | d = H(c_1, …, c_n) | the same, with a label and `header` hashed in front |
+| Response | *z* = *r* + d·*f*, published with the commitments | the same |
+| Share check | *z* has the right degree, and c_i = H(f_i, *z*(i) − d·f_i, γ_i) | the same; the degree is fixed by the encoding (1.6) |
+| Reconstruction | each share is checked the same way, then enough of them are interpolated | the same (1.5) |
+
+The paper counts differently: its *t* is the polynomial's degree, so *t* + 1
+shares are needed. Here *t* is the number of shares needed and the degree is
+*t* − 1.
+
+The differences:
+
+1. **No complaint round, and no honest-majority requirement.** The paper
+   works with *n* ≥ 2*t* + 1 in its numbering (more than half the parties
+   honest) and lets a party that rejects its share complain in public; the
+   dealer then publishes that share, and is disqualified if too many
+   complain. That gives a guarantee this section does not: that the honest
+   parties can always finish. Here any 2 ≤ *t* ≤ *n* is allowed and a
+   dealing that anyone rejects is thrown away (1.7). What is kept is that
+   the dealing fixes one secret; what is given up is the promise that a
+   dealing completes, as 1.9 says. The paper's theorem is stated for its
+   setting, so for ours the argument is the one in 1.8, which does not
+   count honest parties.
+2. **More is hashed.** The label, the version, *t*, *n*, the context and
+   the party's number go into the hashes. These are additions; they tie a
+   commitment to one dealing and one party and take nothing away.
+3. **Shares go to a combiner, not to everyone.** The paper has parties
+   publish their shares to reconstruct. Here they are released to one
+   attested enclave (section 2), which runs the paper's check.
+4. **A range check on the result** (1.5, step 3), because a secret here is
+   32 bytes and not any field element.
+5. **Parameters.** The paper allows a ring or a field and says a field of
+   cryptographic size needs one round, with an error below 2^-λ; its
+   measurements use a 256-bit field and SHA-256. Here the field has 384
+   bits and the hash is SHA-512.
+
+What the papers prove, and what they leave:
+
+- The Π paper's Theorem 3.1 shows, in the random-oracle model with a hiding
+  and binding commitment, that reconstruction gives one secret and that
+  fewer than the threshold learn nothing. The argument in 1.8 reaches the
+  same two conclusions by a slightly different route and is ours.
+- For a quantum attacker, the Π paper requires the commitment hash to be
+  quantum-secure and the challenge hash to be a quantum random oracle, and
+  says its proof "can be adapted" along the lines of the 2023 paper's. It
+  does not write that proof out.
+- The 2023 paper does prove security in the quantum random-oracle model
+  (its Theorem 1 and Lemmas 2 and 3), and that proof has been read. It is
+  for that paper's own scheme, which commits to each share and to each mask
+  value **separately**; Π_LA, and so this section, commits to both in
+  **one** hash. The proof needs the commitment to be *collapsing* (a
+  property a random oracle has, and which SHA-512 is assumed to have) and
+  hiding against a quantum attacker, with a random value of λ bits and an
+  output of 2λ bits; the 32-byte salt and 64-byte commitment here are that
+  shape for λ = 256. It rests on two lemmas from a further paper that has
+  not been read.
+- Its soundness statement is for any set of more than (its) *t* parties
+  whose checks pass, whatever *n* is. Honest majority enters only so that
+  such a set of honest parties is sure to exist. That is the same split as
+  in difference 1: uniqueness does not need an honest majority, completing
+  does.
+
+So the gap that remains is narrow and specific: **nobody has written out
+the quantum random-oracle proof for the one-commitment form used here**; the
+Π paper asserts it follows from the two-commitment proof. That, the
+additions listed above, and the argument in 1.8 are in scope for the
+external review.
 
 `reference/sharing_v1.py` is a second implementation of this section,
 written from this text and independent of the Rust code. The test vector in
-1.12 comes from it, and the Rust tests must reproduce it byte for byte.
+1.12 comes from it, and the Rust tests must reproduce it byte for byte. The
+paper points to its author's own prototype and to a Rust implementation by
+Dock Network; this code has not been compared with either, and with
+different hashing and encodings would not produce the same bytes.
 
 ### 1.11 Versions and moving to another scheme
 

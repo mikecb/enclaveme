@@ -1393,11 +1393,15 @@ as a prime field because a constant-time implementation is already a
 dependency; no curve point is computed. Secrets are 32 bytes, which is what
 every key in `enclaveme` is derived from.
 
-The construction is published work, not ours: it goes back to Gennaro,
-Rabin and Rabin (1998), and in this hash-based form it is, as far as we can
-tell, the scheme Π_LA of Baghery's Π framework (IACR ePrint 2023/1669). The
-specification was written without access to the paper's full text and has
-not yet been compared with it line by line (section 15).
+The construction is published work, not ours: it is the scheme Π_LA of
+Baghery's Π framework (IACR ePrint 2023/1669), which builds on Gennaro,
+Rabin and Rabin (1998). The specification has been compared with the paper
+line by line; the core is identical and the differences are listed there
+(SPEC 1.10). The one that matters: the paper assumes that more than half the
+parties are honest and settles disputes with a public complaint round, which
+guarantees that a dealing completes. We allow any threshold and redo a
+dealing that anyone rejects, which keeps the guarantee that a dealing fixes
+one secret and gives up the guarantee that it completes.
 
 ### 7.9 Releasing a share to an attested enclave
 
@@ -1788,16 +1792,13 @@ PQ Threshold mode.
 
 ## 15. Open questions
 
-1. **Does the secret-sharing specification match the published scheme?**
-   The scheme in 7.8 was specified from the idea and from the papers'
-   abstracts, with its own argument for why it holds, because the full
-   text of ePrint 2023/1669 could not be fetched at the time. It should be
-   compared with the paper line by line, and any difference either removed
-   or justified in the specification. This does not block building on it,
-   since the version field lets a corrected scheme replace it, but nothing
-   should be described as following the paper until it is done.
+None at present.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA
 candidate's cost at ML-DSA-87; audit status of the FROST crates; the draft
 status of the hybrid KEM constructions; the cloud key-release services).
+For the secret sharing of 7.8, the proof of security against a quantum
+attacker exists for a close relative of the scheme (two commitments per
+party where ours has one) and is asserted, not written out, for ours (SPEC
+1.10); this is for the external review.
