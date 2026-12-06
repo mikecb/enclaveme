@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 5** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 6** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -640,6 +640,44 @@ nothing in the `Scheme` trait depends on it.
   need confirming on real hardware.
 - Blobs are not portable across machines by design.
 
+### 8.1 TPM: keeping everything symmetric
+
+A TPM has more to offer here than the Secure Enclave, because it exposes
+symmetric primitives directly. Proposed for `enclaveme-tpm` (details to be
+confirmed against the TPM 2.0 specification and real devices):
+
+- **Sealing is already symmetric.** A sealed object's private part is
+  encrypted and integrity-protected with keys derived from the parent
+  storage key's internal seed, not with the parent's RSA/ECC key. The
+  asymmetric half of a storage key is used only for import/duplication and
+  for salted sessions, so `enclaveme-tpm` uses neither for sealing.
+- **Ask for 256-bit strength.** Default storage-key templates use AES-128
+  and SHA-256. The backend creates its storage key with AES-256 (and
+  SHA-384 where offered) when the TPM supports it, and reports when it had to
+  settle for less.
+- **Hardware-held HMAC key as a key-derivation root (proposed default).**
+  Create a non-exportable HMAC key in the TPM and derive each PQC key's seed
+  as `HMAC_tpm(key, name)`. The seed is recomputed on demand, so no private
+  key material is stored on disk at all, and every use requires the TPM.
+  Trade-offs: keys cannot be backed up or migrated, and are lost if the TPM
+  is cleared; rotation means a new name or derivation counter. The seed is
+  still in process memory during use, so the mode remains HardwareSealed.
+- **Policy gating is hash-based.** PCR policy (boot state), auth values and
+  dictionary-attack lockout do not depend on elliptic curves and keep working
+  after a break. These can gate both sealing and the HMAC key.
+- **Sessions.** Salted sessions establish their key with ECDH or RSA against
+  a TPM key. For a discrete TPM, someone recording the bus could decrypt
+  those exchanges after a break. Where that matters, sessions are bound to a
+  high-entropy auth value instead, which keeps parameter encryption
+  symmetric. Not relevant to firmware TPMs and vTPMs in the same way.
+- **Native PQC.** TCG is reported to have added ML-KEM and ML-DSA to the TPM
+  2.0 library specification. Where a TPM implements them, keys become
+  HardwareNative and none of the above is needed for those keys. Until
+  hardware ships, this is the exception.
+
+TPM quotes and EK/AK certificates are classical signatures and are forgeable
+after a break, like all other attestation (10.1).
+
 ## 9. Error model
 
 One `enclaveme_core::Error`, `#[non_exhaustive]`, with variants callers can
@@ -794,4 +832,7 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
 7. External cryptographic review for Track B: who, and what budget?
-8. Claims in 6.4 still need primary sources.
+8. TPM default: derive PQC key seeds from a hardware-held HMAC key (nothing
+   on disk, no backup or migration), or seal randomly generated keys (blob on
+   disk, same limits on migration)? (8.1)
+9. Claims in 6.4 still need primary sources.
