@@ -1,7 +1,7 @@
 # EnclaveMe Design
 
-Status: **draft 3** — derived from the "EnclaveMe Architecture & Post-Quantum
-Design Plan" doc, with three rounds of decisions recorded in
+Status: **draft 4** — derived from the "EnclaveMe Architecture & Post-Quantum
+Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
 
@@ -436,8 +436,8 @@ This is the main constraint on the design, and it conflicts with
 
 | Operation | State of the art | In `enclaveme-mpc` |
 |---|---|---|
-| Threshold Schnorr / EdDSA | Mature (FROST) | Yes — **Threshold** mode |
-| Threshold ECDSA (P-256, secp256k1) | Mature (CGGMP-family, 2PC) | Yes — **Threshold** mode |
+| Threshold Schnorr / EdDSA | Mature (FROST) | Yes — **Threshold** mode, via the `frost-*` crates |
+| Threshold ECDSA (P-256, secp256k1) | Mature (CGGMP-family, 2PC) | Not planned for now |
 | Threshold classical decryption (e.g. TDH2) | Mature | Later, if needed |
 | Threshold ML-DSA | Research: papers in 2026 (up to ~6 parties, or honest-majority at scale); no production library or NIST profile found | Research track (7.6) |
 | Threshold ML-KEM decapsulation | Possible with generic MPC; no practical library found | Research track (7.6) |
@@ -564,7 +564,7 @@ written survey before any implementation:
 
 | Area | Question to answer | Starting points |
 |---|---|---|
-| Threshold ML-DSA | Which scheme gives signatures that verify with an *unmodified* FIPS 204 verifier, for which *t*, *n* and corruption model, at what round and abort cost? | 2026 literature: Celi et al. (USENIX Security '26, small groups), Quorus 2.0 (honest majority, any *n*), masked-Lagrange reconstruction |
+| Threshold ML-DSA | Which scheme gives signatures that verify with an *unmodified* FIPS 204 verifier, with dishonest-majority security for *n* ≤ 5, at what round and abort cost? | 2026 literature: Celi et al. (USENIX Security '26, small groups), Quorus 2.0 (honest majority, any *n*), masked-Lagrange reconstruction |
 | Threshold ML-KEM decapsulation | Is decapsulation under generic MPC practical, including the re-encryption check? Or is a hybrid with a threshold-friendly KEM the better answer? | Generic secret-sharing MPC over the decapsulation circuit |
 | Lattice DKG | Dealerless generation of ML-DSA / ML-KEM keys whose public key is standard-format | Follows from the scheme chosen above |
 | PQ building blocks | PQ replacements for what cb-mpc gets from classical assumptions: base oblivious transfer, commitments, zero-knowledge proofs. Paillier-based techniques do not carry over. | Hash-based commitments; OT extension is symmetric-key and needs only PQ base OTs; lattice or hash-based proofs |
@@ -585,12 +585,21 @@ Rules for Track B code:
 - Nothing from Track B is described as production-ready before an external
   cryptographic review. Budget and reviewer are **OPEN**.
 
-Classical threshold signing (Schnorr/EdDSA, ECDSA) is needed for the
-Composite mode. Whether that is also written in-house or taken from existing
-audited pure-Rust crates (`frost-*`, `cggmp21`) in the interim is **OPEN**;
-the recommendation is to reuse them, since re-implementing protocols that
-already have audited implementations adds risk without advancing the PQ
-goal.
+**Requirements for threshold ML-DSA (decision):** secure against a
+**dishonest majority** (up to *t − 1* of *t* signers malicious, any *t ≤ n*),
+for **up to 5 parties**. This rules out honest-majority schemes such as
+Quorus 2.0 and makes the small-group line of work (Celi et al., reported to
+support up to six parties) the first candidate to evaluate; whether it meets
+the dishonest-majority requirement as stated is the first thing the survey
+must confirm. The 5-party cap applies to PQ Threshold mode only; SharedAtRest
+has no such limit.
+
+**Classical threshold signing (decision):** the classical half of Composite
+mode reuses the existing pure-Rust `frost-*` crates for now (Ed25519 and
+P-256 are both available) rather than an in-house implementation. Their audit
+status is to be checked before release. Threshold ECDSA is not planned for
+now. FROST may be replaced by in-house code later if there is a reason to;
+nothing in the `Scheme` trait depends on it.
 
 ### 7.7 Security assumptions
 
@@ -717,24 +726,22 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 16 | Hybrid KEM | Both; P-256 pairing default on key hardware, X25519 elsewhere |
 | 17 | Virtual enclave | `enclaveme-mpc`, exposed as a `KeyEnclave` |
 | 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
+| 19 | Classical threshold signing | Reuse `frost-*` crates for now; no threshold ECDSA |
+| 20 | Threshold ML-DSA requirements | Dishonest majority, up to 5 parties |
 
 ## 15. Open questions
 
 1. MSRV 1.95 — acceptable? (section 12)
-2. Classical threshold signing for Composite mode: write in-house, or reuse
-   audited pure-Rust crates (`frost-*`, `cggmp21`) in the interim, as
-   recommended in 7.6?
-3. Is Composite (threshold classical + shared-at-rest ML-DSA) acceptable as
+2. Is Composite (threshold classical + shared-at-rest ML-DSA) acceptable as
    the default for virtual-enclave signing keys, given a verifier must check
    two signatures?
-4. Which classical curve for the threshold half by default: Ed25519
-   (simplest, FROST) or P-256 (matches the hardware backends)?
-5. Should the virtual enclave ship before the Apple and Windows backends?
-6. Hybrid KEM combiners (6.1).
-7. Hosted co-signer: is running a public co-signing service for the 2-of-2
+3. Which FROST curve for the threshold half by default: Ed25519 (simplest)
+   or P-256 (matches the hardware backends)?
+4. Should the virtual enclave ship before the Apple and Windows backends?
+5. Hybrid KEM combiners (6.1).
+6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
-8. Track B requirements: must threshold ML-DSA tolerate a dishonest
-   majority, and how many parties must it support? These two answers narrow
-   the candidate schemes more than anything else.
-9. External cryptographic review for Track B: who, and what budget?
-10. Claims in 6.4 still need primary sources.
+7. Do the dishonest-majority and 5-party requirements also apply to
+   threshold ML-KEM decapsulation?
+8. External cryptographic review for Track B: who, and what budget?
+9. Claims in 6.4 still need primary sources.
