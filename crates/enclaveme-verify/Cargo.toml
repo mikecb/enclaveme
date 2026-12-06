@@ -1,6 +1,6 @@
 [package]
 name = "enclaveme-verify"
-description = "Attestation evidence verification for EnclaveMe (placeholder; under development)"
+description = "Attestation verification for EnclaveMe (experimental)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,12 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+exclude = ["tests/data"]
+
+[dependencies]
+enclaveme-core = { workspace = true }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.10.0", default-features = false, features = ["encoding"] }
+sha2 = { version = "0.11.3", default-features = false }
+x509-cert = { version = "0.3.1", default-features = false, features = ["pem"] }

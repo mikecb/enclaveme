@@ -27,7 +27,9 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | ML-DSA-87/65, ML-KEM-1024/768 | working |
 | Hybrid KEMs: ML-KEM-1024 + P-384 (default), ML-KEM-768 + P-256, ML-KEM-768 + X25519 | working |
 | TPM 2.0 on Linux | working, tested against a software TPM only |
-| Asking for a security level and getting an attestation back | working; no verifier yet |
+| Asking for a security level and getting an attestation back | working |
+| Verifying an attestation (`enclaveme-verify`) | SEV-SNP, TDX and Nitro working, each checked against genuine evidence; no firmware-version or revocation checks yet |
+| Encrypting to an attested enclave's key | working |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
 | Everything after v0.1 | not started |
@@ -42,6 +44,20 @@ let attested = enclave
     .run(b"resize/v1", &input, resize)?;
 attested.attestation.to_bytes();               // send to whoever needs convincing
 ```
+
+Whoever needs convincing checks it with `enclaveme-verify`, which works out the
+level from the hardware's evidence instead of taking the sender's word:
+
+```rust
+let policy = Policy::at_least(Level::Hardware).nonce(&challenge).measurement(&expected);
+let verified = verify(&attestation, &policy)?; // fails below the policy
+verified.matches(b"resize/v1", &input, &output)?;
+```
+
+The same two steps let someone encrypt to an enclave: the enclave attests one
+of its keys with `.kem_key("inbox")?`, and the verifier checks it with
+`verified.kem_key(algorithm, &public_key)?` before encapsulating to the key.
+
 The crates on crates.io are placeholders that reserve the names.
 
 ## Development

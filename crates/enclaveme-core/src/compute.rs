@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
-use crate::{Error, Levels, Result};
+use crate::{Algorithm, Error, KemAlgorithm, Levels, Result};
 
 /// The kind of compute enclave a process is running in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -163,6 +163,10 @@ pub struct Attestation {
     pub nonce: Vec<u8>,
 }
 
+/// The label of an attestation that a key-encapsulation key is held in the
+/// place attested. Its input is the key's algorithm; its output is the key.
+const KEM_KEY_LABEL: &[u8] = b"enclaveme/v1/kem-key";
+
 const MAGIC: &[u8; 4] = b"EMAT";
 const VERSION: u8 = 1;
 
@@ -206,6 +210,23 @@ impl Attestation {
         self.label == label
             && self.input_digest == digest(input)
             && self.output_digest == digest(output)
+    }
+
+    /// The statement that the key-encapsulation key `public_key` is held
+    /// in the place this was made. Once someone has verified it, with its
+    /// evidence, they can encapsulate to the key knowing where the secret
+    /// can be opened.
+    pub fn of_kem_key(algorithm: KemAlgorithm, public_key: &[u8], nonce: &[u8]) -> Self {
+        let algorithm = Algorithm::from(algorithm).id().to_be_bytes();
+        Self::new(KEM_KEY_LABEL, digest(&algorithm), digest(public_key), nonce)
+    }
+
+    /// Whether this is the statement [`of_kem_key`](Self::of_kem_key)
+    /// makes about this key. Says nothing about the evidence, which needs
+    /// a verifier.
+    pub fn matches_kem_key(&self, algorithm: KemAlgorithm, public_key: &[u8]) -> bool {
+        let algorithm = Algorithm::from(algorithm).id().to_be_bytes();
+        self.matches(KEM_KEY_LABEL, &algorithm, public_key)
     }
 
     /// The attestation as bytes, for sending.

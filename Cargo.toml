@@ -8,11 +8,11 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mikecb/enclaveme"
-readme = "README.md"
 keywords = ["enclave", "tee", "post-quantum", "attestation"]
 categories = ["cryptography"]
 
 [workspace.dependencies]
 enclaveme-core = { path = "crates/enclaveme-core", version = "=0.1.0-dev", default-features = false }
 enclaveme-cvm = { path = "crates/enclaveme-cvm", version = "=0.1.0-dev" }
+enclaveme-verify = { path = "crates/enclaveme-verify", version = "=0.1.0-dev" }
 enclaveme-tpm = { path = "crates/enclaveme-tpm", version = "=0.1.0-dev" }

@@ -104,6 +104,25 @@ fn an_ordinary_process_attests_to_nothing() {
 }
 
 #[test]
+fn a_tee_binds_a_key_into_its_evidence() {
+    let tee = Fake::new(TeeKind::SevSnp);
+    let enclave = enclave(Some(tee.clone()));
+    let attested = enclave
+        .at_least(Level::Hardware)
+        .unwrap()
+        .nonce(b"challenge")
+        .kem_key("inbox")
+        .unwrap();
+    let key = &attested.output;
+    let attestation = &attested.attestation;
+    assert!(attestation.matches_kem_key(key.algorithm(), key.as_bytes()));
+    // The fake's evidence is the report data it was asked to sign.
+    let evidence = attestation.evidence.as_ref().unwrap();
+    assert_eq!(evidence.raw, attestation.report_data());
+    assert_eq!(tee.attested.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_tee_binds_the_computation_into_its_evidence() {
     let tee = Fake::new(TeeKind::SevSnp);
     let enclave = enclave(Some(tee.clone()));

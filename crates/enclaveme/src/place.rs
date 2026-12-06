@@ -1,6 +1,6 @@
 use enclaveme_core::{Attestation, Axis, Error, Level, Levels, Result, digest};
 
-use crate::Enclave;
+use crate::{EncapsulationKey, Enclave};
 
 /// The place this process runs in, checked to be at least as good as the
 /// caller asked. Made by [`Enclave::at_least`] and its relatives.
@@ -120,14 +120,53 @@ impl Place<'_> {
         computation: impl FnOnce(&[u8]) -> O,
     ) -> Result<Attested<O>> {
         let output = computation(input);
-        let mut attestation =
+        let attestation =
             Attestation::new(label, digest(input), digest(output.as_ref()), &self.nonce);
+        Ok(Attested {
+            output,
+            attestation: self.evidence(attestation)?,
+        })
+    }
+
+    /// Attests that the key-agreement key called `name` is held here,
+    /// creating the key if it does not exist yet.
+    ///
+    /// Someone who verifies the attestation can then encrypt to this place
+    /// and to nowhere else: they check it with `Verified::kem_key` in
+    /// `enclaveme-verify`, and call
+    /// [`encapsulate`](EncapsulationKey::encapsulate) on the key.
+    ///
+    /// ```no_run
+    /// # fn main() -> enclaveme::Result<()> {
+    /// # let (enclave, challenge) = (enclaveme::detect()?, [0u8; 32]);
+    /// use enclaveme::Level;
+    ///
+    /// let attested = enclave
+    ///     .at_least(Level::Hardware)?
+    ///     .nonce(&challenge)
+    ///     .kem_key("inbox")?;
+    ///
+    /// // Send all three to whoever wants to encrypt to this place.
+    /// attested.output.algorithm();
+    /// attested.output.as_bytes();
+    /// attested.attestation.to_bytes();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn kem_key(&self, name: &str) -> Result<Attested<EncapsulationKey>> {
+        let key = self.enclave.kem_key(name)?.public_key();
+        let attestation = Attestation::of_kem_key(key.algorithm(), key.as_bytes(), &self.nonce);
+        Ok(Attested {
+            output: key,
+            attestation: self.evidence(attestation)?,
+        })
+    }
+
+    /// Adds this place's evidence, if it can give any.
+    fn evidence(&self, mut attestation: Attestation) -> Result<Attestation> {
         if let Some(tee) = self.enclave.compute() {
             attestation.evidence = Some(tee.attest(&attestation.report_data())?);
         }
-        Ok(Attested {
-            output,
-            attestation,
-        })
+        Ok(attestation)
     }
 }
