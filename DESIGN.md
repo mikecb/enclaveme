@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 4** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 5** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -626,8 +626,18 @@ nothing in the `Scheme` trait depends on it.
   `magic | version | backend | kek-id | aead | nonce | ciphertext | tag`, with
   caller AAD bound in.
 - Per-backend KEK: TPM storage-key-wrapped secret, optionally bound to PCR
-  policy; SEP ECIES key; CNG platform key; SNP derived key; for the virtual
-  enclave, a key released by threshold.
+  policy; SNP derived key; on Apple and Windows whichever hardware path is
+  symmetric or PQ (see below); for the virtual enclave, a key released by
+  threshold.
+- **A KEK must be symmetric or post-quantum, never classical-asymmetric.**
+  The plan doc's "Secure Enclave ECIES" sealing wraps the PQC private key
+  under a P-256 key; anyone holding the blob and the P-256 public key could
+  unwrap it once P-256 is broken, which defeats the point of a PQC key
+  (10.1). On Apple the preferred paths are a native Secure Enclave ML-KEM key
+  where the OS has one, otherwise a Keychain item under device-only data
+  protection (symmetric keys held by the Secure Enclave). P-256 ECIES is a
+  last resort and is reported as such by `protection()`. Both alternatives
+  need confirming on real hardware.
 - Blobs are not portable across machines by design.
 
 ## 9. Error model
@@ -648,6 +658,46 @@ with a future quantum computer.
 Out of scope: physical attacks on the chip, side channels in TEE hardware, a
 compromised process holding a HardwareSealed key in memory, vulnerabilities
 in a vendor attestation chain, and denial of service.
+
+### 10.1 If P-256 (classical elliptic-curve cryptography) is broken
+
+The realistic way this happens is a quantum computer, which breaks P-256,
+P-384, X25519, Ed25519 and RSA together. What is left:
+
+| Component | After the break | Why |
+|---|---|---|
+| ML-DSA and ML-KEM keys, AEAD sealing | Secure | No dependence on elliptic curves |
+| Hybrid KEM (either pairing) | Secure, at the strength of the ML-KEM half alone | That is what the hybrid is for |
+| Party channels (X25519 + ML-KEM-768, ML-DSA identities) | Secure, including traffic recorded earlier | Same |
+| TPM and SNP sealing | Expected secure | Wrapping is symmetric (to be confirmed per backend) |
+| Sealing under a P-256 key (Secure Enclave ECIES) | **Broken at rest** | Private key recoverable from the public key; see section 8 |
+| `LegacyP256HardwareOnly` signatures | **Broken** | Forgeable from the public key |
+| FROST half of a Composite signature | **Broken** | Forgeable from the public key |
+| Hardware attestation (SNP, TDX, SGX, Nitro, TPM) | **Forgeable** | Vendor attestation keys are ECDSA or RSA today |
+
+The cryptography protecting data and signatures survives. What is lost is
+every protection that today exists *only* for classical keys:
+
+- **Hardware-native protection.** The non-exportable half of a hybrid key is
+  the P-256 half. Once it is derivable from the public key, the key is only
+  as well protected as its ML-KEM half: HardwareSealed, i.e. in process
+  memory while in use.
+- **Never-reassembled threshold protection.** A Composite signing key falls
+  back to its ML-DSA half, which is SharedAtRest: an attacker no longer needs
+  *t* parties, only the combiner's memory during one signing operation (or
+  the dealer's at generation). Fixing this is the purpose of MPC Track B.
+- **Attestation.** Anything gated on hardware attestation (share release to a
+  combiner, attested channels, vendor-diverse parties) can be fooled by forged
+  evidence until TEE vendors ship post-quantum attestation keys. That is
+  outside this project's control. Forgery needs the quantum computer at the
+  time of the attack, so it does not expose anything retroactively. Parties
+  are therefore always authenticated by pre-provisioned ML-DSA identity keys
+  as well, never by attestation alone.
+
+In short: after the break the system is as secure as its PQC keys in their
+weakest location (one machine's memory during use), and no longer benefits
+from hardware isolation or from splitting trust across parties, except where
+hardware-native PQC or Track B threshold PQC is in place.
 
 ## 11. Testing
 
