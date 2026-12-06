@@ -28,6 +28,8 @@ mod name;
 mod protection;
 pub mod record;
 #[cfg(feature = "soft")]
+pub mod seeded;
+#[cfg(feature = "soft")]
 pub mod soft;
 mod store;
 

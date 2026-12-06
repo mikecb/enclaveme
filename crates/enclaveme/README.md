@@ -20,9 +20,9 @@ let blob = enclave.seal(b"api token")?;        // only this enclave can open it
 let plain = enclave.unseal(&blob)?;
 ```
 
-No hardware backend exists yet, so `detect()` always returns `NoEnclave`. The
-`software` cargo feature adds a backend with no hardware protection, for
-development and tests. It is never chosen automatically:
+`detect()` finds a TPM 2.0 on Linux and returns `NoEnclave` everywhere else
+for now. The `software` cargo feature adds a backend with no hardware
+protection, for development and tests. It is never chosen automatically:
 
 ```rust
 let enclave = enclaveme::detect().or_else(|_| enclaveme::software())?;

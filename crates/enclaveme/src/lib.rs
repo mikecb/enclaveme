@@ -29,9 +29,10 @@
 //!
 //! # Status
 //!
-//! No hardware backend is implemented yet, so [`detect`] always returns
-//! [`Error::NoEnclave`]. The only working backend is the software one, behind
-//! the `software` cargo feature: it has no hardware protection and reports
+//! [`detect`] finds a TPM 2.0 on Linux, where keys reach
+//! [`Protection::HardwareSealed`], and returns [`Error::NoEnclave`]
+//! everywhere else for now. The other backend is the software one, behind the
+//! `software` cargo feature: it has no hardware protection and reports
 //! [`Protection::Software`] on every key. It is never chosen automatically;
 //! code that wants it as a fallback says so:
 //!
@@ -60,7 +61,7 @@ pub use config::Config;
 pub use enclave::{Enclave, KemKeyBuilder, SigningKeyBuilder};
 pub use keys::{EncapsulationKey, KemKey, SigningKey, VerifyingKey};
 #[cfg(feature = "software")]
-pub use software::SoftwareEnclave;
+pub use software::{SoftwareEnclave, SoftwareSeeds};
 pub use store::{FileStore, MemoryStore};
 
 /// Finds the best enclave available to this process.

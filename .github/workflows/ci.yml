@@ -43,6 +43,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
       - run: rustup default ${{ matrix.toolchain }}
+      # The TPM tests run against a software TPM, and must not be skipped here.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y swtpm
+          echo "ENCLAVEME_REQUIRE_SWTPM=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features --locked
       - run: cargo test --workspace --locked
       - run: cargo build -p enclaveme-core --no-default-features --locked

@@ -14,3 +14,4 @@ categories = ["cryptography"]
 
 [workspace.dependencies]
 enclaveme-core = { path = "crates/enclaveme-core", version = "=0.1.0-dev", default-features = false }
+enclaveme-tpm = { path = "crates/enclaveme-tpm", version = "=0.1.0-dev" }

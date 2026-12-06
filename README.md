@@ -25,10 +25,11 @@ Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
 | Software backend (opt-in, no hardware protection) | working |
 | ML-DSA-87/65, ML-KEM-1024/768 | working |
 | Hybrid KEMs: ML-KEM-1024 + P-384 (default), ML-KEM-768 + P-256, ML-KEM-768 + X25519 | working |
-| TPM 2.0, SEV-SNP / TDX guests, Nitro Enclaves | not started |
+| TPM 2.0 on Linux | working, tested against a software TPM only |
+| TPM 2.0 on Windows, SEV-SNP / TDX guests, Nitro Enclaves | not started |
 | Everything after v0.1 | not started |
 
-No hardware backend exists yet, so `detect()` always returns `NoEnclave`.
+`detect()` finds a TPM 2.0 on Linux and returns `NoEnclave` everywhere else.
 The crates on crates.io are placeholders that reserve the names.
 
 ## Development
@@ -36,6 +37,9 @@ The crates on crates.io are placeholders that reserve the names.
 ```bash
 cargo test --workspace --all-features
 ```
+
+The TPM tests run against [`swtpm`](https://github.com/stefanberger/swtpm)
+and are skipped if it is not installed (`apt-get install swtpm`).
 
 ## Licence
 

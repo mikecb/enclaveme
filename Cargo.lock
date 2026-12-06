@@ -237,6 +237,7 @@ name = "enclaveme"
 version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
+ "enclaveme-tpm",
  "sha2",
  "tempfile",
  "zeroize",
@@ -300,6 +301,13 @@ version = "0.1.0-dev"
 [[package]]
 name = "enclaveme-tpm"
 version = "0.1.0-dev"
+dependencies = [
+ "enclaveme-core",
+ "sha2",
+ "tempfile",
+ "tpm2-protocol",
+ "zeroize",
+]
 
 [[package]]
 name = "enclaveme-verify"
@@ -737,6 +745,12 @@ dependencies = [
  "rustix",
  "windows-sys",
 ]
+
+[[package]]
+name = "tpm2-protocol"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2ae13a8d68194ea41090da811730b59f368871785a006f737c5bb6cce6bf5e"
 
 [[package]]
 name = "typenum"
