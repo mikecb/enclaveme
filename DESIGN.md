@@ -1,0 +1,1074 @@
+# EnclaveMe Design
+
+Status: **draft 12** — derived from the "EnclaveMe Architecture & Post-Quantum
+Design Plan" doc, with the decisions made so far recorded in
+[Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
+[Open questions](#15-open-questions).
+
+**EXPERIMENT. This project is an experiment. Nothing described here has been
+audited or reviewed.**
+
+## 1. Summary
+
+`enclaveme` is a cross-platform Rust library that detects whatever hardware
+enclave or TEE is available (cloud confidential VMs, Linux, Windows, macOS)
+and exposes it through one API. The guiding goal is that **using an enclave
+should be as simple as possible**: one call to find it, one call to get a key,
+and the library handles storage, algorithm choice and platform differences.
+
+It covers three things:
+
+- **Key operations** — hardware-bound key generation, signing, key agreement
+  and sealing.
+- **Confidential compute** — detecting that code is running inside a TEE,
+  producing attestation evidence, and (host side) building, launching and
+  talking to enclaves.
+- **Virtual enclave** — where there is no hardware, or one hardware vendor
+  should not be trusted alone, the same key API backed by multi-party
+  computation across several machines.
+
+Algorithm defaults are post-quantum (FIPS 203 ML-KEM, FIPS 204 ML-DSA,
+256-bit symmetric), targeting CNSA 2.0.
+
+## 2. Goals and non-goals
+
+Goals
+
+- Simplicity first: `enclaveme::detect()?.signing_key("name")?.sign(msg)?`
+  works with no further configuration. Everything else is opt-in.
+- A small trait surface that is honest about what each backend can and cannot
+  do. Capabilities and the protection mode of every key are queryable.
+- PQC by default; classical P-256 only as an explicit, named fallback.
+- Backends are separate crates behind `cfg`/features, so a macOS build never
+  pulls in TPM or SEV dependencies.
+- Pure Rust wherever possible: no C libraries in the default dependency tree.
+  OS APIs are called directly.
+- `enclaveme-core` is `no_std` (+ `alloc`).
+- Synchronous public API; no async runtime dependency.
+- With no hardware present, `detect()` returns `NoEnclave`. A clearly
+  labelled software backend exists behind a feature for dev/CI and is never
+  auto-selected. A virtual enclave is only used when explicitly configured.
+
+Non-goals
+
+- Being a TLS stack, a KMS, a key-broker service, or a hosted co-signing
+  service.
+- Implementing standard cryptographic primitives (ML-KEM, ML-DSA, AEAD,
+  hashes, curves). Those come from RustCrypto (6.5). MPC protocols are the
+  exception: they are implemented in this project (7.6).
+- Writing a LibOS, kernel or firmware. Enclave packaging wraps existing tools.
+- Attestation *verification* in the main crates. It lands later as a separate
+  `enclaveme-verify` crate.
+
+## 3. Prior art
+
+Two open-source projects were reviewed for this draft. What was read, and what
+`enclaveme` takes from each:
+
+**Project Oak** (Google, Apache-2.0, mostly Rust). A platform for "enclave
+applications" on VM-based TEEs (AMD SEV-SNP and Intel TDX), shipping its own
+stage-0 firmware, a minimal restricted kernel, and a containers stack.
+
+- Attestation is split into *evidence* (from the TEE), *endorsements* (vendor
+  certs plus binary-transparency statements) and *reference values* (what the
+  verifier expects), following RFC 9334 roles. Evidence is layered DICE-style,
+  rooted in the hardware report. → `enclaveme-core` uses the same three-way
+  split for its types, so `enclaveme-verify` can be added without a break
+  (5.6).
+- Oak Session runs attestation first, then a Noise handshake, and each
+  attesting party signs a token derived from the handshake transcript hash
+  with a key that appears in its evidence. → Same binding pattern for the
+  attested channel, with a hybrid PQ key exchange in place of plain Noise
+  (7.5). The pages read did not mention post-quantum crypto.
+- Transparent release: signed in-toto endorsements logged in Rekor. → Not in
+  scope now; `cargo enclaveme` should emit image measurements in a form that
+  could be endorsed this way later.
+- Oak supports two TEEs and owns the whole guest stack. `enclaveme` is the
+  opposite trade: many TEEs, no guest stack of its own.
+
+**cb-mpc** (Coinbase, MIT, C++17). A threshold-cryptography library:
+EC-DKG, ECDSA two-party and multi-party, Schnorr/EdDSA two-party and
+multi-party, key refresh, HD derivation, oblivious transfer, zero-knowledge
+proofs, TDH2 threshold encryption, and publicly verifiable encryption (PVE)
+for share backup with pluggable KEM/HSM callbacks. Up to 64 parties. Audited
+by Cure53 (December 2024).
+
+- It ships no network stack: the caller implements a three-method blocking
+  transport (`send`, `receive`, `receive_all`) and the library assumes that
+  transport is already authenticated. → `enclaveme-mpc` uses the same shape of
+  caller-replaceable blocking transport, which fits the sync API (7.4).
+- Its docs recommend protecting stored share blobs with "an HSM, KMS, or
+  secure enclave" but leave that to the application. → That gap is exactly
+  what `enclaveme` fills: each party's share is sealed by its local enclave.
+- PVE-style verifiable backup of shares. → Adopted as the backup design,
+  encrypting to an ML-KEM key (7.4).
+- Constraints: everything it implements is classical (no ML-KEM/ML-DSA in the
+  pages read); it needs a custom-patched static OpenSSL 3.6.4; Linux and macOS
+  only; not thread-safe. → It cannot be the engine for a pure-Rust,
+  Windows-capable, PQC-first library. It is used as a reference for scope
+  and API shape, not as a dependency: `enclaveme-mpc` is our own
+  implementation (7.6).
+
+## 4. Platform support
+
+| Backend crate | Hardware / API | Role | Target release |
+|---|---|---|---|
+| `enclaveme-tpm` | TPM 2.0 on Linux (`/dev/tpmrm0`) and Windows (TBS); covers Pluton-as-TPM and cloud vTPMs | Key | v0.1 |
+| `enclaveme-cvm` | AMD SEV-SNP (`/dev/sev-guest`), Intel TDX (`/dev/tdx_guest`, configfs-tsm), incl. Azure SNP via vTPM | Compute (guest) | v0.1 |
+| `enclaveme-nitro` | AWS Nitro Enclaves (NSM, vsock) | Compute (guest), then host | v0.1 guest side |
+| `enclaveme-apple` | Apple Secure Enclave on macOS (Apple Silicon, T2) and iOS | Key | v0.2 |
+| `enclaveme-nvidia` | NVIDIA GPUs in confidential-computing mode, attached to an SNP/TDX VM | Attached device | v0.2 |
+| `enclaveme-win` | Windows CNG Platform Crypto Provider; VBS enclaves | Key, then host | v0.2 key side |
+| `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.3 |
+| `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | Last |
+| `enclaveme-sgx` | Intel SGX via Gramine LibOS | Compute (guest + host) | SDK milestone |
+| — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE as a compute target | — | Not planned |
+
+Azure and Google confidential VMs are not separate backends: they are
+SEV-SNP/TDX guests (`enclaveme-cvm`), usually with a vTPM (`enclaveme-tpm`).
+
+**Azure (decision).** On Azure SNP VMs the guest normally cannot use
+`/dev/sev-guest` directly; the hardware report is obtained through the vTPM.
+Because `enclaveme-tpm` ships in v0.1 anyway and Azure is a large share of
+real confidential VMs, the Azure SNP path is in v0.1. Azure TDX (which needs
+an extra call to the instance metadata service to turn a report into a quote)
+follows in v0.2. In both cases v0.1 *detects* Azure and returns a precise
+error rather than a confusing device failure. Exact NV indices and report
+layout to be confirmed against Azure documentation during implementation.
+
+### 4.1 Mobile
+
+Decision: **mobile is in scope, with Swift and Kotlin bindings.** iOS arrives
+with the Apple backend in v0.2; Android and the bindings are the v0.3
+milestone. The phone-plus-co-signer setup arrives later, with the virtual
+enclave, which is the last milestone.
+
+Phones fit the key tier well and the compute tier not at all. Platform facts
+below are from general knowledge and need confirming before implementation.
+
+| | iOS | Android |
+|---|---|---|
+| Hardware | Secure Enclave, same as the Mac | Keystore backed by a TrustZone TEE, or StrongBox (a separate secure element) on devices that have one |
+| Backend | `enclaveme-apple`, built for the iOS targets | New `enclaveme-android` crate |
+| Access from Rust | Same frameworks as macOS; a small Swift shim if CryptoKit-only APIs are needed | Keystore is a Java API: reached through JNI, and the app must hand the library its Java VM at start-up |
+| Hardware-held symmetric keys | No (Keychain data protection instead, section 8) | Yes: non-exportable AES and HMAC keys |
+| PQC key default | Native Secure Enclave PQC key where the OS has one, else seed in a device-only Keychain item | Seed derived from a Keystore HMAC key, as on TPM (8.1) |
+| User-presence gating | Face ID / Touch ID / passcode | Biometric / lock screen |
+| Attestation | App Attest (classical signatures) | Key attestation certificate chain (classical signatures) |
+| Running our code in a TEE | Not available to third-party apps | Not available to ordinary apps (TrustZone apps need the device maker's signature; protected VMs are limited to some devices and privileged apps) |
+
+Consequences for the design:
+
+- **`ComputeEnclave` is always absent on phones.** `detect()` returns a key
+  provider only.
+- **Attestation means something different.** Phone attestation proves "this
+  key lives in genuine hardware, in this app", not "this code is running in
+  an isolated environment". TPMs offer the same kind of statement. This
+  argues for a separate `KeyEnclave::attest_key()` and a distinct evidence
+  kind rather than overloading `ComputeEnclave::attest()`.
+- **Language bindings.** Most mobile apps are written in Swift or Kotlin,
+  not Rust. `enclaveme-ffi` exposes the simple API (5.2) through generated
+  Swift and Kotlin bindings, packaged as an XCFramework / Swift package and
+  an AAR. Decision: the generator is UniFFI (MPL-2.0).
+  Only the simple API is bound; traits and builders stay Rust-only at first.
+- **Blocking calls.** The sync API is fine, but anything that may show a
+  biometric prompt must be called off the main thread; the bindings should
+  expose those calls as `async` in Swift and `suspend` in Kotlin.
+- **Phones are the natural 2-of-2 party.** A phone plus a co-signing server
+  is the main mobile use for the virtual enclave (7.3). A phone cannot be a
+  listening party: it initiates every protocol run, may be offline, and
+  cannot run `Party::serve()` in the background. `enclaveme-mpc` needs a
+  client-party role for this, and protocols with few rounds matter more on
+  mobile networks.
+- **Key store location** is the app's private storage (plus Keychain on iOS).
+  Keys do not survive an app reinstall or move to a new phone unless the
+  virtual enclave's backup (7.4) is used.
+
+### 4.2 NVIDIA GPUs
+
+Decision: **NVIDIA confidential computing is in scope.** Details below come
+from NVIDIA's attestation documentation as found by search, and need
+confirming against the current SDK version.
+
+A GPU in confidential-computing mode is not an enclave on its own. It is a
+device attached to a CPU confidential VM (SEV-SNP or TDX) that extends that
+VM's trust boundary: the driver encrypts traffic between the VM and the GPU,
+and the GPU can prove its identity and firmware state. So it is neither a
+`KeyEnclave` nor a `ComputeEnclave`; it is a third thing, an **attached
+device** of a compute enclave.
+
+How it works on the platform:
+
+1. The guest collects GPU evidence (an attestation report bound to a nonce,
+   plus a certificate chain) through the NVIDIA driver's management library.
+2. A verifier checks it against NVIDIA's reference measurements and
+   certificate revocation, either locally or through NVIDIA's remote
+   attestation service.
+3. The GPU is not usable until the guest explicitly marks it *ready*, which
+   it should do only after verification succeeds.
+
+Design:
+
+```rust
+if let Some(tee) = enclave.compute() {
+    for gpu in tee.devices()? {                 // attached, attestable devices
+        let evidence = gpu.attest(&nonce)?;
+        // verify (enclaveme-verify, or the caller's verifier), then:
+        gpu.set_ready(&verdict)?;
+    }
+    let all = tee.attest_with_devices(&nonce)?; // CPU + GPU evidence, one nonce
+}
+```
+
+- `enclaveme-nvidia` detects confidential-mode GPUs, collects evidence and
+  sets the ready state. `ComputeEnclave::devices()` is the general hook, so
+  other attested devices (TEE-IO / TDISP) can be added later without a new
+  concept.
+- **Composite evidence.** `attest_with_devices()` binds the same caller data
+  into the CPU report and every device report, so a verifier can tell the GPU
+  belongs to *this* VM. This is the multiple-attester idea from Oak
+  (section 3).
+- **Fail closed.** `set_ready()` requires a verification result; there is no
+  "mark ready without checking" in the simple API.
+- **Verification** belongs in `enclaveme-verify`. Until that exists, callers
+  verify with NVIDIA's own tools or remote service; `enclaveme-nvidia` only
+  hands them the evidence.
+- **Dependency (decision): load the driver's management library directly.**
+  It is a C library that ships with NVIDIA's proprietary driver, loaded at
+  run time only when this backend is enabled, so there is no build-time C or
+  C++ dependency. NVIDIA's own attestation SDK is used as a reference for
+  the call sequence, not linked.
+- GPU attestation uses classical signatures, so 10.1 applies to it as to all
+  other attestation.
+- Multi-GPU and switch attestation come after single-GPU support.
+
+## 5. Architecture
+
+### 5.1 Workspace
+
+```
+enclaveme/          facade: detect(), simple API, feature-gated backends
+enclaveme-core/     no_std traits, algorithm enums, errors, evidence types
+enclaveme-tpm/
+enclaveme-cvm/
+enclaveme-nitro/
+enclaveme-apple/    macOS and iOS
+enclaveme-win/
+enclaveme-nvidia/   GPU as an attached device (4.2)
+enclaveme-android/
+enclaveme-mpc/      virtual enclave (section 7)
+enclaveme-ffi/      Swift and Kotlin bindings (4.1)
+enclaveme-sgx/      (SDK milestone)
+enclaveme-verify/   (later; relying-party side)
+cargo-enclaveme/    `cargo enclaveme` packaging wrapper
+```
+
+### 5.2 Simple API
+
+The facade is the API most users see. Keys are addressed by name, created on
+first use, and stored by the library.
+
+```rust
+let enclave = enclaveme::detect()?;            // best available, or NoEnclave
+
+let key = enclave.signing_key("release")?;     // ML-DSA-87; created if absent
+let sig = key.sign(b"message")?;
+let public = key.public_key();
+println!("{:?}", key.protection());            // e.g. HardwareSealed
+
+let kem = enclave.kem_key("inbox")?;           // hybrid KEM by default
+let secret = kem.decapsulate(&ciphertext)?;
+
+let blob = enclave.seal(b"api token")?;        // bytes only this machine can open
+let plain = enclave.unseal(&blob)?;
+
+if let Some(tee) = enclave.compute() {         // inside SNP / TDX / Nitro / SGX
+    let evidence = tee.attest(&public.digest())?;
+}
+```
+
+Builders exist for the non-default cases (`.algorithm(..)`,
+`.require(Protection::HardwareNative)`, `.user_presence(true)`), but nothing
+requires them.
+
+### 5.3 Traits
+
+The plan doc proposes `KeyEnclave` and `ComputeEnclave: KeyEnclave`.
+**Decision: the supertrait is dropped**; the two traits are independent.
+
+- TDX has no native sealing key; SNP has derived keys but no key store; a
+  Nitro enclave has no persistent storage and no sealing. None of them hold
+  non-exportable asymmetric keys. A compute TEE is not "a key enclave plus
+  more"; it is an environment whose memory is trusted and that can prove what
+  it is.
+- The virtual enclave (section 7) is the mirror case: a full `KeyEnclave`
+  with no compute capability at all.
+
+```rust
+/// Something that holds or wraps keys on behalf of the calling process.
+pub trait KeyEnclave {
+    fn capabilities(&self) -> KeyCapabilities;
+    fn generate(&self, alg: Algorithm, policy: &KeyPolicy) -> Result<KeyHandle>;
+    fn load(&self, id: &KeyId) -> Result<KeyHandle>;
+    fn delete(&self, id: &KeyId) -> Result<()>;
+    fn sign(&self, key: &KeyHandle, msg: &[u8]) -> Result<Signature>;
+    fn decapsulate(&self, key: &KeyHandle, ct: &[u8]) -> Result<SharedSecret>;
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<SealedBlob>;
+    fn unseal(&self, blob: &SealedBlob, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
+}
+
+/// A TEE this process is running inside.
+pub trait ComputeEnclave {
+    fn kind(&self) -> TeeKind;
+    /// Evidence binding caller data (e.g. a public key hash) to the measurement.
+    fn attest(&self, report_data: &[u8]) -> Result<AttestationEvidence>;
+    /// Key derived from the TEE identity, where the hardware supports it.
+    fn derive_key(&self, ctx: &[u8]) -> Result<Zeroizing<[u8; 32]>>;
+}
+```
+
+Inside a compute TEE, key operations come from a generic
+`SoftwareKeys<C: ComputeEnclave>` adapter implementing `KeyEnclave` with
+in-memory PQC keys (plan doc "Pattern B"); `seal` is available only when
+`derive_key` is. The facade hides this: `detect()` returns one `Enclave`
+value that always offers the simple API.
+
+### 5.4 Enclave SDK (host side)
+
+Decision: `enclaveme` is a full enclave SDK. A host process can package,
+launch and talk to an enclave. Decision: **SGX goes through a LibOS
+(Gramine)**, so the program inside is an ordinary Linux binary, not code
+written against an ECALL interface.
+
+| Target | What runs inside | Packaged by (wrapped tool) | Launched by | Channel |
+|---|---|---|---|---|
+| AWS Nitro | Ordinary Linux binary in an EIF image | `nitro-cli build-enclave` | `nitro-cli run-enclave` | vsock |
+| Intel SGX | Ordinary Linux binary under Gramine | `gramine-manifest`, `gramine-sgx-sign` | `gramine-sgx` | socket/pipe |
+| Windows VBS | Purpose-built enclave DLL | MSVC + Windows SDK signing | `CreateEnclave` / `LoadEnclaveImage` | `CallEnclave` |
+
+The LibOS choice makes Nitro and SGX the same shape: "an unmodified binary
+with a byte channel to its host". Inside Gramine, `enclaveme-sgx` implements
+`ComputeEnclave` through Gramine's attestation pseudo-files rather than SGX
+instructions. VBS is the odd one out: there is no LibOS, the enclave must be
+a specially built DLL with a restricted API surface, so it comes last and may
+need a narrower contract.
+
+```rust
+/// Host side: start an enclave from a packaged image and get a channel to it.
+pub trait EnclaveHost {
+    type Image;
+    fn launch(&self, image: &Self::Image, cfg: &LaunchConfig) -> Result<RunningEnclave>;
+}
+
+impl RunningEnclave {
+    fn call(&self, request: &[u8]) -> Result<Vec<u8>>;   // vsock, socket or CallEnclave
+    fn attest(&self, report_data: &[u8]) -> Result<AttestationEvidence>;
+    fn terminate(self) -> Result<()>;
+}
+```
+
+The enclave side calls `enclaveme::serve(handler)`; the same handler runs on
+every target.
+
+**Packaging (decision): `cargo enclaveme`**, a wrapper over the vendor tools
+rather than a reimplementation:
+
+```
+cargo enclaveme build --target nitro|sgx|vbs   # image + measurement file
+cargo enclaveme run   --target ...             # launch locally for development
+cargo enclaveme measure                        # print expected measurements
+```
+
+It checks that the vendor tools are installed and says how to get them. Order
+of work (decision): Nitro parent side, then VBS, then SGX. This milestone is
+the largest and riskiest part of the project and is sequenced after the guest
+and key work so the core traits are proven first.
+
+### 5.5 Detection
+
+`enclaveme::detect()` probes in a fixed order and never silently falls back
+to software.
+
+1. Compute TEE: CPUID leaves, `/dev/sev-guest`, `/dev/tdx_guest`,
+   configfs-tsm, `/dev/nsm`, Gramine pseudo-files, Azure markers.
+2. Key enclave: TPM device, Secure Enclave availability, CNG platform
+   provider.
+
+A process can have both (a confidential VM with a vTPM); the returned
+`Enclave` holds `compute: Option<_>` and a key provider, and
+`enclaveme::detect_all()` exposes everything found for callers who want to
+choose.
+
+### 5.6 Attestation evidence
+
+Following the RFC 9334 split (see section 3):
+
+- `AttestationEvidence { kind, raw, collateral }` — the raw hardware
+  report/quote plus any certificate chain the platform hands over. Produced
+  by the attesting side in v0.1.
+- `Endorsements` and `ReferenceValues` — types reserved in `enclaveme-core`,
+  consumed by `enclaveme-verify` later.
+
+Normalized claims (measurement, debug flag, TCB version) are produced by the
+verifier, not the attester.
+
+Evidence comes in three kinds, kept distinct in the types:
+
+- **Environment evidence** — `ComputeEnclave::attest()`: this code runs in an
+  isolated environment with this measurement.
+- **Device evidence** — an attached device such as a GPU (4.2); combined with
+  environment evidence into composite evidence.
+- **Key attestation** — `KeyEnclave::attest_key()`: this key lives in genuine
+  hardware (TPM certify, Android key attestation, iOS App Attest). It says
+  nothing about the code using the key (4.1).
+
+### 5.7 Key store
+
+Decision: **library-managed**. Callers name keys; they never handle blobs
+unless they ask to.
+
+- Default location per OS: `$XDG_DATA_HOME/enclaveme` (Linux),
+  `~/Library/Application Support/enclaveme` (macOS),
+  `%LOCALAPPDATA%\enclaveme` (Windows), namespaced by an application id.
+- One file per key containing the sealed private key (or the hardware key
+  reference, for hardware-native keys), the public key, the algorithm and the
+  protection mode. Owner-only permissions, atomic replace on write.
+- Where the platform has a better native home (macOS Keychain for Secure
+  Enclave key references), the backend uses it behind the same interface.
+- Environments with no persistent disk (Nitro Enclaves) get an in-memory
+  store by default; keys there are per-boot unless the caller plugs in a
+  store.
+- A `KeyStore` trait allows replacing all of this (database, object storage);
+  it is the escape hatch, not the normal path.
+
+## 6. Cryptography
+
+### 6.1 Defaults
+
+| Purpose | Default | Alternative |
+|---|---|---|
+| Signature | ML-DSA-87 | ML-DSA-65 |
+| KEM | ML-KEM-1024 | ML-KEM-768 |
+| Hybrid KEM wherever P-384 is available (software, compute TEEs, MPC transport, TPMs and Windows hardware that support it) | P-384 + ML-KEM-1024 | X25519 + ML-KEM-768, P-256 + ML-KEM-768 |
+| Hybrid KEM on hardware limited to P-256 (Secure Enclave, some TPMs) | P-256 + ML-KEM-768 | — |
+| Sealing AEAD | AES-256-GCM | ChaCha20-Poly1305 |
+
+Decision: **three hybrids are supported, and P-384 + ML-KEM-1024 is the
+default wherever P-384 is available.** The December 2026 NSA advisory may be
+pointing at 256-bit curves (6.4, 10.1), so the default classical half is the
+larger curve, paired with the larger ML-KEM parameter set. On key hardware
+the classical half stays hardware-native (non-exportable ECDH) while the
+ML-KEM half is sealed; hardware that only offers P-256 uses the P-256
+pairing, and `capabilities()` says so. The Secure Enclave is the main such
+case; on current Apple OS versions a native Secure Enclave ML-KEM key is
+preferred to any hybrid there (6.4). X25519 + ML-KEM-768 remains available
+for interoperability, never as a default.
+
+Decision: **combiners follow published constructions; none is designed
+here.** X25519 + ML-KEM-768 is X-Wing (an IETF individual draft, revision 11
+as of September 2026; the RustCrypto `x-wing` crate tracks an earlier
+revision, so the version must be pinned and checked). P-256 + ML-KEM-768
+and P-384 + ML-KEM-1024 follow the `MLKEM768-P256` and `MLKEM1024-P384`
+definitions in the IETF HPKE post-quantum draft (a working-group document,
+not yet an RFC). All are drafts and can still change; ciphertexts carry a
+construction/version tag so a later revision is not a silent break.
+
+### 6.2 Algorithm types
+
+The plan doc has a single `EnclaveAlgorithm` enum mixing KEMs and signatures.
+Here they are separate, so `sign()` cannot be called with a KEM algorithm.
+
+```rust
+#[non_exhaustive] pub enum KemAlgorithm { MlKem1024, MlKem768, HybridP384MlKem1024, HybridP256MlKem768, HybridX25519MlKem768 }
+#[non_exhaustive] pub enum SigAlgorithm { MlDsa87, MlDsa65, LegacyP256HardwareOnly /* + threshold, section 7 */ }
+```
+
+### 6.3 Key protection modes
+
+Every key reports one of these through `KeyHandle::protection()`:
+
+| Mode | Private key lives | Available on |
+|---|---|---|
+| **HardwareNative** | Only inside the hardware; non-exportable | P-256 on SEP/TPM/CNG today; PQC only where the hardware implements it (6.4) |
+| **HardwareSealed** ("Pattern A") | Encrypted at rest under a hardware key; **plaintext in process memory while in use** | Any key enclave |
+| **TeeMemory** ("Pattern B") | In RAM of an attested compute TEE | SNP, TDX, Nitro, SGX |
+| **Threshold** | Never in one place; split across parties even while in use | Virtual enclave, classical algorithms (7.2) |
+| **SharedAtRest** | Split across parties at rest; reassembled in one place while in use | Virtual enclave, PQC algorithms (7.2) |
+| **Software** | Process memory and plain disk | Opt-in dev/CI backend only |
+
+Decision: use HardwareNative PQC wherever the OS or TPM offers it, fall back
+to HardwareSealed, and always report the mode.
+
+HardwareSealed is a real downgrade from HardwareNative: malware running as
+the user, or a memory dump, can take the PQC private key. The library never
+describes sealed keys as "hardware-bound" without qualification.
+
+### 6.4 Claims from the original plan, checked
+
+Checked by web search on 2026-12-06. Secondary sources unless stated; where
+the primary document was not read, that is said.
+
+- **NSA advisory of 2 December 2026.** It exists: "Immediate Actions to Push
+  Toward Post-Quantum" (PP-26-4956). As reported, it sets 31 December 2030
+  for post-quantum key establishment and 31 December 2031 for signatures on
+  high-value systems, and its inventory step flags "elliptic curves other
+  than P-384 or P-521". **Whether it singles out P-256, and whether it
+  signals an actual weakness in 256-bit curves (P-256, X25519, Ed25519), is
+  disputed** among commentators: some read it as restating existing CNSA
+  policy, others as implying a break. The primary document was not read.
+  The plan's wording ("recommending immediate transition away from
+  standalone 256-bit elliptic curves") is one reading, not an established
+  fact; the README should describe the advisory in the cautious form above.
+  Design consequences are in 10.1.
+  Sources: [postquantum.com](https://postquantum.com/security-pqc/nsa-post-quantum-advisory/),
+  [Bitsight](https://www.bitsight.com/blog/is-nist-p-256-elliptic-curve-broken),
+  [Cyble](https://cyble.com/blog/post-quantum-cryptography-after-the-nsa-warning/).
+- **Native PQC in the Secure Enclave: confirmed in part.** Apple's security
+  guide says CryptoKit gained ML-KEM-768/1024 and ML-DSA-65/87 in iOS 26 and
+  macOS 26. Apple's sample code uses Secure Enclave key types for
+  ML-KEM-768, ML-KEM-1024 and ML-DSA-87; Secure Enclave ML-DSA-65 was not
+  confirmed. CryptoKit is a Swift framework, so `enclaveme-apple` needs a
+  small Swift shim to reach these keys: the one planned exception to
+  "pure Rust". Older OS versions fall back as described in section 8.
+  Sources: [Apple security guide](https://support.apple.com/guide/security/secc7c82e533/web),
+  [Apple developer documentation](https://developer.apple.com/tutorials/data/documentation/cryptokit/enhancing-your-app-s-privacy-and-security-with-quantum-secure-workflows.md).
+- **Native PQC in TPMs: specified, not yet found in hardware.** TCG published
+  TPM 2.0 Library Specification v1.85 in March 2026 with ML-KEM and ML-DSA.
+  No shipping TPM chip implementing it was found; a software/firmware TPM
+  (wolfTPM) does, and is reported to be the practical way to test this path
+  today. So on TPMs, HMAC-derived seeds (8.1) are the norm for the
+  foreseeable future and HardwareNative PQC the exception.
+  Sources: [TCG announcement](https://trustedcomputinggroup.org/new-computing-specification-implements-pqc-measures-to-protect-users-from-quantum-attacks/),
+  [wolfSSL](https://www.wolfssl.com/wolftpm-post-quantum-cryptography-release-ml-dsa-and-ml-kem-support-via-tcg-tpm-2-0-library-specification-v1-85/).
+- **Plan-doc crate suggestions** (checked on crates.io):
+  - `tdx-quote` and `configfs-tsm` are **AGPL-3.0-or-later**. They cannot be
+    dependencies of an `MIT OR Apache-2.0` library. `tdx-quote` also only
+    parses and verifies; it does not generate quotes.
+  - `rats-rs` on crates.io is an unrelated time-series library. The
+    attestation project of that name is not published there. Not used.
+  - `tokio-vsock` is async; the sync `vsock` crate fits this design.
+  - `sev`, `aws-nitro-enclaves-nsm-api`, `kbs-types`, `security-framework`,
+    `objc2-security` and `windows` exist, are permissively licensed and are
+    actively maintained. `tss-esapi` is replaced by the pure-Rust approach.
+- **Threshold ML-DSA candidate** (not in the plan, but relied on in 7.6):
+  the Celi et al. scheme ("Efficient Threshold ML-DSA", USENIX Security 2026;
+  submitted to NIST's threshold call as Mithril) is described by its authors
+  as secure with a dishonest majority (up to *T − 1* corrupted for any
+  *T ≤ N*), for up to 6 parties, with output that verifies under standard
+  ML-DSA. That matches the requirements in 7.6. Published timings are for
+  the smallest parameter set, and the reference implementation is in Go;
+  support and cost for ML-DSA-87 remain to be checked. The paper itself was
+  not read.
+  Sources: [ePrint 2026/013](https://eprint.iacr.org/2026/013),
+  [USENIX Security '26](https://www.usenix.org/conference/usenixsecurity26/presentation/celi).
+
+### 6.5 Dependencies
+
+- Primitives: RustCrypto — `ml-kem`, `ml-dsa`, `aes-gcm`,
+  `chacha20poly1305`, `hkdf`, `sha2`/`sha3`, `p384`, `p256`, `x25519-dalek`,
+  `zeroize`. Pure Rust, `no_std`. Not FIPS-validated modules; a user who
+  needs a validated module cannot get one from v0.x.
+- **Licence policy:** dependencies must be permissively licensed. No GPL or
+  AGPL crates (this rules out `tdx-quote` and `configfs-tsm`, see 6.4).
+- Confidential VMs: `sev` (Apache-2.0) for SNP guest reports; for TDX, the
+  kernel's configfs-tsm interface is used directly (it is a few file
+  operations), with Intel's `tdx-guest` (BSD-3-Clause) as an alternative.
+  The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
+  the Azure path.
+- Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
+- Virtual enclave: `frost-ed448` for the classical threshold half (7.6).
+- Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
+  own files must be shared, our code is unaffected), accepted as the one
+  exception to the permissive-only rule.
+- NVIDIA: `libloading` to load the driver library at run time.
+- **TPM (decision): pure Rust**, no `tpm2-tss`. Command marshalling from the
+  `tpm2-protocol` crate; `enclaveme-tpm` supplies the transport (read/write
+  on `/dev/tpmrm0`; TBS on Windows through the `windows` crate) and the
+  session layer (HMAC and parameter encryption) on RustCrypto. This is more
+  code to own than `tss-esapi` but removes the C build and makes Windows and
+  static builds straightforward. Whether `tpm2-protocol` covers the PQC
+  commands is to be checked.
+
+## 7. MPC virtual enclave
+
+### 7.1 Idea
+
+A hardware enclave protects a key by putting it somewhere the host cannot
+reach. A **virtual enclave** protects a key by never having it in one place:
+*n* parties each hold a share, any *t* of them can jointly use the key, and
+fewer than *t* learn nothing. It is exposed as an ordinary `KeyEnclave`, so
+the simple API is the same.
+
+The trust assumption changes from "the chip vendor's isolation holds" to "an
+attacker does not control *t* parties at once". That is useful in three
+situations:
+
+- **No hardware** — plain VMs, containers, CI, older machines.
+- **Vendor diversity** — parties run in *different* TEEs (say SEV-SNP, TDX
+  and Nitro), so one hardware break does not expose the key.
+- **Organisational control** — signing requires several teams, regions or
+  companies to take part.
+
+The two approaches compose: every party seals its share with whatever local
+enclave `detect()` finds, which is the gap cb-mpc leaves to the application
+(section 3).
+
+### 7.2 What MPC can and cannot do for post-quantum keys
+
+This is the main constraint on the design, and it conflicts with
+"PQC by default":
+
+| Operation | State of the art | In `enclaveme-mpc` |
+|---|---|---|
+| Threshold Schnorr / EdDSA | Mature (FROST) | Yes — **Threshold** mode, via the `frost-*` crates |
+| Threshold ECDSA (P-256, secp256k1) | Mature (CGGMP-family, 2PC) | Not planned for now |
+| Threshold classical decryption (e.g. TDH2) | Mature | Later, if needed |
+| Threshold ML-DSA | Research: papers in 2026 (up to ~6 parties, or honest-majority at scale); no production library or NIST profile found | Research track (7.6) |
+| Threshold ML-KEM decapsulation | Possible with generic MPC; no practical library found | Research track (7.6) |
+
+So a key that is *never reassembled* can only be classical today. Closing
+that gap is the purpose of the research track in 7.6. Until it delivers, the
+virtual enclave offers a weaker but still useful mode for PQC keys, and a
+combination of the two:
+
+- **Threshold** (classical). DKG with no dealer; signing is an interactive
+  protocol; the private key never exists anywhere. Quantum-vulnerable.
+- **SharedAtRest** (PQC). The ML-DSA or ML-KEM seed is split with verifiable
+  secret sharing. To use it, *t* parties release their shares to a
+  **combiner**, which reassembles the key, performs the operation and
+  zeroizes. Secret sharing itself is information-theoretic, so it is not
+  weakened by a quantum computer. The exposure is the combiner's memory
+  during use, and the dealer's memory at generation. The combiner should be
+  an attested compute TEE; parties then release shares only against its
+  attestation evidence. Without one, the combiner is the calling process and
+  the mode is no stronger in use than HardwareSealed.
+- **Composite** (decision: the default for virtual-enclave signing keys). Both at once: a
+  Threshold classical signature *and* a SharedAtRest ML-DSA signature over
+  the same message; verifiers require both. An attacker without a quantum
+  computer must corrupt *t* parties, because compromising the combiner yields
+  only the ML-DSA half. An attacker with one can forge the classical half but
+  still needs the ML-DSA seed. This mirrors the hybrid-KEM argument in 6.1.
+  Encoding should follow the IETF composite-signature work rather than an
+  ad-hoc format (to be checked). This holds only while the classical curve
+  itself is sound, which is why the FROST half uses Ed448 rather than a
+  256-bit curve (7.6, 10.1).
+
+For KEM keys the equivalent is the hybrid KEM with the ML-KEM half
+SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
+
+### 7.3 Topologies
+
+| Topology | Parties | Typical use |
+|---|---|---|
+| 2-of-2 | A device and a co-signing service | Client keys without client hardware |
+| *t*-of-*n* servers | Machines in different regions, clouds or organisations | Service signing keys, release signing |
+| *t*-of-*n* across TEEs | Each party inside a different vendor's TEE; combiner in a TEE | Highest assurance; needs `enclaveme-verify` |
+| Secret release | Parties hold shares of a sealing key and release them against attestation | Attestation-gated secrets for a compute TEE, without a single trusted policy server |
+
+### 7.4 Architecture
+
+```rust
+// On each party's machine (long-running):
+enclaveme::mpc::Party::open("group.toml")?.serve()?;
+
+// Any authorised caller:
+let enclave = enclaveme::mpc::VirtualEnclave::connect("group.toml")?;
+let key = enclave.signing_key("release")?;     // same API as hardware
+let sig = key.sign(b"message")?;               // runs the protocol with t parties
+```
+
+`group.toml` lists the parties (address, identity public key), the threshold,
+and optionally the reference values each party must attest to.
+
+- **`VirtualEnclave`** implements `KeyEnclave`. `capabilities()` reports the
+  threshold, the party count and which modes are available.
+- **`Party`** holds one share per key. The share and the party's long-term
+  identity key are stored through the party's *local* `enclaveme` enclave
+  (HardwareSealed / TeeMemory where available, Software otherwise), using the
+  normal key store (5.7).
+- **`Transport`** is a small blocking trait, the same shape cb-mpc uses, so
+  it fits the sync API and callers can substitute their own:
+
+  ```rust
+  pub trait Transport {
+      fn send(&mut self, to: PartyId, msg: &[u8]) -> Result<()>;
+      fn receive(&mut self, from: PartyId) -> Result<Vec<u8>>;
+  }
+  ```
+
+  The built-in transport is TCP with the session layer in 7.5.
+- **`Scheme`** is the internal trait each protocol engine implements (keygen,
+  sign, refresh rounds as a state machine), keeping engines swappable (7.6).
+
+Key lifecycle:
+
+- **Generate** — dealerless DKG for Threshold keys; dealt (by the combiner)
+  and verifiably shared for SharedAtRest seeds.
+- **Use** — sign / decapsulate, each run under a unique session id.
+- **Refresh** — shares are re-randomised on a schedule without changing the
+  public key, so shares stolen at different times cannot be combined.
+- **Reshare** — add or remove parties, or change *t*.
+- **Backup** — each share is verifiably encrypted to a backup key (the PVE
+  idea from cb-mpc), using ML-KEM, so loss of a party is recoverable without
+  trusting whoever holds the backup to have stored the right thing.
+
+### 7.5 Channels between parties
+
+MPC protocols assume authenticated, confidential channels and are broken
+without them. Shares in transit are also a harvest-now-decrypt-later target,
+so the channel must be post-quantum even when the key being protected is
+classical.
+
+- Each party has a long-term ML-DSA identity key, listed in `group.toml`.
+- Sessions use P-384 + ML-KEM-1024 key exchange, mutual identity signatures
+  over the handshake transcript, and AEAD with ordered nonces.
+- When a party runs in a TEE, its attestation evidence carries its identity
+  key and the peer verifies evidence before the handshake, binding the
+  session to the measured code (the Oak Session pattern, section 3). This
+  step needs `enclaveme-verify` and arrives with it; before that, parties are
+  authenticated by identity key only.
+
+### 7.6 Implementation: our own MPC library
+
+Decision: **`enclaveme-mpc` is our own pure-Rust implementation**, in the
+role cb-mpc plays for classical cryptography but aimed at post-quantum keys.
+cb-mpc is not linked or wrapped. This is the long pole of the project: it
+needs research into PQ MPC primitives before it needs code, and it is the one
+place where `enclaveme` implements cryptographic protocols itself.
+
+Two tracks run in parallel so that a usable virtual enclave does not wait
+for the research.
+
+**Track A — engineering, no new cryptography.** Everything in 7.4 and 7.5
+that rests on well-understood building blocks: verifiable secret sharing,
+the SharedAtRest and Composite modes, party channels, refresh, reshare and
+backup. Built on RustCrypto primitives. This ships before any Track B code,
+in the final milestone (section 13).
+
+**Track B — research into PQ MPC primitives.** The goal is Threshold-mode
+(never reassembled) ML-DSA and ML-KEM. Work items, each starting with a
+written survey before any implementation:
+
+| Area | Question to answer | Starting points |
+|---|---|---|
+| Threshold ML-DSA | Which scheme gives signatures that verify with an *unmodified* FIPS 204 verifier, with dishonest-majority security for *n* ≤ 5, at what round and abort cost? | 2026 literature: Celi et al. (USENIX Security '26, small groups), Quorus 2.0 (honest majority, any *n*), masked-Lagrange reconstruction |
+| Threshold ML-KEM decapsulation | Is decapsulation under dishonest-majority MPC practical for *n* ≤ 5, including the re-encryption check? Or is a hybrid with a threshold-friendly KEM the better answer? | Generic secret-sharing MPC over the decapsulation circuit |
+| Lattice DKG | Dealerless generation of ML-DSA / ML-KEM keys whose public key is standard-format | Follows from the scheme chosen above |
+| PQ building blocks | PQ replacements for what cb-mpc gets from classical assumptions: base oblivious transfer, commitments, zero-knowledge proofs. Paillier-based techniques do not carry over. | Hash-based commitments; OT extension is symmetric-key and needs only PQ base OTs; lattice or hash-based proofs |
+| Verifiable backup | A PVE equivalent whose encryption is ML-KEM and whose proof is PQ-sound | Cut-and-choose over hash commitments as a baseline |
+| Side channels | Constant-time behaviour of rejection sampling and share arithmetic under MPC | `dudect`-style testing, as cb-mpc does |
+
+Entries in the "starting points" column are leads to evaluate, not chosen
+designs.
+
+Rules for Track B code:
+
+- Lives behind an `experimental` feature and a distinct protection mode
+  (`ThresholdExperimental`) until reviewed. Never selected by default.
+- Outputs must interoperate with standard verifiers and decapsulators; no
+  custom signature or ciphertext formats.
+- Each protocol has a written specification in the repo (as cb-mpc does)
+  before it is implemented, and known-answer plus adversarial tests.
+- Nothing from Track B is described as production-ready before an external
+  cryptographic review. Decision: a review will be commissioned; until then
+  the whole project is labelled an experiment (section 12).
+
+**Requirements for threshold ML-DSA and ML-KEM (decision):** secure against a
+**dishonest majority** (up to *t − 1* of *t* participants malicious, any *t ≤ n*),
+for **up to 5 parties**. This rules out honest-majority schemes such as
+Quorus 2.0 and makes the Celi et al. scheme the first candidate to evaluate:
+its authors describe it as dishonest-majority, for up to six parties, with
+standard-verifiable output (6.4). The survey must confirm that from the
+paper and establish its cost at ML-DSA-87. Threshold ML-KEM decapsulation has the same two requirements,
+which constrains the choice of generic MPC framework to one with
+dishonest-majority (malicious) security. The 5-party cap applies to PQ
+Threshold mode only; SharedAtRest has no such limit.
+
+**Classical threshold signing (decision):** the classical half of Composite
+mode reuses the existing pure-Rust `frost-*` crates for now rather than an
+in-house implementation. Decision: the curve is **Ed448** (`frost-ed448`),
+chosen over Ed25519 because the NSA advisory may be pointing at 256-bit
+curves (6.4, 10.1). The Ed448 crate is much less widely used than its
+Ed25519 sibling, which raises the bar for checking it before release. Their audit
+status is to be checked before release. Threshold ECDSA is not planned for
+now. FROST may be replaced by in-house code later if there is a reason to;
+nothing in the `Scheme` trait depends on it.
+
+### 7.7 Security assumptions
+
+- Fewer than *t* parties are corrupted at the same time (between refreshes).
+- **Users run all of their own parties** (decision). The project provides
+  the party software, not a hosted co-signing service; a phone's co-signer is
+  a server its owner or their organisation operates.
+- Parties are independent in practice: separate machines, credentials and,
+  ideally, operators and TEE vendors. *t*-of-*n* on one host is not a virtual
+  enclave.
+- Channels are authenticated (7.5) and every protocol run has a fresh session
+  id.
+- Availability is not guaranteed: *n − t + 1* unavailable or misbehaving
+  parties stop the key from being used.
+- A share is in its party's memory while a protocol runs. Sealing protects it
+  at rest only, unless the party is itself in a compute TEE.
+- SharedAtRest and Composite additionally trust the combiner during use and
+  the dealer during generation.
+- Operations are network round-trips: expect milliseconds to hundreds of
+  milliseconds per signature, not microseconds.
+
+## 8. Sealed blob format
+
+- `SealedBlob` is a versioned, self-describing envelope:
+  `magic | version | backend | kek-id | aead | nonce | ciphertext | tag`, with
+  caller AAD bound in.
+- Per-backend KEK: TPM storage-key-wrapped secret, optionally bound to PCR
+  policy; SNP derived key; on Apple and Windows whichever hardware path is
+  symmetric or PQ (see below); for the virtual enclave, a key released by
+  threshold.
+- **A KEK must be symmetric or post-quantum, never classical-asymmetric.**
+  The plan doc's "Secure Enclave ECIES" sealing wraps the PQC private key
+  under a P-256 key; anyone holding the blob and the P-256 public key could
+  unwrap it once P-256 is broken, which defeats the point of a PQC key
+  (10.1). On Apple the preferred paths are a native Secure Enclave ML-KEM key
+  where the OS has one, otherwise a Keychain item under device-only data
+  protection (symmetric keys held by the Secure Enclave). P-256 ECIES is a
+  last resort and is reported as such by `protection()`. Both alternatives
+  need confirming on real hardware.
+- Blobs are not portable across machines by design.
+
+### 8.1 TPM: keeping everything symmetric
+
+A TPM has more to offer here than the Secure Enclave, because it exposes
+symmetric primitives directly. Design for `enclaveme-tpm` (details to be
+confirmed against the TPM 2.0 specification and real devices):
+
+- **Sealing is already symmetric.** A sealed object's private part is
+  encrypted and integrity-protected with keys derived from the parent
+  storage key's internal seed, not with the parent's RSA/ECC key. The
+  asymmetric half of a storage key is used only for import/duplication and
+  for salted sessions, so `enclaveme-tpm` uses neither for sealing.
+- **Ask for 256-bit strength.** Default storage-key templates use AES-128
+  and SHA-256. The backend creates its storage key with AES-256 (and
+  SHA-384 where offered) when the TPM supports it, and reports when it had to
+  settle for less.
+- **Hardware-held HMAC key as a key-derivation root (decision: the default).**
+  Create a non-exportable HMAC key in the TPM and derive each PQC key's seed
+  as `HMAC_tpm(key, name)`. The seed is recomputed on demand, so no private
+  key material is stored on disk at all, and every use requires the TPM.
+  Trade-offs: keys cannot be backed up or migrated, and are lost if the TPM
+  is cleared; rotation means a new name or derivation counter. The seed is
+  still in process memory during use, so the mode remains HardwareSealed.
+  The key store (5.7) then holds only the public key, algorithm and
+  derivation counter for each name. Sealing a randomly generated key to a
+  blob stays available as an explicit option, and is what `seal()` uses for
+  caller data.
+- **Policy gating is hash-based.** PCR policy (boot state), auth values and
+  dictionary-attack lockout do not depend on elliptic curves and keep working
+  after a break. These can gate both sealing and the HMAC key.
+- **Sessions.** Salted sessions establish their key with ECDH or RSA against
+  a TPM key. For a discrete TPM, someone recording the bus could decrypt
+  those exchanges after a break. Where that matters, sessions are bound to a
+  high-entropy auth value instead, which keeps parameter encryption
+  symmetric. Not relevant to firmware TPMs and vTPMs in the same way.
+- **Native PQC.** TCG is reported to have added ML-KEM and ML-DSA to the TPM
+  2.0 library specification. Where a TPM implements them, keys become
+  HardwareNative and none of the above is needed for those keys. Until
+  hardware ships, this is the exception.
+
+TPM quotes and EK/AK certificates are classical signatures and are forgeable
+after a break, like all other attestation (10.1).
+
+## 9. Error model
+
+One `enclaveme_core::Error`, `#[non_exhaustive]`, with variants callers can
+act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
+`AuthRequired`, `KeyNotFound`, `QuorumUnavailable { have, need }`,
+`ToolMissing { tool, hint }`, `Backend { source }`. No backend error types
+leak into the public API.
+
+## 10. Threat model (to be expanded)
+
+In scope: a host OS, hypervisor or other process that can read disk and, for
+compute TEEs, read or tamper with guest memory from outside; compromise of
+fewer than *t* virtual-enclave parties; a harvest-now-decrypt-later adversary
+with a future quantum computer.
+
+Out of scope: physical attacks on the chip, side channels in TEE hardware, a
+compromised process holding a HardwareSealed key in memory, vulnerabilities
+in a vendor attestation chain, and denial of service.
+
+### 10.1 If P-256 (classical elliptic-curve cryptography) is broken
+
+There are two scenarios, and the December 2026 NSA advisory (6.4) makes the
+second one worth planning for:
+
+- **A quantum computer**, which breaks P-256, P-384, X25519, Ed25519 and RSA
+  together, at some future date. The table below assumes this case.
+- **A weakness specific to 256-bit curves** (P-256, X25519, Ed25519), which
+  some commentators read into the advisory. This would leave P-384 and RSA
+  standing, but could apply *now* and without a quantum computer. The
+  differences are listed after the table.
+
+What is left after a quantum break:
+
+| Component | After the break | Why |
+|---|---|---|
+| ML-DSA and ML-KEM keys, AEAD sealing | Secure | No dependence on elliptic curves |
+| Hybrid KEM (either pairing) | Secure, at the strength of the ML-KEM half alone | That is what the hybrid is for |
+| Party channels (P-384 + ML-KEM-1024, ML-DSA identities) | Secure, including traffic recorded earlier | Same |
+| TPM and SNP sealing | Expected secure | Wrapping is symmetric (to be confirmed per backend) |
+| Sealing under a P-256 key (Secure Enclave ECIES) | **Broken at rest** | Private key recoverable from the public key; see section 8 |
+| `LegacyP256HardwareOnly` signatures | **Broken** | Forgeable from the public key |
+| FROST half of a Composite signature | **Broken** | Forgeable from the public key |
+| Hardware attestation (SNP, TDX, SGX, Nitro, TPM) | **Forgeable** | Vendor attestation keys are ECDSA or RSA today |
+
+The cryptography protecting data and signatures survives. What is lost is
+every protection that today exists *only* for classical keys:
+
+- **Hardware-native protection.** The non-exportable half of a hybrid key is
+  the P-256 half. Once it is derivable from the public key, the key is only
+  as well protected as its ML-KEM half: HardwareSealed, i.e. in process
+  memory while in use.
+- **Never-reassembled threshold protection.** A Composite signing key falls
+  back to its ML-DSA half, which is SharedAtRest: an attacker no longer needs
+  *t* parties, only the combiner's memory during one signing operation (or
+  the dealer's at generation). Fixing this is the purpose of MPC Track B.
+- **Attestation.** Anything gated on hardware attestation (share release to a
+  combiner, attested channels, vendor-diverse parties) can be fooled by forged
+  evidence until TEE vendors ship post-quantum attestation keys. That is
+  outside this project's control. Forgery needs the quantum computer at the
+  time of the attack, so it does not expose anything retroactively. Parties
+  are therefore always authenticated by pre-provisioned ML-DSA identity keys
+  as well, never by attestation alone.
+
+**If only 256-bit curves are weak.** The defaults are chosen to survive this
+case: the default hybrid KEM and the party channels use P-384, and the FROST
+half of a Composite signature uses Ed448. What would still be broken is
+anything on P-256, X25519 or Ed25519: the P-256 and X25519 hybrid pairings'
+classical halves (the ML-KEM half still holds), Secure Enclave P-256 keys,
+`LegacyP256HardwareOnly`, and attestation signed with P-256 (understood to
+include Intel TDX/SGX quotes, most TPM attestation keys, and phone key
+attestation). Attestation signed with P-384 (understood to include AMD
+SEV-SNP and AWS Nitro) would survive. The important difference from the
+quantum case is timing: this could apply *today*, so nothing in this design
+relies on a 256-bit curve alone for anything, even in the short term.
+
+In short: after the break the system is as secure as its PQC keys in their
+weakest location (one machine's memory during use), and no longer benefits
+from hardware isolation or from splitting trust across parties, except where
+hardware-native PQC or Track B threshold PQC is in place.
+
+## 11. Testing
+
+- `enclaveme-core`: unit tests + the opt-in software backend.
+- TPM: `swtpm` in CI.
+- SNP/TDX/Nitro guest side: recorded-report fixtures in CI; live tests on
+  cloud instances (manual or a self-hosted runner).
+- MPC: all parties in one process over an in-memory transport in CI;
+  multi-process over TCP as an integration test; fault injection (dropped,
+  reordered, malicious messages); known-answer tests; threshold outputs
+  checked against unmodified `ml-dsa` / `ml-kem` verifiers; constant-time
+  tests on secret-dependent code.
+- Apple: macOS runners for build; Secure Enclave tests need real hardware and
+  a signed binary with entitlements. The iOS simulator has no Secure Enclave.
+- Android: emulator in CI (software-backed Keystore); StrongBox and
+  TEE-backed paths need physical devices.
+- NVIDIA: recorded evidence fixtures in CI; live tests need a GPU
+  confidential VM from a cloud provider.
+- Bindings: generated Swift and Kotlin packages built and smoke-tested in CI.
+- SGX / VBS host side: real hardware or nested-virtualisation runners; plan
+  TBD with the SDK milestone.
+
+## 12. MSRV, licence and crate names
+
+**MSRV** is the *Minimum Supported Rust Version*: the oldest compiler the
+crates promise to build with, declared as `rust-version` in `Cargo.toml` so
+users on an older toolchain get a clear message instead of a compile error.
+A low MSRV helps distro packagers and slow-moving companies; a high one lets
+the code use newer language features and newer dependencies.
+
+Decision: **Rust 1.95, edition 2024**, for the whole workspace. The floor is
+set by dependencies: `ml-kem` and `ml-dsa` need 1.87 and `tpm2-protocol`
+needs 1.95. Policy: MSRV may rise in a minor release, never in a patch
+release, and stays at least six months behind the current stable. CI builds
+on both MSRV and stable.
+
+Licence: `MIT OR Apache-2.0`.
+
+**Experimental status (decision).** This project is an experiment. Every
+README in the repository, the root one and each crate's, carries a bold
+notice saying so as its first line after the title, and that notice stays
+until an external review has been completed and the maintainers decide
+otherwise. CI should fail if a README lacks it.
+
+Crate names reserved on crates.io (as `0.0.0` placeholders):
+`enclaveme`, `enclaveme-core`, `enclaveme-tpm`, `enclaveme-cvm`,
+`enclaveme-nitro`, `enclaveme-apple`, `enclaveme-win`, `enclaveme-mpc`,
+`enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`, `enclaveme-android`,
+`enclaveme-ffi`, `enclaveme-nvidia`.
+
+## 13. Milestones
+
+1. **v0.1** — `enclaveme-core`, facade with the simple API and key store,
+   opt-in software backend; `enclaveme-tpm` (pure Rust; keys, sealing, PQC
+   native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
+   `enclaveme-nitro` guest side.
+2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
+   Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
+3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+   bindings.
+4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+   then VBS, then SGX via Gramine.
+5. **Verification** — `enclaveme-verify` (including GPU evidence) and
+   attested channels.
+6. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
+   Composite signatures, PQ party channels, refresh and backup, the
+   client-party role for phones, attested parties and combiner. Then
+   Track B (7.6): written specifications, experimental threshold ML-DSA,
+   threshold ML-KEM, external review.
+
+The Track B literature survey can start at any time, since it is reading
+rather than code. Track B is open-ended research; no date is promised for
+PQ Threshold mode.
+
+## 14. Decisions
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | v0.1 backends | TPM 2.0, SEV-SNP/TDX guests, Nitro Enclaves |
+| 2 | Compute scope | Full enclave SDK, sequenced after guest side |
+| 3 | PQC default on key hardware | Hardware-native where available, else sealed; mode always reported |
+| 4 | Attestation verification | Separate crate, later |
+| 5 | Crypto provider | RustCrypto |
+| 6 | API style | Sync |
+| 7 | No hardware | `NoEnclave`; opt-in software backend, never auto-selected |
+| 8 | Licence | MIT OR Apache-2.0 |
+| 9 | `ComputeEnclave: KeyEnclave` | Dropped; independent traits + `SoftwareKeys` adapter |
+| 10 | SGX authoring model | LibOS (Gramine) |
+| 11 | SDK target order | Nitro parent → VBS → SGX |
+| 12 | Build tooling | `cargo enclaveme` wrapper over vendor tools |
+| 13 | Key storage | Library-managed, named keys; `KeyStore` trait as escape hatch |
+| 14 | TPM stack | Pure Rust (`tpm2-protocol` + own transport and sessions) |
+| 15 | Azure CVMs | SNP via vTPM in v0.1; TDX in v0.2 |
+| 16 | Hybrid KEM | Three pairings; P-384 + ML-KEM-1024 default wherever P-384 is available, P-256 pairing on P-256-only hardware |
+| 17 | Virtual enclave | `enclaveme-mpc`, exposed as a `KeyEnclave` |
+| 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
+| 19 | Classical threshold signing | Reuse `frost-*` crates for now; no threshold ECDSA |
+| 20 | Threshold ML-DSA and ML-KEM requirements | Dishonest majority, up to 5 parties |
+| 21 | Sealing keys | Symmetric or post-quantum only; never classical-asymmetric |
+| 22 | TPM key default | Seeds derived from a TPM-held HMAC key; nothing private on disk |
+| 23 | Mobile | In scope: iOS in v0.2, Android in v0.3, with Swift and Kotlin bindings |
+| 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM; driver library loaded directly at run time |
+| 25 | MSRV | Rust 1.95, edition 2024 |
+| 26 | Virtual-enclave signing default | Composite (FROST + shared-at-rest ML-DSA) |
+| 27 | FROST curve | Ed448 |
+| 28 | Ordering | Virtual enclave is the last milestone |
+| 29 | Hybrid KEM combiners | Published constructions only: X-Wing and the HPKE-PQ `MLKEM768-P256` / `MLKEM1024-P384` |
+| 30 | Co-signing service | None; users run all of their own parties |
+| 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
+| 32 | Dependency licences | Permissive only; no GPL/AGPL; UniFFI (MPL-2.0) accepted for bindings |
+
+## 15. Open questions
+
+None at present. Items still to be confirmed during implementation are
+marked where they occur (platform details for Android, TPM and NVIDIA; the
+threshold ML-DSA candidate's cost at ML-DSA-87; audit status of the FROST
+crates; the draft status of the hybrid KEM constructions).
