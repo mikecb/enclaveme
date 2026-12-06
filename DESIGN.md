@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 6** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 7** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -643,7 +643,7 @@ nothing in the `Scheme` trait depends on it.
 ### 8.1 TPM: keeping everything symmetric
 
 A TPM has more to offer here than the Secure Enclave, because it exposes
-symmetric primitives directly. Proposed for `enclaveme-tpm` (details to be
+symmetric primitives directly. Design for `enclaveme-tpm` (details to be
 confirmed against the TPM 2.0 specification and real devices):
 
 - **Sealing is already symmetric.** A sealed object's private part is
@@ -655,13 +655,17 @@ confirmed against the TPM 2.0 specification and real devices):
   and SHA-256. The backend creates its storage key with AES-256 (and
   SHA-384 where offered) when the TPM supports it, and reports when it had to
   settle for less.
-- **Hardware-held HMAC key as a key-derivation root (proposed default).**
+- **Hardware-held HMAC key as a key-derivation root (decision: the default).**
   Create a non-exportable HMAC key in the TPM and derive each PQC key's seed
   as `HMAC_tpm(key, name)`. The seed is recomputed on demand, so no private
   key material is stored on disk at all, and every use requires the TPM.
   Trade-offs: keys cannot be backed up or migrated, and are lost if the TPM
   is cleared; rotation means a new name or derivation counter. The seed is
   still in process memory during use, so the mode remains HardwareSealed.
+  The key store (5.7) then holds only the public key, algorithm and
+  derivation counter for each name. Sealing a randomly generated key to a
+  blob stays available as an explicit option, and is what `seal()` uses for
+  caller data.
 - **Policy gating is hash-based.** PCR policy (boot state), auth values and
   dictionary-attack lockout do not depend on elliptic curves and keep working
   after a break. These can gate both sealing and the HMAC key.
@@ -818,6 +822,8 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
 | 19 | Classical threshold signing | Reuse `frost-*` crates for now; no threshold ECDSA |
 | 20 | Threshold ML-DSA and ML-KEM requirements | Dishonest majority, up to 5 parties |
+| 21 | Sealing keys | Symmetric or post-quantum only; never classical-asymmetric |
+| 22 | TPM key default | Seeds derived from a TPM-held HMAC key; nothing private on disk |
 
 ## 15. Open questions
 
@@ -832,7 +838,4 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
 7. External cryptographic review for Track B: who, and what budget?
-8. TPM default: derive PQC key seeds from a hardware-held HMAC key (nothing
-   on disk, no backup or migration), or seal randomly generated keys (blob on
-   disk, same limits on migration)? (8.1)
-9. Claims in 6.4 still need primary sources.
+8. Claims in 6.4 still need primary sources.
