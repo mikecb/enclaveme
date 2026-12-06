@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 25** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 26** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -1070,7 +1070,8 @@ the primary document was not read, that is said.
   The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
   the Azure path.
 - Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
-- Virtual enclave: `frost-ed448` for the classical threshold half, only if
+- Virtual enclave: secret sharing uses `p384` for field arithmetic only
+  (7.8) and `sha2`. `frost-ed448` for the classical threshold half, only if
   Composite mode is built (7.2, 7.6).
 - Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
   own files must be shared, our code is unaffected), accepted as the one
@@ -1134,7 +1135,7 @@ combination of the two:
 - **Threshold** (classical). DKG with no dealer; signing is an interactive
   protocol; the private key never exists anywhere. Quantum-vulnerable.
 - **SharedAtRest** (PQC). The ML-DSA or ML-KEM seed is split with verifiable
-  secret sharing. To use it, *t* parties release their shares to a
+  secret sharing (7.8). To use it, *t* parties release their shares to a
   **combiner**, which reassembles the key, performs the operation and
   zeroizes. Secret sharing itself is information-theoretic, so it is not
   weakened by a quantum computer. The exposure is the combiner's memory
@@ -1342,6 +1343,61 @@ to; nothing in the `Scheme` trait depends on it.
   classical today (10.1).
 - Operations are network round-trips: expect milliseconds to hundreds of
   milliseconds per signature, not microseconds.
+
+### 7.8 Verifiable secret sharing
+
+Decision: a secret is split with **Shamir's scheme over a prime field, and
+made checkable with hash commitments and one challenge derived by
+hashing**. The specification, with the argument for why it holds and a test
+vector, is `crates/enclaveme-mpc/SPEC.md`, section 1; it was written before
+the code, as 7.6 requires of every protocol.
+
+The usual ways to make Shamir's scheme checkable do not fit. Feldman's
+publishes values from which a quantum computer recovers the secret, which
+is not acceptable for a post-quantum seed. Pedersen's keeps the secret safe
+regardless but lets a dealer with a quantum computer cheat, and brings an
+elliptic curve into a path that otherwise has none. The scheme chosen uses a
+hash function and field arithmetic, and nothing else:
+
+- The dealer picks the secret's polynomial and a second, random polynomial
+  of the same degree, the mask. For each party it publishes one hash, over
+  that party's share, the mask's value at the same point, and a secret
+  random salt.
+- A challenge is derived by hashing all of those. The dealer publishes the
+  mask plus the challenge times the secret's polynomial, as exactly as many
+  coefficients as the threshold. The mask hides the secret in it.
+- A party checks its own share against that polynomial and its own hash,
+  alone. If a dealer hands out shares that do not lie on one polynomial of
+  the right degree, the check fails for someone, except with a probability
+  around 2^-256.
+- The combiner runs the same check on every share it is given, so a wrong
+  share is never used and its party is named. Any quorum of shares that
+  pass gives the same secret.
+
+Rules that go with it:
+
+- **Everyone accepts, or the dealing is redone.** A dealing comes into use
+  only when every party has checked its share against the same dealing.
+  There is no complaint round.
+- **Every dealing and every share carries a version.** A change of scheme
+  is a new version, and a secret moves to it by **reshare** (7.4): a quorum
+  releases to an attested enclave, which combines and deals again. This is
+  the way forward if a better post-quantum scheme is standardised (NIST's
+  threshold call is collecting candidates), and the way to change the
+  threshold or the parties.
+- **Nothing published about a secret rests on elliptic curves or
+  factoring.**
+
+The field is the integers modulo the order of the P-384 group, used purely
+as a prime field because a constant-time implementation is already a
+dependency; no curve point is computed. Secrets are 32 bytes, which is what
+every key in `enclaveme` is derived from.
+
+The construction is published work, not ours: it goes back to Gennaro,
+Rabin and Rabin (1998), and in this hash-based form it is, as far as we can
+tell, the scheme Π_LA of Baghery's Π framework (IACR ePrint 2023/1669). The
+specification was written without access to the paper's full text and has
+not yet been compared with it line by line (section 15).
 
 ## 8. Sealed blob format
 
@@ -1600,6 +1656,8 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    (2.1, 7.3): verifiable secret sharing, the post-quantum party channel
    (7.5), parties that release a share only to an enclave whose evidence
    matches, the policy hook and party roles.
+   *Done so far:* verifiable secret sharing (7.8), specified and checked
+   against a second, independent implementation.
 4. **Virtual enclave, engineering track** — the rest of `enclaveme-mpc`
    Track A (7.6): SharedAtRest keys behind the `KeyEnclave` API with an
    attested combiner, refresh, reshare, backup, and rollback-proof state
@@ -1690,25 +1748,18 @@ PQ Threshold mode.
 | 50 | Azure vTPM | Runs inside the VM's protected memory and is vouched for by the hardware report, so it may be used, unlike a host-run vTPM (4, 5.5) |
 | 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access. Stated plainly. An application secret mixed into the derivation is a planned option (8.1) |
 | 52 | Checking without the data | `matches_digests` is first-class beside `matches`; salted commitments for guessable inputs are the application's; the nonce is for freshness only (5.9) |
+| 53 | Verifiable secret sharing | Shamir over a prime field with hash commitments and one hashed challenge; everyone accepts or the dealing is redone; a version on every dealing and share, with reshare as the way to another scheme; nothing curve-based is published about a secret. Feldman and Pedersen are not used (7.8) |
 
 ## 15. Open questions
 
-1. **Which verifiable secret sharing for attested secret release?** The
-   classical choices do not fit as they are. Feldman's scheme publishes
-   values from which a quantum computer recovers the secret, which is not
-   acceptable for a post-quantum seed. Pedersen's keeps the secret safe
-   regardless but lets a dealer with a quantum computer cheat, and brings
-   an elliptic curve into a path that otherwise has none. Proposal: plain
-   Shamir sharing over a 256-bit-or-larger field with **hash commitments**:
-   the dealer publishes a digest of each share and of the secret (for a key
-   seed, the public key already commits to it). A party checks its own
-   share on receipt; the combiner checks every released share before using
-   it and the reassembled secret after, so a wrong share is caught and
-   attributed. What this does not give is a proof, at dealing time, that
-   all shares lie on one polynomial without anyone reassembling; the
-   dealer is either the secret's owner or an attested enclave, and a bad
-   dealing is caught at first use. Nothing in it depends on elliptic
-   curves.
+1. **Does the secret-sharing specification match the published scheme?**
+   The scheme in 7.8 was specified from the idea and from the papers'
+   abstracts, with its own argument for why it holds, because the full
+   text of ePrint 2023/1669 could not be fetched at the time. It should be
+   compared with the paper line by line, and any difference either removed
+   or justified in the specification. This does not block building on it,
+   since the version field lets a corrected scheme replace it, but nothing
+   should be described as following the paper until it is done.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA
