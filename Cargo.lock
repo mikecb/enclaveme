@@ -278,6 +278,7 @@ version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
  "enclaveme-cvm",
+ "enclaveme-mpc",
  "enclaveme-tpm",
  "enclaveme-verify",
  "sha2",
@@ -332,6 +333,13 @@ version = "0.1.0-dev"
 [[package]]
 name = "enclaveme-mpc"
 version = "0.1.0-dev"
+dependencies = [
+ "enclaveme-core",
+ "enclaveme-verify",
+ "p384",
+ "sha2",
+ "zeroize",
+]
 
 [[package]]
 name = "enclaveme-nitro"

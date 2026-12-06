@@ -50,7 +50,8 @@ pub(crate) fn failure(what: &'static str) -> Error {
     Error::Backend(Box::new(Failure(what)))
 }
 
-pub(crate) fn fill_random(out: &mut [u8]) -> Result<()> {
+/// Fills a buffer from the operating system's random source.
+pub fn fill_random(out: &mut [u8]) -> Result<()> {
     getrandom::fill(out).map_err(|_| failure("the system random source failed"))
 }
 

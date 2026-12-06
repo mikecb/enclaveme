@@ -66,6 +66,12 @@ pub enum Error {
         /// Parties needed.
         need: u8,
     },
+    /// A party's share of a secret does not belong to the dealing it was
+    /// checked against: it was changed, or it comes from another dealing.
+    ShareRejected {
+        /// The party the share claims to come from.
+        party: u8,
+    },
     /// An external tool the operation depends on is not installed.
     ToolMissing {
         /// The tool's name.
@@ -115,6 +121,9 @@ impl fmt::Display for Error {
                     f,
                     "only {have} of the {need} required parties are reachable"
                 )
+            }
+            Error::ShareRejected { party } => {
+                write!(f, "the share from party {party} does not match the dealing")
             }
             Error::ToolMissing { tool, hint } => write!(f, "{tool} is not installed: {hint}"),
             Error::Store(message) => write!(f, "key store error: {message}"),

@@ -1,0 +1,549 @@
+# enclaveme-mpc specification
+
+**EXPERIMENT. Nothing here has been audited or reviewed.** Section 1.10 says
+exactly what has and has not been checked.
+
+Each protocol in `enclaveme-mpc` is written down here before it is
+implemented. So far there are two: splitting a secret into shares that can
+be checked (section 1), and a party releasing its share to an enclave that
+proves what it is (section 2).
+
+## 1. Verifiable secret sharing, version 1
+
+### 1.1 What it does
+
+A **dealer** splits a 32-byte secret into *n* **shares**, one per party, and
+publishes a **dealing**: a public record that every share can be checked
+against.
+
+- Any *t* shares give the secret back. Fewer than *t* say nothing about it.
+- A party can check its own share against the dealing, alone, without
+  talking to anyone and without learning anything about the other shares.
+- Every share that passes the check lies on one polynomial that the dealing
+  fixes. So any *t* shares that pass give the *same* secret, whoever picks
+  them, and a share that was changed, or that belongs to another dealing,
+  fails and is attributed to its party.
+
+It uses a hash function and arithmetic in a prime field, and nothing else.
+Nothing about the secret is published in a form that rests on elliptic
+curves or factoring, which is why Feldman's and Pedersen's schemes are not
+used (DESIGN.md, decision 53).
+
+### 1.2 Notation
+
+- *q* is the prime
+  `ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973`
+  (hexadecimal, 384 bits). **F** is the integers modulo *q*. This happens to
+  be the order of the NIST P-384 group, chosen only because a constant-time
+  implementation of the field is already a dependency. No curve point is
+  ever computed, and nothing relies on discrete logarithms.
+- A field element is written as 48 bytes, big-endian, and must be below *q*.
+  A reader rejects anything else.
+- H is SHA-512. ‖ joins byte strings. Labels in quotes are ASCII, with no
+  terminator.
+- *t* is the threshold and *n* the number of parties, with
+  2 ≤ *t* ≤ *n* ≤ 255. Parties are numbered 1 to *n*; party *i*'s share is
+  the polynomial's value at *x* = *i*.
+- `context` is 0 to 255 bytes chosen by the application to say what the
+  secret is for (a group and a key name, say). It is public.
+- `header` = `01` ‖ *t* ‖ *n* ‖ len(`context`) ‖ `context`, where the first
+  byte is the version of this scheme and each of the next three is one byte.
+- "A random field element" is 48 bytes from the system's random source,
+  read as a big-endian integer and reduced modulo *q*. (*q* is so close to
+  2^384 that the result is within 2^-190 of uniform.)
+
+### 1.3 Dealing
+
+Given a 32-byte `secret`, *t*, *n* and `context`:
+
+1. Let a_0 be `secret` read as a big-endian integer, and a_1 … a_(t−1)
+   random field elements. *f*(x) = a_0 + a_1·x + … + a_(t−1)·x^(t−1).
+2. Let b_0 … b_(t−1) be random field elements.
+   *r*(x) = b_0 + b_1·x + … + b_(t−1)·x^(t−1). This is the **mask**.
+3. For each party *i* from 1 to *n*: let s_i = *f*(i), m_i = *r*(i), and
+   let salt_i be 32 random bytes. The party's **commitment** is
+
+   c_i = H("enclaveme/v1/sharing/commit" ‖ `header` ‖ *i* ‖ s_i ‖ m_i ‖ salt_i)
+
+   with *i* as one byte.
+4. The **challenge** is
+
+   d = the first 48 bytes of
+   H("enclaveme/v1/sharing/challenge" ‖ `header` ‖ c_1 ‖ … ‖ c_n),
+   read as a big-endian integer and reduced modulo *q*.
+5. The **response** is the polynomial *z* = *r* + d·*f*, that is
+   z_k = b_k + d·a_k for k from 0 to *t* − 1.
+
+The dealing is `header`, the commitments and the response. Party *i*'s share
+is (*i*, s_i, salt_i). The dealer gives each party its share over a private
+channel, gives everyone the dealing, and then forgets *f*, *r*, the shares
+and the salts.
+
+### 1.4 Checking a share
+
+Given a dealing and a share (*i*, s, salt):
+
+1. Fail unless 1 ≤ *i* ≤ *n*.
+2. Compute d from the dealing as in step 4 above.
+3. Compute m = *z*(i) − d·s.
+4. Pass if and only if
+   H("enclaveme/v1/sharing/commit" ‖ `header` ‖ *i* ‖ s ‖ m ‖ salt) = c_i.
+
+### 1.5 Combining
+
+Given a dealing and shares from at least *t* different parties:
+
+1. Check every share as in 1.4. Stop at the first that fails and name its
+   party.
+2. Take *t* of them, with party numbers x_1 … x_t, and interpolate at zero:
+   a_0 = Σ_i s_i · Π_(j≠i) x_j / (x_j − x_i).
+3. Fail if a_0 ≥ 2^256. Otherwise the secret is a_0 as 32 big-endian bytes.
+
+Which *t* are taken does not matter (1.8). Step 3 can fail only if the
+dealer shared a value that is not a 32-byte secret; every quorum then gets
+the same failure.
+
+### 1.6 Encodings
+
+A dealing, 4 + len(`context`) + 64·*n* + 48·*t* bytes:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| *t* | 1 |
+| *n* | 1 |
+| length of `context` | 1 |
+| `context` | 0 to 255 |
+| c_1 … c_n | 64 each |
+| z_0 … z_(t−1) | 48 each |
+
+A share, 82 bytes. It is secret.
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| *i* | 1 |
+| s_i | 48 |
+| salt_i | 32 |
+
+A reader rejects a wrong version, *t* or *n* out of range, a field element
+that is not below *q*, and any input that is shorter or longer than its
+fields say. The response always has exactly *t* coefficients, so its degree
+cannot be too high; this is part of what makes the check sound.
+
+The **dealing id** is H("enclaveme/v1/sharing/id" ‖ the encoded dealing).
+It names one dealing in messages and records.
+
+### 1.7 Rules for using it
+
+- **Everyone accepts, or the dealing is redone.** A dealing comes into use
+  only when all *n* parties have checked their shares against the same
+  dealing id and said so. If any party's check fails or a party is silent,
+  the dealer deals again from the start, with fresh randomness. There is no
+  complaint round and no argument about who was at fault. Without this
+  rule a dealer could give one party a useless share, or show different
+  parties different dealings; the secret would still be fixed, but fewer
+  parties than expected could take part in recovering it.
+- **The combiner checks every share it is given** (1.5), so a wrong share
+  never reaches the interpolation and its party is named.
+- **Salts are secret and never reused.** A party's commitment hides its
+  share only because nobody else knows the salt. For a secret that can be
+  guessed, the salts are all that stops a guess being tested against the
+  commitments.
+- **The dealer sees the secret.** The dealer is either the secret's owner or
+  an attested enclave. This scheme checks the dealer's consistency, not its
+  discretion.
+- **A new dealing of the same secret must use a new polynomial and a new
+  mask.** Two dealings with the same mask and different challenges would
+  give the secret away.
+
+### 1.8 Why it holds
+
+This is the argument the design rests on. It treats H as a random function.
+
+**A dealing fixes one polynomial.** A commitment is a hash, so the dealer
+knows at most one (s_i, m_i, salt_i) behind each c_i, and knows it before
+the challenge d exists, because d is a hash of all the commitments. Take
+every party whose committed values would pass the check, and call that set
+S. Let *s*(x) and *m*(x) be the polynomials of degree below |S| through the
+committed s_i and m_i. Passing the check means m_i + d·s_i = *z*(i) for
+every *i* in S, so *m* + d·*s* and *z* agree at |S| points and both have
+degree below |S|; they are the same polynomial. But *z* has degree below
+*t*, since it is sent as *t* coefficients. If *s* had a non-zero coefficient
+s_k at some power k ≥ *t*, the same coefficient of *m* + d·*s* would have to
+be zero: m_k + d·s_k = 0. Both m_k and s_k were fixed before d was known, so
+this holds for exactly one value of d out of about 2^384. A dealer who can
+try 2^128 sets of commitments still succeeds with probability about 2^-256.
+So, except with that probability, the shares that pass all lie on one
+polynomial of degree below *t*, and any *t* of them interpolate to the same
+a_0.
+
+A share that was altered after dealing fails, because finding different
+values with the same hash is finding a collision.
+
+**Fewer than *t* shares say nothing.** Someone holding *t* − 1 shares and
+the dealing knows *f* and *r* at *t* − 1 points each. Each polynomial has
+*t* coefficients, so each still has one unknown: for *f* it is the secret,
+and for *r* it is, say, b_0, which is uniformly random and independent of
+everything else. The response *z* = *r* + d·*f* adds one new fact,
+z_0 = b_0 + d·a_0, and b_0 hides a_0 in it completely. So the shares and the
+response together are distributed the same way whatever the secret is; this
+part does not depend on any computational assumption. What is left is the
+other parties' commitments. Each is a hash of values that include a 32-byte
+salt nobody else has, so it can be tested against a guess only by also
+guessing the salt.
+
+**Against a quantum computer.** Every step above uses only the hash
+function: that collisions and preimages cannot be found, and that its
+output cannot be predicted. SHA-512 keeps a wide margin on all three (the
+best known quantum collision search on a 512-bit hash takes about 2^170
+operations, and finding a 32-byte salt takes about 2^128). The field
+arithmetic involves no hardness assumption at all. What is *not* given here
+is a formal proof in the quantum random-oracle model; 1.10 says what the
+paper offers on that.
+
+### 1.9 What it does not give
+
+- **No guarantee that the dealing can be completed.** A party can refuse to
+  accept a good dealing, and the rule in 1.7 then stops it coming into use.
+  The remedy is to deal again without that party.
+- **No proof at dealing time that the secret is a valid 32-byte value**, or
+  that it is the secret the dealer claims (the seed of a particular public
+  key, say). The first is caught when combining (1.5, step 3). The second is
+  for the application: a key seed can be checked against its public key
+  after combining.
+- **No protection for the secret while the dealer or the combiner holds
+  it.** That is what the attested enclave around each of them is for.
+- **No refresh or reshare yet.** Both are planned on top of this (1.11).
+
+### 1.10 Where it comes from, and what has been checked
+
+The construction is published work. It is the scheme **Π_LA** of Karim
+Baghery, *Π: A Unified Framework for Computational Verifiable Secret
+Sharing* (IACR ePrint 2023/1669, version of 26 February 2025), in the form
+that adds a random value to each commitment: Figure 2 of the paper with the
+changes of Figure 5. The paper presents it as a stronger version of the
+simple scheme of Gennaro, Rabin and Rabin (*Simplified VSS and fast-track
+multiparty computations*, PODC 1998) and as an improvement on Atapoor,
+Baghery, Cozzo and Pedersen, *VSS from Distributed ZK Proofs and
+Applications* (Asiacrypt 2023, ePrint 2023/992).
+
+This section has been **compared with the paper line by line**. The core is
+the same:
+
+| | Paper (Figures 2 and 5) | Here |
+|---|---|---|
+| Polynomials | *f* with *f*(0) the secret, and a random *r* of the same degree | the same (1.3, steps 1 and 2) |
+| Commitments | c_i = H(f_i, r_i, γ_i) | the same, with a label, `header` and *i* hashed in front |
+| Challenge | d = H(c_1, …, c_n) | the same, with a label and `header` hashed in front |
+| Response | *z* = *r* + d·*f*, published with the commitments | the same |
+| Share check | *z* has the right degree, and c_i = H(f_i, *z*(i) − d·f_i, γ_i) | the same; the degree is fixed by the encoding (1.6) |
+| Reconstruction | each share is checked the same way, then enough of them are interpolated | the same (1.5) |
+
+The paper counts differently: its *t* is the polynomial's degree, so *t* + 1
+shares are needed. Here *t* is the number of shares needed and the degree is
+*t* − 1.
+
+The differences:
+
+1. **No complaint round, and no honest-majority requirement.** The paper
+   works with *n* ≥ 2*t* + 1 in its numbering (more than half the parties
+   honest) and lets a party that rejects its share complain in public; the
+   dealer then publishes that share, and is disqualified if too many
+   complain. That gives a guarantee this section does not: that the honest
+   parties can always finish. Here any 2 ≤ *t* ≤ *n* is allowed and a
+   dealing that anyone rejects is thrown away (1.7). What is kept is that
+   the dealing fixes one secret; what is given up is the promise that a
+   dealing completes, as 1.9 says. The paper's theorem is stated for its
+   setting, so for ours the argument is the one in 1.8, which does not
+   count honest parties.
+2. **More is hashed.** The label, the version, *t*, *n*, the context and
+   the party's number go into the hashes. These are additions; they tie a
+   commitment to one dealing and one party and take nothing away.
+3. **Shares go to a combiner, not to everyone.** The paper has parties
+   publish their shares to reconstruct. Here they are released to one
+   attested enclave (section 2), which runs the paper's check.
+4. **A range check on the result** (1.5, step 3), because a secret here is
+   32 bytes and not any field element.
+5. **Parameters.** The paper allows a ring or a field and says a field of
+   cryptographic size needs one round, with an error below 2^-λ; its
+   measurements use a 256-bit field and SHA-256. Here the field has 384
+   bits and the hash is SHA-512.
+
+What the papers prove, and what they leave:
+
+- The Π paper's Theorem 3.1 shows, in the random-oracle model with a hiding
+  and binding commitment, that reconstruction gives one secret and that
+  fewer than the threshold learn nothing. The argument in 1.8 reaches the
+  same two conclusions by a slightly different route and is ours.
+- For a quantum attacker, the Π paper requires the commitment hash to be
+  quantum-secure and the challenge hash to be a quantum random oracle, and
+  says its proof "can be adapted" along the lines of the 2023 paper's. It
+  does not write that proof out.
+- The 2023 paper does prove security in the quantum random-oracle model
+  (its Theorem 1 and Lemmas 2 and 3), and that proof has been read. It is
+  for that paper's own scheme, which commits to each share and to each mask
+  value **separately**; Π_LA, and so this section, commits to both in
+  **one** hash. The proof needs the commitment to be *collapsing* (a
+  property a random oracle has, and which SHA-512 is assumed to have) and
+  hiding against a quantum attacker, with a random value of λ bits and an
+  output of 2λ bits; the 32-byte salt and 64-byte commitment here are that
+  shape for λ = 256.
+- That proof takes its method from Beullens, Disson, Pedersen and
+  Vercauteren, *CSI-RAShi: Distributed Key Generation for CSIDH* (PQCrypto
+  2021, ePrint 2020/1323), appendix A, which has also been read. The
+  method is to show three things about the underlying three-move protocol
+  and then apply a general theorem about deriving challenges by hashing
+  (Don, Fehr, Majenz and Schaffner, CRYPTO 2019): the challenge space is
+  large; two accepting answers to different challenges give either the
+  polynomial or a collision; and, because the commitment is collapsing and
+  enough evaluations fix a polynomial, an accepting answer is in effect
+  unique. Hiding is argued separately, from a result of Unruh (Asiacrypt
+  2017). Those general results are used as cited and have not been read.
+- Its soundness statement is for any set of more than (its) *t* parties
+  whose checks pass, whatever *n* is. Honest majority enters only so that
+  such a set of honest parties is sure to exist. That is the same split as
+  in difference 1: uniqueness does not need an honest majority, completing
+  does.
+
+So the gap that remains is narrow and specific: **nobody has written out
+the quantum random-oracle proof for the one-commitment form used here**; the
+Π paper asserts it follows from the two-commitment proof. Our reading is
+that it does: each of the three properties above holds for the
+one-commitment form by the same argument (the second is the Π paper's own
+uniqueness argument, and the third uses only that the commitment is
+collapsing and that *t* evaluations fix the response). That is an
+assessment, not a proof. It, the additions listed above, and the argument
+in 1.8 are in scope for the external review.
+
+`reference/sharing_v1.py` is a second implementation of this section,
+written from this text and independent of the Rust code. The test vector in
+1.12 comes from it, and the Rust tests must reproduce it byte for byte. The
+paper points to its author's own prototype and to a Rust implementation by
+Dock Network; this code has not been compared with either, and with
+different hashing and encodings would not produce the same bytes.
+
+### 1.11 Versions and moving to another scheme
+
+The first byte of every dealing and every share is the scheme's version. A
+reader refuses a version it does not know. A change to anything in this
+section, or a different scheme altogether, gets a new version number and a
+new section here.
+
+Moving a secret from one version to another is a **reshare**: a quorum
+releases its shares to an attested enclave, which combines them and deals
+again under the new version, and the parties replace their old shares once
+everyone has accepted the new dealing (1.7). The same step changes *t*, *n*
+or the set of parties. It is planned with the rest of the virtual enclave
+(DESIGN.md, 7.4).
+
+### 1.12 Test vector
+
+All random values come from one byte stream, so that two implementations
+can be compared: block *k* (from 0) of the stream is
+H("enclaveme/v1/sharing/test" ‖ *k* as 8 big-endian bytes), and values are
+taken from it in this order: a_1 … a_(t−1), then b_0 … b_(t−1), then
+salt_1 … salt_n (48 bytes for each field element, reduced modulo *q*; 32 for
+each salt). **This stream is for tests only.**
+
+Inputs: *t* = 2, *n* = 3, `context` = "test vector" (ASCII),
+`secret` = `000102…1f` (the bytes 0 to 31).
+
+Dealing:
+
+```
+0102030b7465737420766563746f7248404a35dbdcd24019777948c1bb2d8133
+56d58edf18b08f719796cbf549017020c400a387ded8f82d7ddf648f6634d463
+45d038e1b04ba8542991976c6b06047bf6efde0b2c13c17dccd4b13c3eb6fa5a
+436a949b5e46811a39ba421c2a0a597abaae114d312e79569755ba54db8a59fb
+5c21331d524cdab7311163e7fd3148d86a5a48b3568b8222ee945085713eb229
+da4d96fbaad81d75ee92d732ee77e27ff0904e194fe23c36c5e62706c16229b1
+2edf2d7cd4f628f2135a2b52c99d4416e9d690ea53aa05d81ae2831c993a29f1
+fb391377343053cc286da59b6bf4872423e031f9f3470245f964165a125991d5
+2048f8842eec0324b8f45513bd06d93811a08c48709992c3bb0905845e802815
+56713e2b238983f4221bed95e467fd
+```
+
+Share 1:
+
+```
+0101c275be162a4876af7a234c2933451220ea10d37fcf24c5ed76423ac5e6fc
+3051a1f858a84cd3dd3e76733b1226b0cb02a8bdd0d94834fc98d53850e0a1f2
+e50040e11da0431782f2df05f343065e0b5e
+```
+
+Share 2:
+
+```
+010284eb7c2c5490ed5ef4469852668a2441d420a4fc9a4485d41d181dfecdb4
+24b4dbc5918b3ce1fceae7e1429e647f4e72b37d4d35d750910ae81cf29f5680
+b89bb694df941b7b802ed98ef84c7337992b
+```
+
+Share 3:
+
+```
+010347613a427ed9640e6e69e47b99cf3662be307679656445bac3ee0137b46c
+19181592ca6e2cf01c97594f4a2aa24dd1e2a7adb4b141d92524a395cd518102
+646ea3ed2ab0392e0f64a640b558e3279b02
+```
+
+Dealing id:
+
+```
+0a1202198ef1de334330e54de714ac902ae9ce28e5b2ba35ff295df8abd24ef7
+beae4d7e3a73f387193080d9bd0861559ef0b028536558822389c332140e5c8a
+```
+
+## 2. Releasing a share to an attested enclave, version 1
+
+### 2.1 What it does
+
+A **party** holds one share of a dealing (section 1). An **enclave** wants
+the secret. The party gives up its share only if the enclave shows, with
+evidence from its hardware, that it is the kind of place and is running the
+code that the party's policy accepts, and only if the application's own
+check approves the request. The share travels encrypted to a key that the
+same evidence vouches for, so only that enclave can read it.
+
+When the enclave has shares from *t* parties it combines them (1.5).
+
+The messages need no secure channel. They can cross any transport, and
+whoever carries them can read the request but cannot change it, cannot
+read the share, and cannot use what it saw to ask again.
+
+### 2.2 Notation
+
+- H, ‖ and labels are as in 1.2. Lengths written as "2 bytes" are
+  big-endian.
+- An **attestation** is `enclaveme-core`'s `Attestation`, in its own
+  encoding. An attestation **of a KEM key** is the one `enclaveme` makes
+  for a public key the enclave holds the private half of: its label is
+  `enclaveme/v1/kem-key`, its input the key's algorithm, its output the
+  public key, and it carries a nonce that the caller chooses. In a TEE it
+  carries the hardware's evidence over all four.
+- A **sealed blob** is `enclaveme-core`'s envelope: AES-256-GCM under a key
+  derived from a 32-byte key and a fresh salt with HKDF-SHA-512.
+- The KEMs are those of `enclaveme-core`, named by their 2-byte ids. All
+  are post-quantum or hybrid.
+
+### 2.3 The exchange
+
+**1. Challenge.** The enclave asks the party for a challenge. The party
+answers with 32 random bytes and remembers them.
+
+**2. Request.** The enclave decides on a `payload`: 0 to 65535 bytes that
+say, in the application's own terms, what is being asked and on what
+authority. It computes the **binding**
+
+binding = H("enclaveme/v1/release/request" ‖ challenge ‖ dealing id ‖ `payload`)
+
+and makes an attestation of a KEM key of its own with the binding as the
+nonce. The request is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| challenge | 32 |
+| dealing id (1.6) | 64 |
+| KEM algorithm id | 2 |
+| length of the public key | 2 |
+| public key | as given |
+| length of `payload` | 2 |
+| `payload` | as given |
+| attestation | the rest |
+
+**3. The party decides.** It refuses unless every one of these holds, in
+this order:
+
+1. The request is well formed and of this version.
+2. The challenge is one this party gave out, has not been named in a
+   request before, and is not too old. From here on it counts as used,
+   whatever happens next.
+3. The dealing id is the id of the dealing the party holds a share of.
+4. The attestation passes verification (`enclaveme-verify`) against the
+   party's policy, with the policy's nonce set to the binding that the
+   party computes for itself from the request's fields. The policy says how
+   well protected the enclave must be and which code measurements are
+   accepted.
+5. The verified attestation is of exactly the KEM key in the request.
+6. The application's check, if the party has one, approves. It is given
+   what the evidence showed and the `payload`.
+
+**4. Response.** The party encapsulates to the public key, giving a KEM
+ciphertext and a 32-byte shared secret, and seals its encoded share (1.6)
+into a sealed blob under the shared secret, with the binding as associated
+data. The response is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| length of the KEM ciphertext | 2 |
+| KEM ciphertext | as given |
+| sealed blob | the rest |
+
+**5. The enclave opens it.** It decapsulates, opens the blob with the
+binding it computed in step 2, reads the share, and checks it against the
+dealing (1.4). A share that fails is discarded.
+
+### 2.4 Rules for using it
+
+- **The enclave must have the right dealing from somewhere it trusts**:
+  built into its measured image, or given by whoever it already trusts. A
+  party's share is accepted because it passes the check against that
+  dealing, not because of who sent it. An enclave that is handed a false
+  dealing can be handed false shares to match, and would then hold a secret
+  its attacker chose.
+- **The party's policy must name the code it accepts** and a level above
+  none. A policy that accepts any measurement, or no evidence, releases the
+  share to anyone.
+- **A challenge is good for one request.** The party keeps a bounded number
+  of challenges for a bounded time, and forgets the oldest first.
+- **The `payload` is not secret.** It is authenticated, not encrypted. An
+  application with a secret to put in it encrypts that itself.
+
+### 2.5 Why it holds
+
+**Only the attested enclave can read the share.** The share is sealed under
+a secret encapsulated to a public key. The party verified evidence, signed
+by the hardware, that an enclave of an accepted measurement holds that key
+(step 3, checks 4 and 5). Reading the share needs the private key, which is
+in that enclave's memory.
+
+**What the party approved is what was asked.** The binding covers the
+challenge, the dealing and the payload, and the binding is the nonce inside
+the hardware's evidence. Someone carrying the request who changes the
+payload, the dealing id or the key changes what the evidence must say, and
+cannot make the hardware say it. So the application's check sees the
+payload the enclave's own code chose.
+
+**A request cannot be replayed.** The challenge is the party's, is fresh,
+and is accepted once. An old request names a challenge that is gone. The
+evidence was made after the party chose the challenge, so it describes an
+enclave that existed then.
+
+**A response cannot be moved to another request.** The blob's associated
+data is the binding, so it opens only for the request it answers.
+
+**A wrong share is caught.** The enclave checks every share against the
+dealing, so a party, or someone in between, that sends anything but the
+party's real share is found out, and the result of combining does not
+depend on which parties answered (1.8).
+
+### 2.6 What it does not give
+
+- **It is only as strong as attestation.** Today the hardware makers sign
+  evidence with classical signatures. An attacker with a quantum computer
+  who can forge a maker's signature can pose as an enclave *while the
+  attack runs*. Recording messages now and breaking them later gains
+  nothing, because the share is encrypted with a post-quantum KEM.
+- **It does not hide who asks for what.** Requests and their payloads are
+  readable in transit.
+- **It does not authenticate the party to the enclave**, because it does
+  not need to (2.4). An enclave that wants to know *which* parties
+  answered, for a record say, needs more than this.
+- **It does not deliver shares to parties in the first place**, collect
+  their acceptances (1.7), or carry messages. Those come with the party
+  channel (DESIGN.md, 7.5).
+- **It evaluates no policy beyond the evidence.** Everything about who may
+  ask for what is the application's check.
