@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 8** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 9** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -125,11 +125,13 @@ by Cure53 (December 2024).
 | `enclaveme-tpm` | TPM 2.0 on Linux (`/dev/tpmrm0`) and Windows (TBS); covers Pluton-as-TPM and cloud vTPMs | Key | v0.1 |
 | `enclaveme-cvm` | AMD SEV-SNP (`/dev/sev-guest`), Intel TDX (`/dev/tdx_guest`, configfs-tsm), incl. Azure SNP via vTPM | Compute (guest) | v0.1 |
 | `enclaveme-nitro` | AWS Nitro Enclaves (NSM, vsock) | Compute (guest), then host | v0.1 guest side |
-| `enclaveme-apple` | Apple Secure Enclave (Apple Silicon, T2) | Key | v0.2 |
+| `enclaveme-apple` | Apple Secure Enclave on macOS (Apple Silicon, T2) and iOS | Key | v0.2 |
+| `enclaveme-nvidia` | NVIDIA GPUs in confidential-computing mode, attached to an SNP/TDX VM | Attached device | v0.2 |
 | `enclaveme-win` | Windows CNG Platform Crypto Provider; VBS enclaves | Key, then host | v0.2 key side |
 | `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | v0.3 |
+| `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.4 |
 | `enclaveme-sgx` | Intel SGX via Gramine LibOS | Compute (guest + host) | SDK milestone |
-| — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE, NVIDIA GPU TEEs | — | Not planned |
+| — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE as a compute target | — | Not planned |
 
 Azure and Google confidential VMs are not separate backends: they are
 SEV-SNP/TDX guests (`enclaveme-cvm`), usually with a vTPM (`enclaveme-tpm`).
@@ -143,7 +145,12 @@ follows in v0.2. In both cases v0.1 *detects* Azure and returns a precise
 error rather than a confusing device failure. Exact NV indices and report
 layout to be confirmed against Azure documentation during implementation.
 
-### 4.1 Mobile (proposed, not yet scheduled)
+### 4.1 Mobile
+
+Decision: **mobile is in scope, with Swift and Kotlin bindings.** iOS arrives
+with the Apple backend in v0.2; Android and the bindings are the v0.4
+milestone, after the virtual enclave, because phone-plus-co-signer is the
+main mobile use.
 
 Phones fit the key tier well and the compute tier not at all. Platform facts
 below are from general knowledge and need confirming before implementation.
@@ -168,10 +175,11 @@ Consequences for the design:
   an isolated environment". TPMs offer the same kind of statement. This
   argues for a separate `KeyEnclave::attest_key()` and a distinct evidence
   kind rather than overloading `ComputeEnclave::attest()`.
-- **Language bindings become necessary.** Most mobile apps are written in
-  Swift or Kotlin, not Rust. A bindings crate (generated Swift and Kotlin
-  APIs over the simple API, packaged as an XCFramework and an AAR) is a real
-  deliverable, not an afterthought.
+- **Language bindings.** Most mobile apps are written in Swift or Kotlin,
+  not Rust. `enclaveme-ffi` exposes the simple API (5.2) through generated
+  Swift and Kotlin bindings, packaged as an XCFramework / Swift package and
+  an AAR. The generator is to be chosen (UniFFI is the obvious candidate).
+  Only the simple API is bound; traits and builders stay Rust-only at first.
 - **Blocking calls.** The sync API is fine, but anything that may show a
   biometric prompt must be called off the main thread; the bindings should
   expose those calls as `async` in Swift and `suspend` in Kotlin.
@@ -185,6 +193,64 @@ Consequences for the design:
   Keys do not survive an app reinstall or move to a new phone unless the
   virtual enclave's backup (7.4) is used.
 
+### 4.2 NVIDIA GPUs
+
+Decision: **NVIDIA confidential computing is in scope.** Details below come
+from NVIDIA's attestation documentation as found by search, and need
+confirming against the current SDK version.
+
+A GPU in confidential-computing mode is not an enclave on its own. It is a
+device attached to a CPU confidential VM (SEV-SNP or TDX) that extends that
+VM's trust boundary: the driver encrypts traffic between the VM and the GPU,
+and the GPU can prove its identity and firmware state. So it is neither a
+`KeyEnclave` nor a `ComputeEnclave`; it is a third thing, an **attached
+device** of a compute enclave.
+
+How it works on the platform:
+
+1. The guest collects GPU evidence (an attestation report bound to a nonce,
+   plus a certificate chain) through the NVIDIA driver's management library.
+2. A verifier checks it against NVIDIA's reference measurements and
+   certificate revocation, either locally or through NVIDIA's remote
+   attestation service.
+3. The GPU is not usable until the guest explicitly marks it *ready*, which
+   it should do only after verification succeeds.
+
+Design:
+
+```rust
+if let Some(tee) = enclave.compute() {
+    for gpu in tee.devices()? {                 // attached, attestable devices
+        let evidence = gpu.attest(&nonce)?;
+        // verify (enclaveme-verify, or the caller's verifier), then:
+        gpu.set_ready(&verdict)?;
+    }
+    let all = tee.attest_with_devices(&nonce)?; // CPU + GPU evidence, one nonce
+}
+```
+
+- `enclaveme-nvidia` detects confidential-mode GPUs, collects evidence and
+  sets the ready state. `ComputeEnclave::devices()` is the general hook, so
+  other attested devices (TEE-IO / TDISP) can be added later without a new
+  concept.
+- **Composite evidence.** `attest_with_devices()` binds the same caller data
+  into the CPU report and every device report, so a verifier can tell the GPU
+  belongs to *this* VM. This is the multiple-attester idea from Oak
+  (section 3).
+- **Fail closed.** `set_ready()` requires a verification result; there is no
+  "mark ready without checking" in the simple API.
+- **Verification** belongs in `enclaveme-verify`. Until that exists, callers
+  verify with NVIDIA's own tools or remote service; `enclaveme-nvidia` only
+  hands them the evidence.
+- **Dependency.** The management library is a C library that ships with
+  NVIDIA's proprietary driver. It is loaded at run time, only when this
+  backend is enabled; there is no build-time C dependency. NVIDIA's own
+  attestation SDK (C++, with C and Rust bindings mentioned in its docs) is
+  the reference and a possible alternative (**OPEN**).
+- GPU attestation uses classical signatures, so 10.1 applies to it as to all
+  other attestation.
+- Multi-GPU and switch attestation come after single-GPU support.
+
 ## 5. Architecture
 
 ### 5.1 Workspace
@@ -195,9 +261,12 @@ enclaveme-core/     no_std traits, algorithm enums, errors, evidence types
 enclaveme-tpm/
 enclaveme-cvm/
 enclaveme-nitro/
-enclaveme-apple/
+enclaveme-apple/    macOS and iOS
 enclaveme-win/
+enclaveme-nvidia/   GPU as an attached device (4.2)
+enclaveme-android/
 enclaveme-mpc/      virtual enclave (section 7)
+enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
 cargo-enclaveme/    `cargo enclaveme` packaging wrapper
@@ -351,6 +420,16 @@ Following the RFC 9334 split (see section 3):
 
 Normalized claims (measurement, debug flag, TCB version) are produced by the
 verifier, not the attester.
+
+Evidence comes in three kinds, kept distinct in the types:
+
+- **Environment evidence** — `ComputeEnclave::attest()`: this code runs in an
+  isolated environment with this measurement.
+- **Device evidence** — an attached device such as a GPU (4.2); combined with
+  environment evidence into composite evidence.
+- **Key attestation** — `KeyEnclave::attest_key()`: this key lives in genuine
+  hardware (TPM certify, Android key attestation, iOS App Attest). It says
+  nothing about the code using the key (4.1).
 
 ### 5.7 Key store
 
@@ -795,7 +874,12 @@ hardware-native PQC or Track B threshold PQC is in place.
   checked against unmodified `ml-dsa` / `ml-kem` verifiers; constant-time
   tests on secret-dependent code.
 - Apple: macOS runners for build; Secure Enclave tests need real hardware and
-  a signed binary with entitlements.
+  a signed binary with entitlements. The iOS simulator has no Secure Enclave.
+- Android: emulator in CI (software-backed Keystore); StrongBox and
+  TEE-backed paths need physical devices.
+- NVIDIA: recorded evidence fixtures in CI; live tests need a GPU
+  confidential VM from a cloud provider.
+- Bindings: generated Swift and Kotlin packages built and smoke-tested in CI.
 - SGX / VBS host side: real hardware or nested-virtualisation runners; plan
   TBD with the SDK milestone.
 
@@ -818,7 +902,8 @@ Licence: `MIT OR Apache-2.0`.
 Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
 `enclaveme`, `enclaveme-core`, `enclaveme-tpm`, `enclaveme-cvm`,
 `enclaveme-nitro`, `enclaveme-apple`, `enclaveme-win`, `enclaveme-mpc`,
-`enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`.
+`enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`, `enclaveme-android`,
+`enclaveme-ffi`. `enclaveme-nvidia` is also unclaimed and not yet reserved.
 
 ## 13. Milestones
 
@@ -826,14 +911,17 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
    opt-in software backend; `enclaveme-tpm` (pure Rust; keys, sealing, PQC
    native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
    `enclaveme-nitro` guest side.
-2. **v0.2** — `enclaveme-apple`, `enclaveme-win` key side; Azure TDX.
+2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
+   Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 3. **v0.3** — `enclaveme-mpc` Track A: SharedAtRest, Composite signatures,
    PQ party channels, refresh and backup. No hardware dependency, so it can
    be pulled earlier if wanted.
-4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+4. **v0.4 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+   bindings, client-party role for the 2-of-2 virtual enclave.
+5. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine.
-5. **Later** — `enclaveme-verify`, attested channels, attested MPC parties
-   and combiner.
+6. **Later** — `enclaveme-verify` (including GPU evidence), attested
+   channels, attested MPC parties and combiner.
 
 In parallel, not tied to a release: **MPC Track B** (7.6) — survey and scheme
 selection, written specifications, experimental threshold ML-DSA, then
@@ -866,6 +954,8 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 20 | Threshold ML-DSA and ML-KEM requirements | Dishonest majority, up to 5 parties |
 | 21 | Sealing keys | Symmetric or post-quantum only; never classical-asymmetric |
 | 22 | TPM key default | Seeds derived from a TPM-held HMAC key; nothing private on disk |
+| 23 | Mobile | In scope: iOS in v0.2, Android in v0.4, with Swift and Kotlin bindings |
+| 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM |
 
 ## 15. Open questions
 
@@ -880,6 +970,7 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
 7. External cryptographic review for Track B: who, and what budget?
-8. Mobile (4.1): is it in scope, and at which milestone? If yes, are Swift
-   and Kotlin bindings part of the project?
+8. NVIDIA: load the driver's management library directly, or wrap NVIDIA's
+   attestation SDK? (4.2) And should `enclaveme-nvidia` be reserved on
+   crates.io?
 9. Claims in 6.4 still need primary sources.
