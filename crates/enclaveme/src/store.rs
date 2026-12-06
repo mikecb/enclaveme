@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -97,7 +97,7 @@ impl KeyStore for FileStore {
                 // Make the new name durable. Directories cannot be flushed
                 // this way on Windows.
                 #[cfg(unix)]
-                File::open(&self.dir)
+                fs::File::open(&self.dir)
                     .and_then(|dir| dir.sync_all())
                     .map_err(|e| failed("flush", &self.dir, e))?;
                 Ok(())
