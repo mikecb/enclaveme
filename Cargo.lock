@@ -11,6 +11,10 @@ name = "enclaveme"
 version = "0.0.0"
 
 [[package]]
+name = "enclaveme-agent"
+version = "0.0.0"
+
+[[package]]
 name = "enclaveme-android"
 version = "0.0.0"
 

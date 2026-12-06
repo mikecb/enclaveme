@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 12** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 15** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -260,6 +260,7 @@ enclaveme-mpc/      virtual enclave (section 7)
 enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
+enclaveme-agent/    key agent enclave application (5.8)
 cargo-enclaveme/    `cargo enclaveme` packaging wrapper
 ```
 
@@ -441,6 +442,149 @@ unless they ask to.
 - A `KeyStore` trait allows replacing all of this (database, object storage);
   it is the escape hatch, not the normal path.
 
+### 5.8 Key agent: a compute enclave as key hardware
+
+Whenever the hardware on a machine cannot hold a given key natively, that
+key ends up HardwareSealed: protected at rest, but in the application's
+memory while in use (6.3). Today that is every ML-KEM and ML-DSA key on most
+machines, but it is not only PQC: it is also any classical key the local
+hardware does not implement (P-384 or Ed448 on P-256-only hardware, X25519
+almost everywhere), symmetric and sealing keys on platforms without
+hardware-held symmetric keys, and every key on a machine with no key
+hardware at all. Where the machine can run a general-purpose enclave, there
+is a better place for all of them. The **key agent** is a small enclave
+application, shipped by this project, that holds keys of **any supported
+algorithm** and performs the operations inside the enclave. The application
+talks to it over a local channel and never sees a private key. Keys held
+this way are TeeMemory instead of HardwareSealed. Decision: adopted, with
+the ladder below.
+
+**Layering.** For each key, `detect()` ranks the available providers by the
+protection they can give *that key's algorithm*, and picks the highest:
+
+1. HardwareNative, where the hardware implements the algorithm (P-256 on
+   most key hardware today; PQC on a current Secure Enclave or a v1.85 TPM)
+2. PQ Threshold, once Track B delivers it (7.6)
+3. **Key agent in a compute enclave** (TeeMemory), for any algorithm
+4. HardwareSealed (TPM HMAC-derived seed, Keychain, Keystore)
+5. Software (opt-in only)
+
+The choice is per key, not per machine: on a host with a TPM and an agent, a
+P-256 key can stay in the TPM while ML-DSA, P-384 and sealing keys go to the
+agent. The two halves of a hybrid KEM key are placed independently by the
+same rule. A caller can also pin all of an application's keys to the agent,
+so they share one policy and one audit log.
+
+Where the application itself already runs inside a confidential VM (SNP,
+TDX), level 3 needs no agent: the `SoftwareKeys` adapter (5.3) already gives
+TeeMemory. The agent is for hosts that can *launch* an enclave: an EC2
+instance with Nitro Enclaves enabled, or a machine with SGX.
+
+**Components.**
+
+- `enclaveme-agent` — the enclave application. It implements the `KeyEnclave`
+  operations (generate, sign, key agreement, decapsulate, seal) for every
+  algorithm in 6.2, classical and post-quantum, and nothing else: no key
+  export, no general computation. Built with this project's own SDK (5.4),
+  which makes it the first real user of `EnclaveHost` and `serve()`.
+- `AgentKeys` — the host-side backend. It implements `KeyEnclave` by calling
+  the agent over vsock (Nitro) or a local socket (SGX under Gramine). The
+  simple API (5.2) is unchanged; only `protection()` differs.
+
+**How use is encouraged.** The aim is that choosing the agent costs one
+command and no code:
+
+- **Automatic (decision): discover, launch if possible, inform if not.**
+  `detect()` first looks for a running agent at a well-known local address
+  and uses it. If none is running and the machine can host one (enclave
+  support present, agent image installed, sufficient rights and resources),
+  `detect()` launches it as a host-wide service shared by all applications
+  and then uses it. If the machine cannot host one, or could but something
+  is missing, `detect()` falls back to the next level and says why once,
+  with the exact step that would fix it; `enclaveme::advice()` returns the
+  same information for programs to show. Applications need no changes.
+- **Launching is not free**, so it is bounded: an enclave reserves dedicated
+  CPUs and memory, and the first call pays its start-up time. The agent's
+  size is fixed and small, the launch is logged, and a setting turns
+  automatic launch off for hosts that manage the agent themselves
+  (`cargo enclaveme agent start`, or a service unit).
+- **One command to install.** `cargo enclaveme agent install` fetches the
+  published image and checks its measurement.
+- **Prebuilt and measurable.** Agent images are published prebuilt, built
+  reproducibly, with their measurements listed, so nobody has to build an
+  enclave to use one and anyone can check what is running.
+- **Enforceable.** `.require(Protection::TeeMemory)` or a minimum-protection
+  setting turns the preference into a requirement, so a deployment fails
+  loudly instead of quietly dropping a level.
+- **Migration.** Existing HardwareSealed keys can be moved into the agent
+  with one command; keys never need regenerating to move up a level.
+- **Visible.** `protection()` and the ladder above are in the documentation
+  and in `cargo enclaveme status`, so the difference is easy to see.
+
+**Keeping keys across restarts** is the hard part, and differs per target:
+
+| Target | Root of the agent's stored keys | Notes |
+|---|---|---|
+| SGX | SGX sealing key (symmetric, bound to the CPU and the enclave identity) | Sealed blobs live on the host's disk; 128-bit keys |
+| SEV-SNP (inside a CVM) | SNP derived key, bound to the measurement | Via `SoftwareKeys`, no agent |
+| Nitro | **None built in**: no persistent storage and no sealing key | See below |
+
+Decision for Nitro: **per-boot keys at first**, which is enough for
+transport keys and not for long-lived identities, and the library says so
+when a named key is requested there. Two later milestones add persistence:
+
+- **Cloud key release.** The agent's root key is released by the cloud's
+  key service only to an enclave whose attestation matches a policy. On AWS
+  this is KMS with an attestation-conditioned key policy, the standard Nitro
+  pattern. The equivalents elsewhere are understood to be Azure Key Vault /
+  Managed HSM secure key release and Google Cloud KMS with attestation-based
+  access; these also give Intel TDX VMs, which have no sealing key of their
+  own, a way to persist keys. Each ties the deployment to that cloud's key
+  service and access set-up, and each is to be confirmed against current
+  provider documentation.
+- **Virtual enclave release.** Parties release shares of the agent's root
+  key against its attestation, which makes the agent the same component as
+  the MPC *combiner* (7.2, 7.3) and removes the dependence on one cloud's
+  key service.
+
+**Binding and upgrades.** Sealing to the exact measurement means an agent
+upgrade loses every key; sealing to the *signer* of the image survives
+upgrades but lets whoever holds the signing key produce an agent that can
+open the keys on that host. Decision: **signer-bound by default, with
+exact-measurement binding as an option** for those who prefer to migrate
+explicitly. Published images are signed by the project, and a user can
+re-sign an image with their own key so that only they can issue an agent
+able to open their keys.
+
+**What the agent does not solve.**
+
+- **Misuse while compromised.** An attacker who controls the host cannot
+  take the key, but can ask the agent to use it for as long as they are
+  there. This is the same limit a TPM or HSM has. The agent can narrow it
+  with per-caller authorisation, rate limits, operation policies and an
+  append-only log kept inside the enclave.
+- **Session secrets.** A decapsulated shared secret is returned to the
+  application, which needs it. The agent protects the long-term key, not
+  what is derived from it.
+- **The enclave's own weaknesses.** Side channels and vendor attestation
+  keys are out of scope (section 10). Attestation is classical (10.1).
+
+**Key attestation.** The agent binds each public key into its attestation
+evidence (the plan doc's Pattern B), so a remote party can check that a
+given public key, of any algorithm, belongs to a key held by a specific agent
+version inside a genuine enclave. This is the strongest form of
+`attest_key()` (5.6) the project can offer, and needs `enclaveme-verify` on
+the checking side.
+
+**Later.** On SEV-SNP, a service module running at a more privileged level
+inside the VM (SVSM) could hold keys out of reach of the guest OS, giving an
+agent-like split within a confidential VM. Launching a separate SEV VM from
+a bare-metal host purely as a key agent is possible but not proposed.
+
+**Schedule.** The agent depends on the SDK milestone and ships with it as
+its first application: Nitro first, then SGX. Cloud key release follows as
+its own milestone (section 13).
+
 ## 6. Cryptography
 
 ### 6.1 Defaults
@@ -497,7 +641,8 @@ Every key reports one of these through `KeyHandle::protection()`:
 | **Software** | Process memory and plain disk | Opt-in dev/CI backend only |
 
 Decision: use HardwareNative PQC wherever the OS or TPM offers it, fall back
-to HardwareSealed, and always report the mode.
+to HardwareSealed, and always report the mode. Where a key agent can run in
+a compute enclave, it is preferred (TeeMemory) to HardwareSealed (5.8).
 
 HardwareSealed is a real downgrade from HardwareNative: malware running as
 the user, or a memory dump, can take the PQC private key. The library never
@@ -1003,7 +1148,7 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
 `enclaveme`, `enclaveme-core`, `enclaveme-tpm`, `enclaveme-cvm`,
 `enclaveme-nitro`, `enclaveme-apple`, `enclaveme-win`, `enclaveme-mpc`,
 `enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`, `enclaveme-android`,
-`enclaveme-ffi`, `enclaveme-nvidia`.
+`enclaveme-ffi`, `enclaveme-nvidia`, `enclaveme-agent`.
 
 ## 13. Milestones
 
@@ -1016,14 +1161,18 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
 3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
    bindings.
 4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
-   then VBS, then SGX via Gramine.
-5. **Verification** — `enclaveme-verify` (including GPU evidence) and
+   then VBS, then SGX via Gramine. Includes the key agent (5.8) as the first
+   application: Nitro (per-boot keys), then SGX (sealed keys).
+5. **Cloud key release** — persistent agent keys through attestation-gated
+   release from cloud key services: AWS KMS for Nitro first, then the Azure
+   and Google Cloud equivalents (which also cover TDX VMs).
+6. **Verification** — `enclaveme-verify` (including GPU evidence) and
    attested channels.
-6. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
+7. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
    Composite signatures, PQ party channels, refresh and backup, the
-   client-party role for phones, attested parties and combiner. Then
-   Track B (7.6): written specifications, experimental threshold ML-DSA,
-   threshold ML-KEM, external review.
+   client-party role for phones, attested parties and combiner, and release
+   of the key agent's root key. Then Track B (7.6): written specifications,
+   experimental threshold ML-DSA, threshold ML-KEM, external review.
 
 The Track B literature survey can start at any time, since it is reading
 rather than code. Track B is open-ended research; no date is promised for
@@ -1065,10 +1214,16 @@ PQ Threshold mode.
 | 30 | Co-signing service | None; users run all of their own parties |
 | 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
 | 32 | Dependency licences | Permissive only; no GPL/AGPL; UniFFI (MPL-2.0) accepted for bindings |
+| 33 | Key agent | Adopted: holds keys of any algorithm in a compute enclave; ranks above hardware-sealed, below hardware-native |
+| 34 | Starting the agent | `detect()` discovers a running agent, launches one if the machine can host it, and says why if it cannot |
+| 35 | Agent key binding | Signer-bound by default; exact measurement optional; users may re-sign images |
+| 36 | Agent persistence on Nitro | Per-boot keys first; cloud key release (AWS KMS, then Azure and Google equivalents) as a later milestone |
 
 ## 15. Open questions
 
-None at present. Items still to be confirmed during implementation are
-marked where they occur (platform details for Android, TPM and NVIDIA; the
-threshold ML-DSA candidate's cost at ML-DSA-87; audit status of the FROST
-crates; the draft status of the hybrid KEM constructions).
+None at present.
+
+Items still to be confirmed during implementation are marked where they
+occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA
+candidate's cost at ML-DSA-87; audit status of the FROST crates; the draft
+status of the hybrid KEM constructions; the cloud key-release services).
