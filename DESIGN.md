@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 15** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 16** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -274,10 +274,12 @@ let enclave = enclaveme::detect()?;            // best available, or NoEnclave
 
 let key = enclave.signing_key("release")?;     // ML-DSA-87; created if absent
 let sig = key.sign(b"message")?;
-let public = key.public_key();
+let public = key.public_key();                 // a VerifyingKey
+public.verify(b"message", &sig)?;
 println!("{:?}", key.protection());            // e.g. HardwareSealed
 
 let kem = enclave.kem_key("inbox")?;           // hybrid KEM by default
+let (ciphertext, sent) = kem.public_key().encapsulate()?;   // the sender's side
 let secret = kem.decapsulate(&ciphertext)?;
 
 let blob = enclave.seal(b"api token")?;        // bytes only this machine can open
@@ -288,9 +290,29 @@ if let Some(tee) = enclave.compute() {         // inside SNP / TDX / Nitro / SGX
 }
 ```
 
-Builders exist for the non-default cases (`.algorithm(..)`,
-`.require(Protection::HardwareNative)`, `.user_presence(true)`), but nothing
-requires them.
+Builders exist for the non-default cases, but nothing requires them:
+
+```rust
+let key = enclave
+    .build_signing_key("release")
+    .algorithm(SigAlgorithm::MlDsa65)
+    .require(Protection::HardwareSealed)
+    .user_presence(true)
+    .open()?;
+```
+
+- Opening a name without asking for an algorithm returns the key as it is,
+  so a later change of default never orphans an existing key. Asking for an
+  algorithm the existing key does not have is an error
+  (`AlgorithmMismatch`), never a silent replacement.
+- `enclaveme::Config` carries the settings `detect()` defaults: the
+  application id, a different store directory, or a caller-supplied store.
+- The software backend is behind the `software` cargo feature and is reached
+  only by name (`enclaveme::software()`), so a fallback is always visible in
+  the caller's code: `detect().or_else(|_| enclaveme::software())`.
+- Key names are 1 to 64 characters of `a-z 0-9 . _ -`, starting with a letter
+  or digit. Lower case only, so that two names never differ only by case
+  (they would be one file on macOS and Windows).
 
 ### 5.3 Traits
 
@@ -307,19 +329,21 @@ The plan doc proposes `KeyEnclave` and `ComputeEnclave: KeyEnclave`.
 
 ```rust
 /// Something that holds or wraps keys on behalf of the calling process.
-pub trait KeyEnclave {
+pub trait KeyEnclave: Send + Sync {
     fn capabilities(&self) -> KeyCapabilities;
-    fn generate(&self, alg: Algorithm, policy: &KeyPolicy) -> Result<KeyHandle>;
-    fn load(&self, id: &KeyId) -> Result<KeyHandle>;
-    fn delete(&self, id: &KeyId) -> Result<()>;
-    fn sign(&self, key: &KeyHandle, msg: &[u8]) -> Result<Signature>;
-    fn decapsulate(&self, key: &KeyHandle, ct: &[u8]) -> Result<SharedSecret>;
-    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<SealedBlob>;
-    fn unseal(&self, blob: &SealedBlob, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
+    /// How a new key of this algorithm would be protected; None if it cannot be held.
+    fn protection_for(&self, alg: Algorithm) -> Option<Protection>;
+    fn generate(&self, name: &KeyName, alg: Algorithm, policy: &KeyPolicy) -> Result<KeyInfo>;
+    fn load(&self, name: &KeyName) -> Result<KeyInfo>;
+    fn delete(&self, name: &KeyName) -> Result<()>;
+    fn sign(&self, name: &KeyName, msg: &[u8]) -> Result<Vec<u8>>;
+    fn decapsulate(&self, name: &KeyName, ct: &[u8]) -> Result<SharedSecret>;
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
+    fn unseal(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
 }
 
 /// A TEE this process is running inside.
-pub trait ComputeEnclave {
+pub trait ComputeEnclave: Send + Sync {
     fn kind(&self) -> TeeKind;
     /// Evidence binding caller data (e.g. a public key hash) to the measurement.
     fn attest(&self, report_data: &[u8]) -> Result<AttestationEvidence>;
@@ -431,16 +455,19 @@ unless they ask to.
 - Default location per OS: `$XDG_DATA_HOME/enclaveme` (Linux),
   `~/Library/Application Support/enclaveme` (macOS),
   `%LOCALAPPDATA%\enclaveme` (Windows), namespaced by an application id.
-- One file per key containing the sealed private key (or the hardware key
-  reference, for hardware-native keys), the public key, the algorithm and the
-  protection mode. Owner-only permissions, atomic replace on write.
+- One file per key (`key-<name>.bin`) containing the sealed private key (or
+  the hardware key reference, for hardware-native keys), the public key, the
+  algorithm and the protection mode. Owner-only permissions. A record is
+  created whole or not at all, and creating a name that exists fails, so two
+  processes that first use a name at the same moment end up with one key.
 - Where the platform has a better native home (macOS Keychain for Secure
   Enclave key references), the backend uses it behind the same interface.
 - Environments with no persistent disk (Nitro Enclaves) get an in-memory
   store by default; keys there are per-boot unless the caller plugs in a
   store.
-- A `KeyStore` trait allows replacing all of this (database, object storage);
-  it is the escape hatch, not the normal path.
+- A `KeyStore` trait (`get`, `create`, `delete`, `list`) allows replacing all
+  of this (database, object storage); it is the escape hatch, not the normal
+  path.
 
 ### 5.8 Key agent: a compute enclave as key hardware
 
@@ -629,7 +656,7 @@ Here they are separate, so `sign()` cannot be called with a KEM algorithm.
 
 ### 6.3 Key protection modes
 
-Every key reports one of these through `KeyHandle::protection()`:
+Every key reports one of these through `protection()`:
 
 | Mode | Private key lives | Available on |
 |---|---|---|
@@ -962,8 +989,11 @@ nothing in the `Scheme` trait depends on it.
 ## 8. Sealed blob format
 
 - `SealedBlob` is a versioned, self-describing envelope:
-  `magic | version | backend | kek-id | aead | nonce | ciphertext | tag`, with
-  caller AAD bound in.
+  `magic | version | backend | aead | kek-id | salt | ciphertext | tag`, with
+  the header and the caller's AAD bound in.
+- The first AEAD suite is AES-256-GCM under a per-blob key: HKDF-SHA-512 of
+  the KEK and a fresh 32-byte random salt. Each key encrypts one blob, so the
+  nonce is fixed and there is no limit on how many blobs one KEK may seal.
 - Per-backend KEK: TPM storage-key-wrapped secret, optionally bound to PCR
   policy; SNP derived key; on Apple and Windows whichever hardware path is
   symmetric or PQ (see below); for the virtual enclave, a key released by
@@ -1025,8 +1055,11 @@ after a break, like all other attestation (10.1).
 
 One `enclaveme_core::Error`, `#[non_exhaustive]`, with variants callers can
 act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
-`AuthRequired`, `KeyNotFound`, `QuorumUnavailable { have, need }`,
-`ToolMissing { tool, hint }`, `Backend { source }`. No backend error types
+`AuthRequired`, `KeyNotFound`, `KeyExists`, `AlgorithmMismatch { existing }`,
+`ProtectionUnavailable { required, available }`, `InvalidName`,
+`InvalidInput`, `VerificationFailed`, `UnsealFailed`,
+`QuorumUnavailable { have, need }`, `ToolMissing { tool, hint }`, `Store`,
+`Backend { source }`. No backend error types
 leak into the public API.
 
 ## 10. Threat model (to be expanded)
@@ -1156,6 +1189,10 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    opt-in software backend; `enclaveme-tpm` (pure Rust; keys, sealing, PQC
    native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
    `enclaveme-nitro` guest side.
+   *Done so far:* `enclaveme-core`, the facade, the key store and the
+   software backend, with ML-DSA-87/65 and ML-KEM-1024/768. *Still to do:*
+   the hybrid KEMs (until then new KEM keys are ML-KEM-1024), then the three
+   hardware crates.
 2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin

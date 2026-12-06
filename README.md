@@ -5,8 +5,37 @@
 A cross-platform Rust library that finds whatever hardware enclave or TEE is
 available and puts your keys and code in it, with post-quantum defaults.
 
-**Status: design stage.** Nothing here is usable yet. The published crates are
-placeholders that reserve the names. See [DESIGN.md](DESIGN.md).
+```rust
+let enclave = enclaveme::detect()?;            // best available, or Error::NoEnclave
+
+let key = enclave.signing_key("release")?;     // ML-DSA-87; created if absent
+let signature = key.sign(b"message")?;
+key.public_key().verify(b"message", &signature)?;
+
+let blob = enclave.seal(b"api token")?;        // only this enclave can open it
+```
+
+## Status
+
+Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
+
+| Piece | State |
+| --- | --- |
+| Core types, simple API, key store | working |
+| Software backend (opt-in, no hardware protection) | working |
+| ML-DSA-87/65, ML-KEM-1024/768 | working |
+| Hybrid KEMs | not started |
+| TPM 2.0, SEV-SNP / TDX guests, Nitro Enclaves | not started |
+| Everything after v0.1 | not started |
+
+No hardware backend exists yet, so `detect()` always returns `NoEnclave`.
+The crates on crates.io are placeholders that reserve the names.
+
+## Development
+
+```bash
+cargo test --workspace --all-features
+```
 
 ## Licence
 
