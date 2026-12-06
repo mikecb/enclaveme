@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 18** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 19** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -1166,41 +1166,49 @@ nothing in the `Scheme` trait depends on it.
 ### 8.1 TPM: keeping everything symmetric
 
 A TPM has more to offer here than the Secure Enclave, because it exposes
-symmetric primitives directly. Design for `enclaveme-tpm` (details to be
-confirmed against the TPM 2.0 specification and real devices):
+symmetric primitives directly. `enclaveme-tpm` uses one of them for
+everything:
 
-- **Sealing is already symmetric.** A sealed object's private part is
-  encrypted and integrity-protected with keys derived from the parent
-  storage key's internal seed, not with the parent's RSA/ECC key. The
-  asymmetric half of a storage key is used only for import/duplication and
-  for salted sessions, so `enclaveme-tpm` uses neither for sealing.
-- **Ask for 256-bit strength.** Default storage-key templates use AES-128
-  and SHA-256. The backend creates its storage key with AES-256 (and
-  SHA-384 where offered) when the TPM supports it, and reports when it had to
-  settle for less.
-- **Hardware-held HMAC key as a key-derivation root (decision: the default).**
-  Create a non-exportable HMAC key in the TPM and derive each PQC key's seed
-  as `HMAC_tpm(key, name)`. The seed is recomputed on demand, so no private
-  key material is stored on disk at all, and every use requires the TPM.
-  Trade-offs: keys cannot be backed up or migrated, and are lost if the TPM
-  is cleared; rotation means a new name or derivation counter. The seed is
-  still in process memory during use, so the mode remains HardwareSealed.
-  The key store (5.7) then holds only the public key, algorithm and
-  derivation counter for each name. Sealing a randomly generated key to a
-  blob stays available as an explicit option, and is what `seal()` uses for
-  caller data.
+- **A hardware-held HMAC key is the root of every key (decision).** The
+  backend has the TPM create an HMAC-SHA-256 key that cannot leave it, and
+  derives each secret as `HMAC_tpm(key, SHA-512(label ‖ nonce ‖ context))`.
+  The context is the key's algorithm and name; the nonce is random, made
+  when the key is created, and is all the key store holds besides the public
+  key. The seed is recomputed at each use, so no private key material is
+  stored anywhere, and every use requires the TPM. It is still in process
+  memory during use, so the mode is HardwareSealed.
+- **The HMAC key is not stored either.** It is a primary key in the owner
+  hierarchy: the TPM derives it from its own seed and a fixed template, and
+  derives the same key again whenever asked. Nothing is written to the TPM's
+  persistent storage, and clearing the TPM destroys every key.
+- **`seal()` uses the same mechanism.** The key that encrypts sealed blobs
+  is one more derived secret (context `seal`). A TPM sealed object would add
+  a second mechanism for the same protection, so none is used.
+- **Trade-offs.** Keys cannot be backed up or migrated. Deleting a key and
+  creating it again under the same name gives a different key, because the
+  nonce is new.
 - **Policy gating is hash-based.** PCR policy (boot state), auth values and
   dictionary-attack lockout do not depend on elliptic curves and keep working
-  after a break. These can gate both sealing and the HMAC key.
-- **Sessions.** Salted sessions establish their key with ECDH or RSA against
-  a TPM key. For a discrete TPM, someone recording the bus could decrypt
-  those exchanges after a break. Where that matters, sessions are bound to a
-  high-entropy auth value instead, which keeps parameter encryption
-  symmetric. Not relevant to firmware TPMs and vTPMs in the same way.
+  after a break. These can gate the HMAC key. Not built yet.
+- **Sessions.** The first version sends commands in the clear, authorised
+  by the empty password. On a discrete TPM, someone who can read the bus
+  while a key is used sees its seed. Encrypting the exchange needs a session
+  key: salted sessions establish one with ECDH or RSA against a TPM key, so
+  a recorded exchange could be decrypted after a break. Where that matters,
+  sessions are to be bound to a high-entropy auth value instead, which keeps
+  parameter encryption symmetric. Not relevant to firmware TPMs and vTPMs in
+  the same way. Not built yet.
+- **Strength.** HMAC-SHA-256 with a 256-bit key today. SHA-384 where the TPM
+  offers it is a later option; the stored record carries a version so the
+  derivation can change without orphaning keys.
 - **Native PQC.** TCG is reported to have added ML-KEM and ML-DSA to the TPM
   2.0 library specification. Where a TPM implements them, keys become
   HardwareNative and none of the above is needed for those keys. Until
   hardware ships, this is the exception.
+
+*Implemented:* Linux (`/dev/tpmrm0`), tested against the `swtpm` software
+TPM. *Not yet:* Windows (TBS), an owner hierarchy with a password (reported
+as `AuthRequired`), encrypted sessions, PCR policy, native PQC.
 
 TPM quotes and EK/AK certificates are classical signatures and are forgeable
 after a break, like all other attestation (10.1).
@@ -1346,7 +1354,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    `enclaveme-nitro` guest side.
    *Done so far:* `enclaveme-core`, the facade, the key store and the
    software backend, with ML-DSA-87/65, ML-KEM-1024/768 and the three hybrid
-   KEMs. *Still to do:* the three hardware crates.
+   KEMs; `enclaveme-tpm` on Linux (8.1), which `detect()` finds.
+   *Still to do:* `enclaveme-cvm` and `enclaveme-nitro`, with attested
+   computation (5.9).
 2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
    level derivation (5.9) for SNP, TDX and Nitro evidence.
 3. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
@@ -1415,6 +1425,7 @@ PQ Threshold mode.
 | 38 | Compute levels | Three, in order: Hardware (SNP, TDX, SGX), Operator (Nitro, VBS), None |
 | 39 | Level downgrades | Debug counts as None; stale firmware fails unless a policy accepts it; weakest link wins |
 | 40 | First verifier | A minimal `enclaveme-verify` (SNP, TDX, Nitro) follows v0.1 directly |
+| 41 | TPM keys | Every secret, the sealing key included, is an HMAC under one TPM-held primary key; nothing secret is stored and no sealed objects are used (8.1) |
 
 ## 15. Open questions
 

@@ -54,8 +54,17 @@ impl Config {
     ///
     /// Fails with [`Error::NoEnclave`] if there is none. It never falls back
     /// to software.
+    ///
+    /// Today that means a TPM 2.0 on Linux; other backends add their probes
+    /// here as they land.
     pub fn detect(self) -> Result<Enclave> {
-        // No hardware backend exists yet; each one adds its probe here.
+        #[cfg(target_os = "linux")]
+        {
+            let seeds = enclaveme_tpm::TpmSeeds::open()?;
+            let keys = enclaveme_tpm::TpmEnclave::new(seeds, self.key_store()?);
+            Ok(Enclave::from_parts(Arc::new(keys), None))
+        }
+        #[cfg(not(target_os = "linux"))]
         Err(Error::NoEnclave)
     }
 
@@ -68,9 +77,8 @@ impl Config {
         Ok(Enclave::from_parts(Arc::new(keys), None))
     }
 
-    // Used by backends that keep records in the library's store. Until the
-    // first hardware backend lands that is only the software one.
-    #[cfg_attr(not(feature = "software"), allow(dead_code))]
+    // Used by backends that keep records in the library's store.
+    #[cfg_attr(not(any(feature = "software", target_os = "linux")), allow(dead_code))]
     pub(crate) fn key_store(&self) -> Result<Arc<dyn KeyStore>> {
         if let Some(store) = &self.store {
             return Ok(store.clone());
@@ -94,7 +102,7 @@ const INVALID_APP_ID: Error = Error::InvalidInput(
 );
 
 /// The running executable's name, made to fit the rules for an application id.
-#[cfg_attr(not(feature = "software"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "software", target_os = "linux")), allow(dead_code))]
 fn executable_name() -> Result<KeyName> {
     const UNKNOWN: Error = Error::InvalidInput("cannot name this application; set Config::app_id");
     let path = std::env::current_exe().map_err(|_| UNKNOWN)?;
@@ -114,7 +122,7 @@ fn executable_name() -> Result<KeyName> {
 }
 
 /// Where applications keep their data on this operating system.
-#[cfg_attr(not(feature = "software"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "software", target_os = "linux")), allow(dead_code))]
 fn data_dir() -> Result<PathBuf> {
     let absolute = |path: PathBuf| path.is_absolute().then_some(path);
     let dir = if cfg!(windows) {

@@ -12,7 +12,10 @@ fn in_memory() -> Enclave {
 
 #[test]
 fn detect_never_falls_back_to_software() {
-    assert!(matches!(enclaveme::detect(), Err(Error::NoEnclave)));
+    // What it finds depends on the machine, but it is never this.
+    if let Ok(enclave) = enclaveme::detect() {
+        assert_ne!(enclave.capabilities().provider, Provider::Software);
+    }
 }
 
 #[test]
