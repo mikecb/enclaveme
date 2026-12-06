@@ -17,7 +17,8 @@ let blob = enclave.seal(b"api token")?;        // only this enclave can open it
 
 ## Status
 
-Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
+Early development towards v0.1. See [USE_CASES.md](USE_CASES.md) for what it is
+meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 
 | Piece | State |
 | --- | --- |
