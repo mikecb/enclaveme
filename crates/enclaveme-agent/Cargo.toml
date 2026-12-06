@@ -1,0 +1,11 @@
+[package]
+name = "enclaveme-agent"
+description = "Key agent that holds EnclaveMe keys inside a compute enclave (placeholder; under development)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
