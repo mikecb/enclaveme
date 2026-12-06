@@ -20,11 +20,22 @@
 //! Most applications use this through the `enclaveme` crate, whose `detect()`
 //! finds the TPM by itself.
 //!
+//! # What this protects against, and what it does not
+//!
+//! It protects against a copied or stolen disk, and against keys being used
+//! on another machine. It does **not** separate one process from another on
+//! the same machine: the TPM-held key is the same for every process that
+//! may use the TPM, and the stored nonce is not a secret, so a process with
+//! TPM access that obtains another application's key record can have the
+//! TPM recompute that key. Between local processes, the only protection is
+//! the file permissions on the key store.
+//!
 //! # Limits of this version
 //!
 //! - Linux only (`/dev/tpmrm0`). Windows is planned.
-//! - The owner hierarchy must have no password, which is the usual state.
-//!   Otherwise opening fails with [`Error::AuthRequired`].
+//! - The owner hierarchy must have no password. A machine that Windows has
+//!   provisioned usually has one, and opening then fails with
+//!   [`Error::AuthRequired`].
 //! - Commands are not encrypted on their way to the TPM. Someone who can
 //!   read the bus of a discrete TPM while a key is used sees its seed.
 //! - Keys are not bound to the boot state (PCRs).

@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 24** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 25** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -91,18 +91,26 @@ What follows from this (decisions):
 
 - **Ordering.** Every use case needs evidence to be *verified*
   (`enclaveme-verify`) and a split secret (`enclaveme-mpc`); none is served
-  by the single-machine key API alone. The plan has the virtual enclave
-  last. Decision: its simplest part is brought forward, **attested secret
-  release** (7.3: parties hold shares of a secret and release them to an
-  enclave whose evidence matches), and follows the minimal verifier. It needs
-  secret sharing, the party channel (7.5) and verification, and none of the
-  threshold-signing or research work. It serves use cases 1, 4, 5, 6, 8 and
-  9 directly.
+  by the single-machine key API alone. The plan had the virtual enclave
+  last. Decision: **the virtual enclave comes early.** Its simplest part,
+  **attested secret release** (7.3: parties hold shares of a secret and
+  release them to an enclave whose evidence matches), follows the minimal
+  verifier. It needs secret sharing, the party channel (7.5) and
+  verification, and none of the threshold-signing or research work. It
+  serves use cases 1, 4, 5, 6, 8 and 9 directly. The rest of the engineering
+  track (7.6: shared keys behind the key API, refresh, reshare, backup,
+  rollback-proof state) follows it directly, ahead of the remaining
+  platform backends, the mobile bindings and the enclave SDK (section 13).
+  Confidential VMs, the verifier and the virtual enclave together show the
+  whole architecture working end to end without any of those.
 - **Policy hook.** A party must be able to run the application's own check
   before taking part: who is asking (their evidence), for what (a label and
   request the application defines), with what authorisation (tokens,
-  warrants, approvals). The library carries the request and binds it to the
-  session; the application decides. Decision: part of `Party` (7.4).
+  warrants, approvals). The library carries the request and binds it into
+  the session transcript, so what a party approved is what the session
+  does; the application decides. Decision: a hook on `Party` (7.4).
+  `enclaveme-mpc` evaluates no policy of its own and does not become a
+  policy engine.
 - **Share roles.** "This share may reshare but never sign" (use case 3)
   cannot be a property of the share itself: any *t* shares can do anything.
   It is enforced by the *other* parties' policy refusing to take part,
@@ -110,10 +118,13 @@ What follows from this (decisions):
   group configuration, enforced through the policy hook.
 - **State that cannot be rolled back.** Attempt counters, spend totals,
   privacy budgets and time delays are worthless if the host can restore an
-  old disk image. SNP, TDX and Nitro offer no monotonic counter; a TPM does.
-  Decision: a small versioned-state facility kept by a quorum of parties,
-  each refusing anything older than it has seen, with a TPM counter where
-  one exists. Not designed yet.
+  old disk image. SNP, TDX and Nitro offer no monotonic counter. Decision:
+  a separate, minimal primitive in `enclaveme-mpc`, not part of
+  `KeyEnclave`: a monotonic counter with a state digest, kept by a quorum
+  of parties who each sign what they have seen and refuse anything older
+  (7.4). TPM counters are not relied on: a TPM's non-volatile memory wears
+  out and is throttled, which rules it out for anything updated per
+  request, such as a privacy budget or a rate limit.
 - **Signature schemes blockchains accept.** Use cases 3 and 7 need
   signatures a chain verifies, which today means classical schemes
   (Ed25519, Schnorr or ECDSA over secp256k1). Decision: **not for now.**
@@ -196,7 +207,7 @@ by Cure53 (December 2024).
 | `enclaveme-nvidia` | NVIDIA GPUs in confidential-computing mode, attached to an SNP/TDX VM | Attached device | v0.2 |
 | `enclaveme-win` | Windows CNG Platform Crypto Provider; VBS enclaves | Key, then host | v0.2 key side |
 | `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.3 |
-| `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | Last |
+| `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | After the minimal verifier |
 | `enclaveme-sgx` | Intel SGX via Gramine LibOS | Compute (guest + host) | SDK milestone |
 | — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE as a compute target | — | Not planned |
 
@@ -212,12 +223,20 @@ follows in v0.2. In both cases v0.1 *detects* Azure and returns a precise
 error rather than a confusing device failure. Exact NV indices and report
 layout to be confirmed against Azure documentation during implementation.
 
+The vTPM of an Azure confidential VM is not like other cloud vTPMs. It runs
+inside the VM's own encrypted memory, in the paravisor (the layer Microsoft
+places at the VM's most privileged level, below the guest OS), and the
+hardware report vouches for it. That is why evidence can be trusted when it
+comes through this vTPM, and why 5.5 treats it differently from a vTPM run
+by the host. It does mean trusting the paravisor, which is part of what the
+hardware measures at launch.
+
 ### 4.1 Mobile
 
 Decision: **mobile is in scope, with Swift and Kotlin bindings.** iOS arrives
 with the Apple backend in v0.2; Android and the bindings are the v0.3
-milestone. The phone-plus-co-signer setup arrives later, with the virtual
-enclave, which is the last milestone.
+milestone. The phone-plus-co-signer setup arrives with that milestone too:
+the virtual enclave it needs is built before it (section 13).
 
 Phones fit the key tier well and the compute tier not at all. Platform facts
 below are from general knowledge and need confirming before implementation.
@@ -501,11 +520,19 @@ Azure markers, Nitro and `detect_all()` are not built yet.
 
 **Keys inside a confidential VM (decision).** There, `detect()`
 holds keys in the VM's memory (TeeMemory) and does not store them, so they
-last as long as the process. The VM's TPM is deliberately not used: on most
-clouds it is run by the host, which would then see every seed, lowering the
-keys below the protection the VM itself gives. Persistent keys there need a
-root the host cannot see: SNP's measurement-bound derived key, or key
-release against attestation (2.1).
+last as long as the process. A vTPM run by the host is deliberately not
+used: the host would see every seed, lowering the keys below the protection
+the VM itself gives. That is the usual arrangement on clouds other than
+Azure. Persistent keys there need a root the host cannot see: SNP's
+measurement-bound derived key, or key release against attestation (2.1).
+
+**Azure is the exception (decision).** In an Azure confidential VM the vTPM
+runs inside the VM's protected memory (section 4), out of the host's reach.
+There it may be used: for evidence in v0.1, and as a root for persistent
+keys once Azure detection exists and the details are confirmed against
+Azure's documentation (how the vTPM's own state is protected at rest, and
+how the hardware report binds it). A vTPM is trusted for keys only where
+the hardware's evidence vouches for it; one that merely exists is not.
 
 A process can have both (a confidential VM with a vTPM); the returned
 `Enclave` holds `compute: Option<_>` and a key provider, and
@@ -609,22 +636,34 @@ instance with Nitro Enclaves enabled, or a machine with SGX.
 **How use is encouraged.** The aim is that choosing the agent costs one
 command and no code:
 
-- **Automatic (decision): discover, launch if possible, inform if not.**
-  `detect()` first looks for a running agent at a well-known local address
-  and uses it. If none is running and the machine can host one (enclave
-  support present, agent image installed, sufficient rights and resources),
-  `detect()` launches it as a host-wide service shared by all applications
-  and then uses it. If the machine cannot host one, or could but something
-  is missing, `detect()` falls back to the next level and says why once,
-  with the exact step that would fix it; `enclaveme::advice()` returns the
-  same information for programs to show. Applications need no changes.
-- **Launching is not free**, so it is bounded: an enclave reserves dedicated
-  CPUs and memory, and the first call pays its start-up time. The agent's
-  size is fixed and small, the launch is logged, and a setting turns
-  automatic launch off for hosts that manage the agent themselves
-  (`cargo enclaveme agent start`, or a service unit).
+- **`detect()` discovers; it never launches (decision).** `detect()` looks
+  for a running agent and uses it. It does not start one. Starting an
+  enclave reserves dedicated CPUs and memory for the whole host, usually
+  needs rights an application does not have, and would race when several
+  processes call `detect()` at once. None of that belongs behind a call
+  that is supposed to look and report.
+- **A found agent is verified before it is trusted (decision).** The
+  agent's address proves nothing: any local process could be listening
+  there first. `detect()` asks whatever answers for attestation evidence
+  that binds the key the channel is set up with, checks it with
+  `enclaveme-verify` against the measurement (or signer) of the installed
+  agent image, and only then uses it. A listener that is not the agent
+  cannot produce that evidence, and the application gets the next level
+  down and a warning, not a channel to an impostor. The reference
+  measurement comes from the installed image's signed measurement list, or
+  from the application's configuration.
+- **Launching is explicit.** The operator starts the agent once per host:
+  `cargo enclaveme agent start`, or the service unit that
+  `cargo enclaveme agent install` sets up. It is a deliberate act by
+  someone with the rights to do it, it is logged, and the agent's size is
+  fixed and small.
+- **The library says what to do.** Where the machine could host an agent
+  and none is running, or something is missing, `detect()` falls back to
+  the next level and says why once, with the exact command that would fix
+  it. `enclaveme::advice()` returns the same information for programs to
+  show. Applications need no changes.
 - **One command to install.** `cargo enclaveme agent install` fetches the
-  published image and checks its measurement.
+  published image, checks its measurement, and installs the service unit.
 - **Prebuilt and measurable.** Agent images are published prebuilt, built
   reproducibly, with their measurements listed, so nobody has to build an
   enclave to use one and anyone can check what is running.
@@ -790,11 +829,35 @@ let verified = enclaveme_verify::verify(&attestation, &policy)?;   // fails belo
 verified.confidentiality(); // each from the signature chain and flags in the evidence
 verified.integrity();
 verified.measurement();
-verified.matches(label, &input, &output)?;
+verified.matches(label, &input, &output)?;                 // for someone who holds the data
+verified.matches_digests(label, &input_digest, &output_digest)?; // for someone who must not
 ```
 
 `Policy` carries the minimum level on each axis, the accepted measurements
 or signers, and the expected nonce.
+
+**Checking without seeing the data (decision).** In a clean room or private
+inference, whoever checks the attestation often must not see the inputs. An
+attestation carries digests, never data, and both ways of checking are
+first-class: `matches` for a party that holds the input and output, and
+`matches_digests` for one that holds only digests it was given by someone
+entitled to compute them. Three things follow for applications:
+
+- **A digest hides only what cannot be guessed.** Anyone who sees the
+  attestation can test guesses against `input_digest`. Where an input is
+  short or predictable, the party supplying it adds a random salt and the
+  digest is taken over both: a commitment. The salt stays with whoever is
+  allowed to open it.
+- **Several suppliers, one computation.** The input the enclave attests to
+  can itself be the list of each supplier's commitment. Each supplier
+  checks that its own commitment is in the list and learns nothing about
+  the others' data.
+- **The nonce is for freshness only.** It shows the attestation was made
+  after the checker asked. It commits to nothing about the input, and is
+  not a substitute for the above.
+
+The library provides the two checks; the commitment layout is the
+application's, because only it knows who may see what.
 
 **Asking for a level.** Two situations, one result type:
 
@@ -1007,7 +1070,8 @@ the primary document was not read, that is said.
   The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
   the Azure path.
 - Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
-- Virtual enclave: `frost-ed448` for the classical threshold half (7.6).
+- Virtual enclave: `frost-ed448` for the classical threshold half, only if
+  Composite mode is built (7.2, 7.6).
 - Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
   own files must be shared, our code is unaffected), accepted as the one
   exception to the permissive-only rule.
@@ -1074,20 +1138,27 @@ combination of the two:
   **combiner**, which reassembles the key, performs the operation and
   zeroizes. Secret sharing itself is information-theoretic, so it is not
   weakened by a quantum computer. The exposure is the combiner's memory
-  during use, and the dealer's memory at generation. The combiner should be
-  an attested compute TEE; parties then release shares only against its
-  attestation evidence. Without one, the combiner is the calling process and
-  the mode is no stronger in use than HardwareSealed.
-- **Composite** (decision: the default for virtual-enclave signing keys). Both at once: a
-  Threshold classical signature *and* a SharedAtRest ML-DSA signature over
-  the same message; verifiers require both. An attacker without a quantum
-  computer must corrupt *t* parties, because compromising the combiner yields
-  only the ML-DSA half. An attacker with one can forge the classical half but
-  still needs the ML-DSA seed. This mirrors the hybrid-KEM argument in 6.1.
-  Encoding should follow the IETF composite-signature work rather than an
-  ad-hoc format (to be checked). This holds only while the classical curve
-  itself is sound, which is why the FROST half uses Ed448 rather than a
-  256-bit curve (7.6, 10.1).
+  during use, and the dealer's memory at generation. **Decision: this, with
+  the combiner in an attested compute TEE, is the default for
+  virtual-enclave keys.** Parties release shares only against the
+  combiner's attestation evidence, checked with `enclaveme-verify`; a
+  combiner that is not attested has to be allowed explicitly in the
+  group's configuration, because without a TEE the combiner is the calling
+  process and the mode is no stronger in use than HardwareSealed. Everything
+  this default rests on is built and can be tested today: secret sharing,
+  ML-DSA and ML-KEM, and attestation.
+- **Composite** (an option, later). Both at once: a Threshold classical
+  signature *and* a SharedAtRest ML-DSA signature over the same message;
+  verifiers require both. An attacker without a quantum computer must
+  corrupt *t* parties, because compromising the combiner yields only the
+  ML-DSA half. An attacker with one can forge the classical half but still
+  needs the ML-DSA seed. This mirrors the hybrid-KEM argument in 6.1. It
+  was the default in earlier drafts and is no longer, for two reasons: the
+  classical half would rest on `frost-ed448`, which is lightly used and
+  has not been audited (7.6), and the IETF composite-signature encodings
+  it should follow are still changing. It is built when one of those
+  changes: the crate is audited, the encodings settle, or Track B makes
+  the classical half unnecessary.
 
 For KEM keys the equivalent is the hybrid KEM with the ML-KEM half
 SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
@@ -1113,8 +1184,9 @@ let key = enclave.signing_key("release")?;     // same API as hardware
 let sig = key.sign(b"message")?;               // runs the protocol with t parties
 ```
 
-`group.toml` lists the parties (address, identity public key), the threshold,
-and optionally the reference values each party must attest to.
+`group.toml` lists the parties (address, identity public key, role), the
+threshold, the reference values each party must attest to, and the
+reference values of the combiner that parties will release shares to.
 
 - **`VirtualEnclave`** implements `KeyEnclave`. `capabilities()` reports the
   threshold, the party count and which modes are available.
@@ -1135,6 +1207,23 @@ and optionally the reference values each party must attest to.
   The built-in transport is TCP with the session layer in 7.5.
 - **`Scheme`** is the internal trait each protocol engine implements (keygen,
   sign, refresh rounds as a state machine), keeping engines swappable (7.6).
+- **The policy hook** is a function the application gives its `Party`. It
+  is called before the party takes part in anything, with who is asking
+  (their verified evidence and identity), what for (the operation, a label
+  and a request payload the application defines), and returns yes or no.
+  The request is bound into the session transcript, so a party's approval
+  cannot be reused for a different request (2.1).
+- **Rollback-proof state** is a separate small primitive, not part of
+  `KeyEnclave` (2.1). An enclave that keeps a counter or a budget stores
+  its state wherever it likes and registers each change with the parties:
+  a name, a version one higher than the last, and a digest of the state.
+  A party accepts a version only if it is newer than what it holds, and
+  signs what it accepted. A change counts once a quorum has signed it;
+  after a restart the enclave asks a quorum for the latest version and
+  refuses to run on anything older. Quorums must overlap (more than half
+  the parties), or two halves could each be shown a different history.
+  The parties see versions and digests, never the state. Detailed design
+  to follow with the milestone.
 
 Key lifecycle:
 
@@ -1177,9 +1266,11 @@ for the research.
 
 **Track A — engineering, no new cryptography.** Everything in 7.4 and 7.5
 that rests on well-understood building blocks: verifiable secret sharing,
-the SharedAtRest and Composite modes, party channels, refresh, reshare and
-backup. Built on RustCrypto primitives. This ships before any Track B code,
-in the final milestone (section 13).
+attested secret release, the SharedAtRest mode, party channels, refresh,
+reshare, backup and rollback-proof state. Built on RustCrypto primitives.
+Decision: this is built early, directly after the minimal verifier
+(section 13), and before any Track B code. The Composite mode is the one
+part of Track A that waits (7.2).
 
 **Track B — research into PQ MPC primitives.** The goal is Threshold-mode
 (never reassembled) ML-DSA and ML-KEM. Work items, each starting with a
@@ -1220,15 +1311,15 @@ which constrains the choice of generic MPC framework to one with
 dishonest-majority (malicious) security. The 5-party cap applies to PQ
 Threshold mode only; SharedAtRest has no such limit.
 
-**Classical threshold signing (decision):** the classical half of Composite
-mode reuses the existing pure-Rust `frost-*` crates for now rather than an
-in-house implementation. Decision: the curve is **Ed448** (`frost-ed448`),
-chosen over Ed25519 because the NSA advisory may be pointing at 256-bit
-curves (6.4, 10.1). The Ed448 crate is much less widely used than its
-Ed25519 sibling, which raises the bar for checking it before release. Their audit
-status is to be checked before release. Threshold ECDSA is not planned for
-now. FROST may be replaced by in-house code later if there is a reason to;
-nothing in the `Scheme` trait depends on it.
+**Classical threshold signing (decision):** not in the default path. If
+and when Composite mode is built (7.2), its classical half reuses the
+existing pure-Rust `frost-*` crates rather than an in-house implementation,
+on **Ed448** (`frost-ed448`), chosen over Ed25519 because the NSA advisory
+may be pointing at 256-bit curves (6.4, 10.1). The Ed448 crate is much less
+widely used than its Ed25519 sibling and has not been audited, which is the
+main reason Composite is not the default. Threshold ECDSA is not planned
+for now. FROST may be replaced by in-house code later if there is a reason
+to; nothing in the `Scheme` trait depends on it.
 
 ### 7.7 Security assumptions
 
@@ -1246,7 +1337,9 @@ nothing in the `Scheme` trait depends on it.
 - A share is in its party's memory while a protocol runs. Sealing protects it
   at rest only, unless the party is itself in a compute TEE.
 - SharedAtRest and Composite additionally trust the combiner during use and
-  the dealer during generation.
+  the dealer during generation. With an attested combiner, that trust is in
+  the combiner's TEE and in the attestation that identifies it, which is
+  classical today (10.1).
 - Operations are network round-trips: expect milliseconds to hundreds of
   milliseconds per signature, not microseconds.
 
@@ -1297,6 +1390,29 @@ everything:
 - **Trade-offs.** Keys cannot be backed up or migrated. Deleting a key and
   creating it again under the same name gives a different key, because the
   nonce is new.
+- **What this protects against, and what it does not (decision: say so
+  plainly).** The HMAC key comes from a fixed template, so it is the same
+  key for every process on the machine that may use the TPM. The stored
+  nonce is not a secret. So any local process with access to the TPM that
+  obtains another application's key record can have the TPM recompute that
+  key's seed. TPM-derived keys therefore protect against the disk being
+  copied or stolen, and tie keys to this machine. They do **not** separate
+  one local process from another: that separation is only the file
+  permissions on the key store. Crate documentation says the same.
+- **An application secret (planned option).** An application that holds a
+  secret from elsewhere (typed by a user, or handed to it by its service
+  manager) can have it mixed into every derivation, so the record and the
+  TPM together are no longer enough. It has to be high-entropy: an
+  authorisation value on the HMAC key itself would not help, because a
+  primary key can be re-created from its template by anyone without it. A
+  short PIN that the TPM defends by locking out guesses needs a stored TPM
+  object in place of the derived primary key, and is a later option.
+- **When the owner hierarchy has a password.** A machine that Windows has
+  provisioned usually has one, and the derived primary key cannot then be
+  created; today that is reported as `AuthRequired`. Planned fallback: an
+  HMAC key created under the storage root key the operating system has
+  already set up, with its wrapped blob (symmetric wrapping) kept in the
+  key store. To be confirmed on real machines.
 - **Policy gating is hash-based.** PCR policy (boot state), auth values and
   dictionary-attack lockout do not depend on elliptic curves and keep working
   after a break. These can gate the HMAC key. Not built yet.
@@ -1318,7 +1434,8 @@ everything:
 
 *Implemented:* Linux (`/dev/tpmrm0`), tested against the `swtpm` software
 TPM. *Not yet:* Windows (TBS), an owner hierarchy with a password (reported
-as `AuthRequired`), encrypted sessions, PCR policy, native PQC.
+as `AuthRequired`), an application secret, encrypted sessions, PCR policy,
+native PQC.
 
 TPM quotes and EK/AK certificates are classical signatures and are forgeable
 after a break, like all other attestation (10.1).
@@ -1368,7 +1485,7 @@ What is left after a quantum break:
 | TPM and SNP sealing | Expected secure | Wrapping is symmetric (to be confirmed per backend) |
 | Sealing under a P-256 key (Secure Enclave ECIES) | **Broken at rest** | Private key recoverable from the public key; see section 8 |
 | `LegacyP256HardwareOnly` signatures | **Broken** | Forgeable from the public key |
-| FROST half of a Composite signature | **Broken** | Forgeable from the public key |
+| FROST half of a Composite signature, where one is used (7.2) | **Broken** | Forgeable from the public key |
 | Hardware attestation (SNP, TDX, SGX, Nitro, TPM) | **Forgeable** | Vendor attestation keys are ECDSA or RSA today |
 
 The cryptography protecting data and signatures survives. What is lost is
@@ -1381,7 +1498,10 @@ every protection that today exists *only* for classical keys:
 - **Never-reassembled threshold protection.** A Composite signing key falls
   back to its ML-DSA half, which is SharedAtRest: an attacker no longer needs
   *t* parties, only the combiner's memory during one signing operation (or
-  the dealer's at generation). Fixing this is the purpose of MPC Track B.
+  the dealer's at generation). The default virtual-enclave key (7.2) is
+  SharedAtRest from the start and has nothing classical to lose, but the
+  attestation that guards its combiner becomes forgeable (below). Fixing
+  this is the purpose of MPC Track B.
 - **Attestation.** Anything gated on hardware attestation (share release to a
   combiner, attested channels, vendor-diverse parties) can be fooled by forged
   evidence until TEE vendors ship post-quantum attestation keys. That is
@@ -1392,7 +1512,8 @@ every protection that today exists *only* for classical keys:
 
 **If only 256-bit curves are weak.** The defaults are chosen to survive this
 case: the default hybrid KEM and the party channels use P-384, and the FROST
-half of a Composite signature uses Ed448. What would still be broken is
+half of a Composite signature, where one is used, is on Ed448. What would
+still be broken is
 anything on P-256, X25519 or Ed25519: the P-256 and X25519 hybrid pairings'
 classical halves (the ML-KEM half still holds), Secure Enclave P-256 keys,
 `LegacyP256HardwareOnly`, and attestation signed with P-256 (understood to
@@ -1474,30 +1595,40 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    to an attested enclave's key (2.1).
    *Done:* the policy and level derivation; SEV-SNP, TDX and Nitro, each
    checked against genuine evidence; encrypting to an attested enclave's
-   key. Firmware-version and revocation checks are part of milestone 8.
-3. **Attested secret release** — the first part of `enclaveme-mpc` (2.1,
-   7.3): verifiable secret sharing, the post-quantum party channel (7.5),
-   parties that release a share only to an enclave whose evidence matches,
-   the policy hook and party roles.
-4. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
+   key. Firmware-version and revocation checks are part of milestone 9.
+3. **Attested secret release (next)** — the first part of `enclaveme-mpc`
+   (2.1, 7.3): verifiable secret sharing, the post-quantum party channel
+   (7.5), parties that release a share only to an enclave whose evidence
+   matches, the policy hook and party roles.
+4. **Virtual enclave, engineering track** — the rest of `enclaveme-mpc`
+   Track A (7.6): SharedAtRest keys behind the `KeyEnclave` API with an
+   attested combiner, refresh, reshare, backup, and rollback-proof state
+   kept by a quorum (7.4).
+5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
-5. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
-   bindings.
-6. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+   bindings, and the virtual enclave's client-party role for phones.
+7. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine. Includes the key agent (5.8) as the first
-   application: Nitro (per-boot keys), then SGX (sealed keys).
-7. **Cloud key release** — persistent agent keys through attestation-gated
+   application: Nitro (per-boot keys), then SGX (sealed keys); and release
+   of the agent's root key by a virtual enclave.
+8. **Cloud key release** — persistent agent keys through attestation-gated
    release from cloud key services: AWS KMS for Nitro first, then the Azure
    and Google Cloud equivalents (which also cover TDX VMs).
-8. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
+9. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
    evidence, stale-firmware and revocation policy, measurements taken
    after launch) and attested channels.
-9. **Virtual enclave, the rest (last)** — `enclaveme-mpc` Track A:
-   SharedAtRest keys behind the `KeyEnclave` API, Composite signatures,
-   refresh, reshare and backup, rollback-proof state kept by a quorum (2.1),
-   the client-party role for phones, and release of the key agent's root
-   key. Then Track B (7.6): written specifications, experimental threshold
-   ML-DSA, threshold ML-KEM, external review.
+10. **Virtual enclave, the rest** — Composite signatures, once the
+    conditions in 7.2 are met. Then Track B (7.6): written specifications,
+    experimental threshold ML-DSA, threshold ML-KEM, external review.
+
+Milestones 1 to 4 need no phone, no Windows or Apple hardware and no
+enclave SDK: confidential VMs, the verifier and the virtual enclave are
+enough to show the whole architecture working for six of the nine use
+cases (2.1). What is left of milestone 1 is done alongside 3 and 4 as they
+need it: a Nitro enclave cannot be a combiner until `enclaveme-nitro`
+produces evidence, and a combiner that survives restarts needs SNP derived
+keys.
 
 The Track B literature survey can start at any time, since it is reading
 rather than code. Track B is open-ended research; no date is promised for
@@ -1532,15 +1663,15 @@ PQ Threshold mode.
 | 23 | Mobile | In scope: iOS in v0.2, Android in v0.3, with Swift and Kotlin bindings |
 | 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM; driver library loaded directly at run time |
 | 25 | MSRV | Rust 1.95, edition 2024 |
-| 26 | Virtual-enclave signing default | Composite (FROST + shared-at-rest ML-DSA) |
-| 27 | FROST curve | Ed448 |
-| 28 | Ordering | Virtual enclave is the last milestone, except attested secret release (43) |
+| 26 | Virtual-enclave key default | SharedAtRest with the combiner in an attested TEE. Composite (FROST + shared-at-rest ML-DSA) is a later option, waiting on an audit of `frost-ed448` or settled composite encodings (7.2) |
+| 27 | FROST curve | Ed448, if and when Composite is built |
+| 28 | Ordering | The virtual enclave's engineering track comes early: attested secret release, then the rest, directly after the minimal verifier and before the remaining platforms, mobile and the SDK. Composite and Track B stay last (13) |
 | 29 | Hybrid KEM combiners | Published constructions only: X-Wing and the HPKE-PQ `MLKEM768-P256` / `MLKEM1024-P384` |
 | 30 | Co-signing service | None; users run all of their own parties |
 | 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
 | 32 | Dependency licences | Permissive only; no GPL/AGPL; UniFFI (MPL-2.0) accepted for bindings |
 | 33 | Key agent | Adopted: holds keys of any algorithm in a compute enclave; ranks above hardware-sealed, below hardware-native |
-| 34 | Starting the agent | `detect()` discovers a running agent, launches one if the machine can host it, and says why if it cannot |
+| 34 | Starting the agent | `detect()` only discovers a running agent, and verifies its attestation before trusting it; it never launches one. Launching is explicit (`cargo enclaveme agent start` or a service unit); `advice()` says what to do (5.8) |
 | 35 | Agent key binding | Signer-bound by default; exact measurement optional; users may re-sign images |
 | 36 | Agent persistence on Nitro | Per-boot keys first; cloud key release (AWS KMS, then Azure and Google equivalents) as a later milestone |
 | 37 | Attested computation | An application asks for a security level and gets an attestation that the place was at least that good; levels are derived by the verifier, never claimed |
@@ -1550,16 +1681,34 @@ PQ Threshold mode.
 | 41 | TPM keys | Every secret, the sealing key included, is an HMAC under one TPM-held primary key; nothing secret is stored and no sealed objects are used (8.1) |
 | 42 | Compute level axes | Confidentiality and integrity are separate axes sharing one ladder (5.9) |
 | 43 | Use cases | The nine in USE_CASES.md are the target; attested secret release is built right after the minimal verifier (2.1) |
-| 44 | Party policy | Parties run an application check before taking part; roles such as "reshare only" are enforced by the other parties' policy (2.1) |
-| 45 | Rollback-proof state | Versioned state kept by a quorum of parties, with TPM counters where available (2.1); design to follow |
+| 44 | Party policy | Parties run an application check before taking part, through a hook on `Party`, with the request bound into the session transcript; roles such as "reshare only" are enforced by the other parties' policy. `enclaveme-mpc` is not a policy engine (2.1, 7.4) |
+| 45 | Rollback-proof state | A separate minimal primitive, not part of `KeyEnclave`: a versioned counter and state digest signed by a quorum of parties. TPM counters are not relied on (wear and throttling) (2.1, 7.4) |
 | 46 | Blockchain signatures | None for now; added when chains move to post-quantum signatures |
 | 47 | Encrypting to an attested enclave | Ships with the minimal verifier |
 | 48 | Identity protocols | Blind signatures, OPRFs and credentials are out of scope for now |
-| 49 | Keys inside a confidential VM | Held in VM memory and not stored; the VM's TPM is not used for them (5.5) |
+| 49 | Keys inside a confidential VM | Held in VM memory and not stored; a vTPM run by the host is not used for them (5.5) |
+| 50 | Azure vTPM | Runs inside the VM's protected memory and is vouched for by the hardware report, so it may be used, unlike a host-run vTPM (4, 5.5) |
+| 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access. Stated plainly. An application secret mixed into the derivation is a planned option (8.1) |
+| 52 | Checking without the data | `matches_digests` is first-class beside `matches`; salted commitments for guessable inputs are the application's; the nonce is for freshness only (5.9) |
 
 ## 15. Open questions
 
-None at present.
+1. **Which verifiable secret sharing for attested secret release?** The
+   classical choices do not fit as they are. Feldman's scheme publishes
+   values from which a quantum computer recovers the secret, which is not
+   acceptable for a post-quantum seed. Pedersen's keeps the secret safe
+   regardless but lets a dealer with a quantum computer cheat, and brings
+   an elliptic curve into a path that otherwise has none. Proposal: plain
+   Shamir sharing over a 256-bit-or-larger field with **hash commitments**:
+   the dealer publishes a digest of each share and of the secret (for a key
+   seed, the public key already commits to it). A party checks its own
+   share on receipt; the combiner checks every released share before using
+   it and the reassembled secret after, so a wrong share is caught and
+   attributed. What this does not give is a proof, at dealing time, that
+   all shares lie on one polynomial without anyone reassembling; the
+   dealer is either the secret's owner or an attested enclave, and a bad
+   dealing is caught at first use. Nothing in it depends on elliptic
+   curves.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA

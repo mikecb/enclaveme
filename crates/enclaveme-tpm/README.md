@@ -15,10 +15,18 @@ at every use, so:
   use (`Protection::HardwareSealed`);
 - keys cannot be backed up or moved, and clearing the TPM destroys them.
 
+**What this protects against.** A copied or stolen disk, and keys being used
+on another machine. **What it does not.** Another process on the same machine:
+the TPM-held key is the same for every process that may use the TPM, and the
+stored nonce is not a secret, so a process with TPM access that obtains
+another application's key record can have the TPM recompute that key. Between
+local processes, the only protection is the file permissions on the key store.
+
 Limits of this version:
 
 - Linux only (`/dev/tpmrm0`; the user usually has to be in the `tss` group).
-- The owner hierarchy must have no password, which is the usual state.
+- The owner hierarchy must have no password. A machine that Windows has
+  provisioned usually has one, and keys then fail with `AuthRequired`.
 - Commands are not encrypted on their way to the TPM, so someone who can read
   the bus of a discrete TPM while a key is used sees its seed.
 - Keys are not bound to the boot state (PCRs).
