@@ -1,0 +1,226 @@
+//! A [`KeyEnclave`] for backends whose keys are 32-byte seeds.
+//!
+//! Most backends cannot run ML-DSA or ML-KEM inside their hardware. What they
+//! can do is protect a small secret: derive it from a hardware key, seal it,
+//! or hold it in memory that is itself protected. [`SeededKeys`] turns any
+//! such [`SeedSource`] into a full key enclave: it keeps the records, expands
+//! each seed into the key the algorithm needs ([`crate::soft`]), and does the
+//! signing, decapsulation and sealing in this process.
+//!
+//! The private key is therefore in process memory while it is used. How the
+//! seed is protected the rest of the time is the source's business, and is
+//! what [`SeedSource::protection`] reports.
+
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use zeroize::Zeroizing;
+
+use crate::blob::SealedBlob;
+use crate::record::KeyRecord;
+use crate::soft::{self, Seed};
+use crate::{
+    Algorithm, Error, KeyCapabilities, KeyEnclave, KeyInfo, KeyName, KeyPolicy, KeyStore,
+    Protection, Provider, Result, SharedSecret,
+};
+
+const SEAL_ROOT: &str = "seal-root";
+
+/// Something that can make 32-byte secrets and produce them again later.
+pub trait SeedSource: Send + Sync {
+    /// What this is.
+    fn provider(&self) -> Provider;
+
+    /// How a secret is protected while it is not in use.
+    fn protection(&self) -> Protection;
+
+    /// Makes a new secret bound to `context`.
+    ///
+    /// Returns the bytes to keep in the key store and the secret itself.
+    /// What the stored bytes are is up to the source: the secret, a sealed
+    /// copy of it, or only what is needed to derive it again.
+    fn create(&self, context: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Seed)>;
+
+    /// Produces a secret again from the bytes [`create`](Self::create)
+    /// returned for the same `context`.
+    fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed>;
+}
+
+/// A key enclave over a [`SeedSource`] and a [`KeyStore`].
+pub struct SeededKeys<S> {
+    source: S,
+    store: Arc<dyn KeyStore>,
+}
+
+/// What a key's secret is bound to: its algorithm and its name.
+fn key_context(name: &KeyName, algorithm: Algorithm) -> Vec<u8> {
+    let mut context = Vec::with_capacity(6 + name.as_str().len());
+    context.extend_from_slice(b"key/");
+    context.extend_from_slice(&algorithm.id().to_be_bytes());
+    context.extend_from_slice(name.as_str().as_bytes());
+    context
+}
+
+const SEAL_CONTEXT: &[u8] = b"seal";
+
+impl<S: SeedSource> SeededKeys<S> {
+    /// A key enclave taking its secrets from `source` and keeping its records
+    /// in `store`.
+    pub fn new(source: S, store: Arc<dyn KeyStore>) -> Self {
+        SeededKeys { source, store }
+    }
+
+    /// The seed source.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    fn record(&self, name: &KeyName) -> Result<KeyRecord> {
+        let bytes = self.store.get(name)?.ok_or(Error::KeyNotFound)?;
+        let record = KeyRecord::decode(&bytes)?;
+        if record.provider != self.source.provider() {
+            return Err(Error::Store(format!(
+                "key {name} belongs to another backend ({:?})",
+                record.provider
+            )));
+        }
+        Ok(record)
+    }
+
+    fn seed(&self, name: &KeyName, record: &KeyRecord) -> Result<Seed> {
+        self.source
+            .recover(&key_context(name, record.algorithm), &record.private)
+    }
+
+    /// The key that seals blobs, made on first use.
+    fn seal_root(&self, create: bool) -> Result<Seed> {
+        let name = KeyName::internal(SEAL_ROOT)?;
+        loop {
+            if let Some(stored) = self.store.get(&name)? {
+                return self.source.recover(SEAL_CONTEXT, &stored);
+            }
+            if !create {
+                // Nothing was ever sealed here, so nothing can be unsealed.
+                return Err(Error::UnsealFailed);
+            }
+            let (stored, _) = self.source.create(SEAL_CONTEXT)?;
+            match self.store.create(&name, &stored) {
+                // Created, or someone else just did: read it back either way.
+                Ok(()) | Err(Error::KeyExists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn info(name: &KeyName, record: KeyRecord) -> KeyInfo {
+    KeyInfo {
+        name: name.clone(),
+        algorithm: record.algorithm,
+        protection: record.protection,
+        public_key: record.public_key,
+    }
+}
+
+impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
+    fn capabilities(&self) -> KeyCapabilities {
+        let mut capabilities = KeyCapabilities::new(self.source.provider());
+        capabilities.persistent = true;
+        capabilities.sealing = true;
+        capabilities
+    }
+
+    fn protection_for(&self, algorithm: Algorithm) -> Option<Protection> {
+        soft::supports(algorithm).then_some(self.source.protection())
+    }
+
+    fn generate(
+        &self,
+        name: &KeyName,
+        algorithm: Algorithm,
+        policy: &KeyPolicy,
+    ) -> Result<KeyInfo> {
+        if policy.user_presence {
+            return Err(Error::Unsupported {
+                capability: "user presence",
+            });
+        }
+        if !soft::supports(algorithm) {
+            return Err(Error::Unsupported {
+                capability: algorithm.name(),
+            });
+        }
+        let protection = self.source.protection();
+        if let Some(required) = policy.require
+            && !protection.at_least(required)
+        {
+            return Err(Error::ProtectionUnavailable {
+                required,
+                available: protection,
+            });
+        }
+        let (private, seed) = self.source.create(&key_context(name, algorithm))?;
+        let record = KeyRecord {
+            algorithm,
+            protection,
+            provider: self.source.provider(),
+            public_key: soft::public_key(algorithm, &seed)?,
+            private,
+        };
+        self.store.create(name, &record.encode()?)?;
+        Ok(info(name, record))
+    }
+
+    fn load(&self, name: &KeyName) -> Result<KeyInfo> {
+        Ok(info(name, self.record(name)?))
+    }
+
+    fn delete(&self, name: &KeyName) -> Result<()> {
+        if self.store.delete(name)? {
+            Ok(())
+        } else {
+            Err(Error::KeyNotFound)
+        }
+    }
+
+    fn sign(&self, name: &KeyName, message: &[u8]) -> Result<Vec<u8>> {
+        let record = self.record(name)?;
+        match record.algorithm {
+            Algorithm::Sig(algorithm) => {
+                let seed = self.seed(name, &record)?;
+                soft::sign(algorithm, &seed, message)
+            }
+            other => Err(Error::AlgorithmMismatch {
+                existing: other.name(),
+            }),
+        }
+    }
+
+    fn decapsulate(&self, name: &KeyName, ciphertext: &[u8]) -> Result<SharedSecret> {
+        let record = self.record(name)?;
+        match record.algorithm {
+            Algorithm::Kem(algorithm) => {
+                let seed = self.seed(name, &record)?;
+                soft::decapsulate(algorithm, &seed, ciphertext)
+            }
+            other => Err(Error::AlgorithmMismatch {
+                existing: other.name(),
+            }),
+        }
+    }
+
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let root = self.seal_root(true)?;
+        soft::seal(&root, self.source.provider(), &[], plaintext, aad)
+    }
+
+    fn unseal(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let blob = SealedBlob::decode(blob).map_err(|_| Error::UnsealFailed)?;
+        if blob.provider != self.source.provider() {
+            return Err(Error::UnsealFailed);
+        }
+        let root = self.seal_root(false)?;
+        soft::unseal(&root, &blob, aad)
+    }
+}

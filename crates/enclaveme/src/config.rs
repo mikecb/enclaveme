@@ -64,7 +64,7 @@ impl Config {
     /// [`Protection::Software`](crate::Protection::Software).
     #[cfg(feature = "software")]
     pub fn software(self) -> Result<Enclave> {
-        let keys = crate::SoftwareEnclave::new(self.key_store()?);
+        let keys = crate::SoftwareEnclave::new(crate::SoftwareSeeds, self.key_store()?);
         Ok(Enclave::from_parts(Arc::new(keys), None))
     }
 

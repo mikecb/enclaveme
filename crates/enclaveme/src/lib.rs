@@ -60,7 +60,7 @@ pub use config::Config;
 pub use enclave::{Enclave, KemKeyBuilder, SigningKeyBuilder};
 pub use keys::{EncapsulationKey, KemKey, SigningKey, VerifyingKey};
 #[cfg(feature = "software")]
-pub use software::SoftwareEnclave;
+pub use software::{SoftwareEnclave, SoftwareSeeds};
 pub use store::{FileStore, MemoryStore};
 
 /// Finds the best enclave available to this process.
