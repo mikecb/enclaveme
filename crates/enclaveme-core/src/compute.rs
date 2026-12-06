@@ -207,9 +207,25 @@ impl Attestation {
     /// Whether this is about `label` applied to `input` giving `output`.
     /// Says nothing about the evidence, which needs a verifier.
     pub fn matches(&self, label: &[u8], input: &[u8], output: &[u8]) -> bool {
+        self.matches_digests(label, &digest(input), &digest(output))
+    }
+
+    /// Like [`matches`](Self::matches), for someone who holds the digests
+    /// of the input and output (see [`digest`]) and not the data: a party
+    /// that must not see what was computed on.
+    ///
+    /// A digest hides only what cannot be guessed. Where an input is short
+    /// or predictable, whoever supplies it should add a random salt, so
+    /// that the digest is a commitment.
+    pub fn matches_digests(
+        &self,
+        label: &[u8],
+        input_digest: &[u8; DIGEST_LEN],
+        output_digest: &[u8; DIGEST_LEN],
+    ) -> bool {
         self.label == label
-            && self.input_digest == digest(input)
-            && self.output_digest == digest(output)
+            && self.input_digest == *input_digest
+            && self.output_digest == *output_digest
     }
 
     /// The statement that the key-encapsulation key `public_key` is held

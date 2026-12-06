@@ -21,6 +21,11 @@ let verified = verify(&attestation, &policy)?;   // fails below the policy
 verified.matches(b"resize/v1", &input, &output)?;
 ```
 
+A verifier that must not see the data checks digests instead, with
+`verified.matches_digests(label, &input_digest, &output_digest)`. A digest
+hides only what cannot be guessed, so whoever supplies a short or predictable
+input should add a random salt.
+
 To encrypt to an enclave, have it attest one of its keys (`Place::kem_key` in
 the `enclaveme` crate) and check that instead:
 

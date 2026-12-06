@@ -21,6 +21,7 @@
 //!
 //! let verified = verify(&attestation, &policy)?; // fails below the policy
 //! verified.matches(b"resize/v1", &input, &output)?;
+//! // Or, without the data: verified.matches_digests(label, &input_digest, &output_digest)?
 //! # Ok(())
 //! # }
 //! ```
@@ -64,7 +65,9 @@ mod tdx;
 use std::fmt;
 use std::time::SystemTime;
 
-use enclaveme_core::{Attestation, Axis, EvidenceKind, KemAlgorithm, Level, Levels, TeeKind};
+use enclaveme_core::{
+    Attestation, Axis, DIGEST_LEN, EvidenceKind, KemAlgorithm, Level, Levels, TeeKind,
+};
 
 use chain::Cert;
 
@@ -234,6 +237,28 @@ impl Verified {
     /// giving `output`.
     pub fn matches(&self, label: &[u8], input: &[u8], output: &[u8]) -> Result<(), Rejection> {
         if self.attestation.matches(label, input, output) {
+            Ok(())
+        } else {
+            Err(Rejection::Mismatch)
+        }
+    }
+
+    /// Like [`matches`](Self::matches), for a verifier who holds the
+    /// digests of the input and output (`enclaveme_core::digest`) and not
+    /// the data, because it must not see what was computed on.
+    ///
+    /// A digest hides only what cannot be guessed: where an input is short
+    /// or predictable, whoever supplies it should add a random salt.
+    pub fn matches_digests(
+        &self,
+        label: &[u8],
+        input_digest: &[u8; DIGEST_LEN],
+        output_digest: &[u8; DIGEST_LEN],
+    ) -> Result<(), Rejection> {
+        if self
+            .attestation
+            .matches_digests(label, input_digest, output_digest)
+        {
             Ok(())
         } else {
             Err(Rejection::Mismatch)
@@ -769,6 +794,27 @@ mod tests {
         assert_eq!(
             verify(&attestation, &Policy::new().nonce(b"other")).unwrap_err(),
             Rejection::Nonce
+        );
+    }
+
+    #[test]
+    fn a_verifier_without_the_data_checks_digests() {
+        // The data's owner salts a guessable input and hands out digests.
+        let salted = [b"salt-from-the-owner:".as_slice(), b"yes"].concat();
+        let (input, output) = (digest(&salted), digest(b"approved"));
+        let attestation = Attestation::new(b"vote/v1", input, output, b"n");
+        let verified = verify(&attestation, &Policy::new()).unwrap();
+        verified
+            .matches_digests(b"vote/v1", &input, &output)
+            .unwrap();
+        verified.matches(b"vote/v1", &salted, b"approved").unwrap();
+        assert_eq!(
+            verified.matches_digests(b"vote/v1", &digest(b"yes"), &output),
+            Err(Rejection::Mismatch)
+        );
+        assert_eq!(
+            verified.matches_digests(b"vote/v2", &input, &output),
+            Err(Rejection::Mismatch)
         );
     }
 
