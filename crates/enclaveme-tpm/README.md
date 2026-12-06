@@ -1,5 +1,7 @@
 # enclaveme-tpm
 
+**EXPERIMENT. This project is an experiment. It has not been audited or reviewed. Do not use it to protect anything that matters.**
+
 TPM 2.0 backend for EnclaveMe.
 
 Part of [EnclaveMe](https://github.com/mikecb/enclaveme). This release is a
