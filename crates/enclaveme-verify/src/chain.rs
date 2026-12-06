@@ -121,21 +121,33 @@ impl Cert {
             .is_ok_and(|key| key.verify(message, signature).is_ok())
     }
 
-    /// Whether this certificate chains to one of `roots` through one of
-    /// `intermediates`, with all three valid at `time`.
+    /// Whether this certificate chains to one of `roots`, directly or
+    /// through some of `others`, with every certificate on the way valid
+    /// at `time`.
     pub fn chains_to<'a>(
         &self,
-        intermediates: impl IntoIterator<Item = &'a Cert>,
+        others: impl IntoIterator<Item = &'a Cert>,
         roots: &[Cert],
         time: SystemTime,
     ) -> bool {
-        self.valid_at(time)
-            && intermediates.into_iter().any(|middle| {
-                self.issued_by(middle).is_ok()
-                    && middle.valid_at(time)
-                    && roots
-                        .iter()
-                        .any(|root| middle.issued_by(root).is_ok() && root.valid_at(time))
-            })
+        let mut others: Vec<&Cert> = others.into_iter().collect();
+        let mut current = self;
+        loop {
+            if !current.valid_at(time) {
+                return false;
+            }
+            let rooted = |root: &Cert| current.issued_by(root).is_ok() && root.valid_at(time);
+            if roots.iter().any(rooted) {
+                return true;
+            }
+            // Each certificate is used at most once, so this ends.
+            let Some(issuer) = others
+                .iter()
+                .position(|other| current.issued_by(other).is_ok())
+            else {
+                return false;
+            };
+            current = others.swap_remove(issuer);
+        }
     }
 }

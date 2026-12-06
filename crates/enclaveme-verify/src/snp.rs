@@ -86,7 +86,7 @@ pub(crate) fn verify(
 
     let policy = u64::from_le_bytes(report[0x08..0x10].try_into().unwrap());
     Ok(Claims {
-        report_data: report[0x50..0x90].try_into().unwrap(),
+        report_data: report[0x50..0x90].to_vec(),
         measurement: report[0x90..0xC0].to_vec(),
         debug: policy & POLICY_DEBUG != 0,
     })

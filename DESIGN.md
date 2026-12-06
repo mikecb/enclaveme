@@ -829,16 +829,20 @@ let attested = host
 *Implemented:* form (a) in the facade (`at_least`, `confidentiality`,
 `integrity`, `nonce`, `run`), `Attestation` with a byte encoding for
 sending, SEV-SNP and TDX evidence through `enclaveme-cvm`, and
-`enclaveme-verify` for SEV-SNP and TDX. For SEV-SNP: the report's
+`enclaveme-verify` for SEV-SNP, TDX and Nitro. For SEV-SNP: the report's
 signature and the chain to AMD's root (Milan, Genoa, Turin; chip and
 provider keys). For TDX (quote format 4): the chain from Intel's root to
 the platform's key, that key's signature on the quoting enclave's report,
 that the enclave is Intel's own (by the key Intel signs it with) and not
 debugged, its vouching for the attestation key, that key's signature on
-the quote, and that the TDX module is Intel's. For both: the binding to
-the attestation, nonce, measurement and levels, with debug counted as
-None. A policy accepts no code until it is given a measurement or told to
-accept any. *Not yet:* producing or verifying Nitro evidence,
+the quote, and that the TDX module is Intel's. For Nitro: the document's
+signature by the enclave's key and the chain from that key to AWS's root;
+the 64 bytes that tie evidence to an attestation travel in the document's
+`user_data` field, the measurement is the enclave image (PCR0), and an
+enclave in debug mode (all-zero measurements) counts as None. For all
+three: the binding to the attestation, nonce, measurement and levels. A
+policy accepts no code until it is given a measurement or told to accept
+any. *Not yet:* producing Nitro evidence (`enclaveme-nitro`),
 firmware-version (TCB) and revocation checks, measurements taken after
 launch (TDX's RTMRs), signer-bound reference values, form (b).
 
@@ -1005,8 +1009,10 @@ the primary document was not read, that is said.
   exception to the permissive-only rule.
 - NVIDIA: `libloading` to load the driver library at run time.
 - Verification: `x509-cert` for certificates; `rsa` (verification only)
-  and `p384` for the signatures AMD uses, `p256` for Intel's. Vendor root
-  certificates are fetched from the vendors and built in.
+  and `p384` for the signatures AMD uses, `p256` for Intel's, `p384` for
+  AWS's. Vendor root certificates are fetched from the vendors and built
+  in. The little CBOR a Nitro document needs is read by the crate itself,
+  with no CBOR dependency.
 - **TPM (decision): pure Rust**, no `tpm2-tss`. Command marshalling from the
   `tpm2-protocol` crate; `enclaveme-tpm` supplies the transport (read/write
   on `/dev/tpmrm0`; TBS on Windows through the `windows` crate) and the
@@ -1462,9 +1468,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
 2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
    level derivation (5.9) for SNP, TDX and Nitro evidence, and encrypting
    to an attested enclave's key (2.1).
-   *Done so far:* the policy and level derivation, SEV-SNP and TDX, each
-   checked against genuine evidence. *Still to do:* Nitro, encrypting to
-   an attested enclave's key.
+   *Done so far:* the policy and level derivation, SEV-SNP, TDX and
+   Nitro, each checked against genuine evidence. *Still to do:* encrypting
+   to an attested enclave's key.
 3. **Attested secret release** — the first part of `enclaveme-mpc` (2.1,
    7.3): verifiable secret sharing, the post-quantum party channel (7.5),
    parties that release a share only to an enclave whose evidence matches,

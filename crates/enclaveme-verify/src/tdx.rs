@@ -140,7 +140,7 @@ pub(crate) fn verify(
     }
     const ATTRIBUTE_DEBUG: u8 = 0x01;
     Ok(Claims {
-        report_data: body[0x208..0x248].try_into().unwrap(),
+        report_data: body[0x208..0x248].to_vec(),
         // MRTD: the VM's contents when it was started.
         measurement: body[0x88..0xB8].to_vec(),
         debug: body[0x78] & ATTRIBUTE_DEBUG != 0,
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(claims.measurement.len(), 48);
         assert!(!claims.debug);
         assert_eq!(
-            claims.levels(),
+            claims.levels(TeeKind::Tdx),
             enclaveme_core::Levels::both(Level::Hardware)
         );
     }

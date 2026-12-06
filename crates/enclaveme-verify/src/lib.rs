@@ -32,26 +32,32 @@
 //! - The evidence is about *this* attestation: its label, input and output
 //!   digests and nonce.
 //! - The nonce and the measurement of the code are what the policy expects.
-//! - The level on each axis is at least the policy's minimum. A place
-//!   launched with debugging enabled counts as [`Level::None`].
+//! - The level on each axis is at least the policy's minimum. SEV-SNP and
+//!   TDX show [`Level::Hardware`]; a Nitro enclave, which its operator's
+//!   hypervisor protects, shows [`Level::Operator`]. A place launched with
+//!   debugging enabled counts as [`Level::None`].
 //!
 //! # Limits of this version
 //!
-//! - **AMD SEV-SNP and Intel TDX only.** Nitro evidence is refused as
-//!   unsupported.
+//! - **AMD SEV-SNP, Intel TDX and AWS Nitro Enclaves only.**
 //! - No firmware-version (TCB) policy and no certificate revocation checks:
 //!   evidence from a platform with out-of-date firmware is accepted.
-//! - The measurement is the one taken when the VM was started (for TDX,
-//!   MRTD). Depending on how the VM boots, that may cover only its
+//! - The measurement is the one taken when the place was started: the
+//!   SEV-SNP launch measurement, TDX's MRTD, a Nitro enclave's image
+//!   (PCR0). For a VM, depending on how it boots, that may cover only its
 //!   firmware. Later measurements (TDX's RTMRs) are not checked.
 //! - SEV-SNP evidence must come with the certificate of the key that
 //!   signed it (hosts normally supply it); nothing is fetched from the
-//!   network. A TDX quote carries its certificates itself.
+//!   network. TDX and Nitro evidence carries its certificates itself.
+//! - Certificates are checked at the time of verifying, and a Nitro
+//!   enclave's lasts about three hours. To check older evidence, give the
+//!   policy the time it was made with [`Policy::at_time`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod chain;
+mod nitro;
 mod snp;
 mod tdx;
 
@@ -237,8 +243,8 @@ impl Verified {
 
 /// What verified evidence says, whichever hardware made it.
 pub(crate) struct Claims {
-    /// The 64 bytes the place asked the hardware to sign.
-    report_data: [u8; 64],
+    /// The bytes the place asked the hardware to sign.
+    report_data: Vec<u8>,
     /// The measurement of the code.
     measurement: Vec<u8>,
     /// Whether the place was launched with debugging enabled.
@@ -246,13 +252,13 @@ pub(crate) struct Claims {
 }
 
 impl Claims {
-    fn levels(&self) -> Levels {
+    fn levels(&self, tee: TeeKind) -> Levels {
         // A place launched with debugging on can be read and changed by
-        // its host, so the hardware's protection counts for nothing.
+        // its host, so its protection counts for nothing.
         if self.debug {
             Levels::both(Level::None)
         } else {
-            Levels::both(Level::Hardware)
+            tee.levels()
         }
     }
 }
@@ -263,6 +269,7 @@ struct Trust {
     amd_roots: Vec<Cert>,
     amd_intermediates: Vec<Cert>,
     intel_roots: Vec<Cert>,
+    aws_roots: Vec<Cert>,
 }
 
 impl Trust {
@@ -273,6 +280,7 @@ impl Trust {
             amd_roots,
             amd_intermediates,
             intel_roots: tdx::intel(),
+            aws_roots: nitro::aws(),
         }
     }
 }
@@ -307,13 +315,13 @@ fn verify_with(
                     snp::verify(evidence, &trust.amd_roots, &trust.amd_intermediates, time)?
                 }
                 TeeKind::Tdx => tdx::verify(evidence, &trust.intel_roots, time)?,
-                TeeKind::Nitro => return Err(Rejection::Unsupported("Nitro evidence")),
+                TeeKind::Nitro => nitro::verify(evidence, &trust.aws_roots, time)?,
                 _ => return Err(Rejection::Unsupported("this kind of TEE")),
             };
             if claims.report_data != attestation.report_data() {
                 return Err(Rejection::NotBound);
             }
-            let levels = claims.levels();
+            let levels = claims.levels(evidence.tee);
             (Some(evidence.tee), levels, claims.measurement)
         }
     };
@@ -422,7 +430,7 @@ mod tests {
         // It was launched with debugging on, so its hardware counts for
         // nothing.
         assert!(claims.debug);
-        assert_eq!(claims.levels(), Levels::both(Level::None));
+        assert_eq!(claims.levels(TeeKind::SevSnp), Levels::both(Level::None));
     }
 
     #[test]
@@ -737,13 +745,11 @@ mod tests {
 
     #[test]
     fn other_evidence_is_refused_for_now() {
-        for tee in [TeeKind::Nitro, TeeKind::Sgx] {
-            let mut attestation = Attestation::new(b"l", digest(b"i"), digest(b"o"), b"n");
-            attestation.evidence = Some(AttestationEvidence::environment(tee, vec![0; 16]));
-            assert!(matches!(
-                verify(&attestation, &Policy::new().any_measurement()),
-                Err(Rejection::Unsupported(_))
-            ));
-        }
+        let mut attestation = Attestation::new(b"l", digest(b"i"), digest(b"o"), b"n");
+        attestation.evidence = Some(AttestationEvidence::environment(TeeKind::Sgx, vec![0; 16]));
+        assert!(matches!(
+            verify(&attestation, &Policy::new().any_measurement()),
+            Err(Rejection::Unsupported(_))
+        ));
     }
 }

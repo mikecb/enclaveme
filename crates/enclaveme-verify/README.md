@@ -25,22 +25,28 @@ What is checked: the evidence is signed by the hardware through a certificate
 chain ending at the maker's root (built in); it is about this attestation's
 label, input, output and nonce; the nonce and the code's measurement are what
 the policy expects; and the level on each axis (confidentiality, integrity) is
-at least the policy's minimum. A place launched with debugging enabled counts
-as no protection at all.
+at least the policy's minimum. SEV-SNP and TDX show the Hardware level; a Nitro
+enclave, which its operator's hypervisor protects, shows the Operator level. A
+place launched with debugging enabled counts as no protection at all.
 
 Limits of this version:
 
-- **AMD SEV-SNP and Intel TDX only.** Nitro evidence is refused as unsupported.
+- **AMD SEV-SNP, Intel TDX and AWS Nitro Enclaves only.**
 - No firmware-version (TCB) policy and no certificate revocation checks, so
   evidence from a platform with out-of-date firmware is accepted.
-- The measurement is the one taken when the VM was started (for TDX, MRTD).
-  Depending on how the VM boots, that may cover only its firmware. Later
+- The measurement is the one taken when the place was started: the SEV-SNP
+  launch measurement, TDX's MRTD, a Nitro enclave's image (PCR0). For a VM,
+  depending on how it boots, that may cover only its firmware. Later
   measurements (TDX's RTMRs) are not checked.
 - SEV-SNP evidence must come with the certificate of the key that signed it,
-  which hosts normally supply. Nothing is fetched from the network. A TDX quote
-  carries its certificates itself.
+  which hosts normally supply. Nothing is fetched from the network. TDX and
+  Nitro evidence carries its certificates itself.
+- Certificates are checked at the time of verifying, and a Nitro enclave's
+  lasts about three hours. To check older evidence, give the policy the time it
+  was made (`Policy::at_time`).
 
 Built in: AMD's root and intermediate certificates for Milan, Genoa and Turin,
-as served by AMD's key distribution service, and Intel's root certificate for
-platform keys, as served by Intel. A TDX quote is accepted only if Intel's own
+as served by AMD's key distribution service; Intel's root certificate for
+platform keys, as served by Intel; and AWS's root certificate for Nitro
+Enclaves, as published by AWS. A TDX quote is accepted only if Intel's own
 quoting enclave vouches for it and Intel's own TDX module made the report.
