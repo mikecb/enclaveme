@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 14** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 15** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -444,24 +444,36 @@ unless they ask to.
 
 ### 5.8 Key agent: a compute enclave as key hardware
 
-Most machines today have no hardware that can hold a PQC key natively, so an
-ML-KEM or ML-DSA key ends up HardwareSealed: protected at rest, but in the
-application's memory while in use (6.3). Where the machine can run a
-general-purpose enclave, there is a better place for it. The **key agent** is
-a small enclave application, shipped by this project, that holds the keys and
-performs the operations inside the enclave. The application talks to it over
-a local channel and never sees a private key. Keys held this way are
-TeeMemory instead of HardwareSealed. Decision: adopted, with the ladder
-below.
+Whenever the hardware on a machine cannot hold a given key natively, that
+key ends up HardwareSealed: protected at rest, but in the application's
+memory while in use (6.3). Today that is every ML-KEM and ML-DSA key on most
+machines, but it is not only PQC: it is also any classical key the local
+hardware does not implement (P-384 or Ed448 on P-256-only hardware, X25519
+almost everywhere), symmetric and sealing keys on platforms without
+hardware-held symmetric keys, and every key on a machine with no key
+hardware at all. Where the machine can run a general-purpose enclave, there
+is a better place for all of them. The **key agent** is a small enclave
+application, shipped by this project, that holds keys of **any supported
+algorithm** and performs the operations inside the enclave. The application
+talks to it over a local channel and never sees a private key. Keys held
+this way are TeeMemory instead of HardwareSealed. Decision: adopted, with
+the ladder below.
 
-**Layering.** `detect()` ranks key providers by the protection they give a
-PQC key, and picks the highest one available:
+**Layering.** For each key, `detect()` ranks the available providers by the
+protection they can give *that key's algorithm*, and picks the highest:
 
-1. HardwareNative PQC (Secure Enclave on current Apple OS, a v1.85 TPM)
+1. HardwareNative, where the hardware implements the algorithm (P-256 on
+   most key hardware today; PQC on a current Secure Enclave or a v1.85 TPM)
 2. PQ Threshold, once Track B delivers it (7.6)
-3. **Key agent in a compute enclave** (TeeMemory)
+3. **Key agent in a compute enclave** (TeeMemory), for any algorithm
 4. HardwareSealed (TPM HMAC-derived seed, Keychain, Keystore)
 5. Software (opt-in only)
+
+The choice is per key, not per machine: on a host with a TPM and an agent, a
+P-256 key can stay in the TPM while ML-DSA, P-384 and sealing keys go to the
+agent. The two halves of a hybrid KEM key are placed independently by the
+same rule. A caller can also pin all of an application's keys to the agent,
+so they share one policy and one audit log.
 
 Where the application itself already runs inside a confidential VM (SNP,
 TDX), level 3 needs no agent: the `SoftwareKeys` adapter (5.3) already gives
@@ -471,7 +483,8 @@ instance with Nitro Enclaves enabled, or a machine with SGX.
 **Components.**
 
 - `enclaveme-agent` — the enclave application. It implements the `KeyEnclave`
-  operations (generate, sign, decapsulate, seal) and nothing else: no key
+  operations (generate, sign, key agreement, decapsulate, seal) for every
+  algorithm in 6.2, classical and post-quantum, and nothing else: no key
   export, no general computation. Built with this project's own SDK (5.4),
   which makes it the first real user of `EnclaveHost` and `serve()`.
 - `AgentKeys` — the host-side backend. It implements `KeyEnclave` by calling
@@ -558,7 +571,7 @@ able to open their keys.
 
 **Key attestation.** The agent binds each public key into its attestation
 evidence (the plan doc's Pattern B), so a remote party can check that a
-given ML-DSA or ML-KEM public key belongs to a key held by a specific agent
+given public key, of any algorithm, belongs to a key held by a specific agent
 version inside a genuine enclave. This is the strongest form of
 `attest_key()` (5.6) the project can offer, and needs `enclaveme-verify` on
 the checking side.
@@ -1201,7 +1214,7 @@ PQ Threshold mode.
 | 30 | Co-signing service | None; users run all of their own parties |
 | 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
 | 32 | Dependency licences | Permissive only; no GPL/AGPL; UniFFI (MPL-2.0) accepted for bindings |
-| 33 | Key agent | Adopted: PQC keys held in a compute enclave rank above hardware-sealed keys |
+| 33 | Key agent | Adopted: holds keys of any algorithm in a compute enclave; ranks above hardware-sealed, below hardware-native |
 | 34 | Starting the agent | `detect()` discovers a running agent, launches one if the machine can host it, and says why if it cannot |
 | 35 | Agent key binding | Signer-bound by default; exact measurement optional; users may re-sign images |
 | 36 | Agent persistence on Nitro | Per-boot keys first; cloud key release (AWS KMS, then Azure and Google equivalents) as a later milestone |
