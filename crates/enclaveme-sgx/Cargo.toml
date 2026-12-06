@@ -1,0 +1,11 @@
+[package]
+name = "enclaveme-sgx"
+description = "Intel SGX (Gramine) backend for EnclaveMe (placeholder; under development)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
