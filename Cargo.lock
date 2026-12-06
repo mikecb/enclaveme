@@ -39,6 +39,10 @@ name = "enclaveme-nitro"
 version = "0.0.0"
 
 [[package]]
+name = "enclaveme-nvidia"
+version = "0.0.0"
+
+[[package]]
 name = "enclaveme-sgx"
 version = "0.0.0"
 

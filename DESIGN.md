@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 9** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 10** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -242,11 +242,11 @@ if let Some(tee) = enclave.compute() {
 - **Verification** belongs in `enclaveme-verify`. Until that exists, callers
   verify with NVIDIA's own tools or remote service; `enclaveme-nvidia` only
   hands them the evidence.
-- **Dependency.** The management library is a C library that ships with
-  NVIDIA's proprietary driver. It is loaded at run time, only when this
-  backend is enabled; there is no build-time C dependency. NVIDIA's own
-  attestation SDK (C++, with C and Rust bindings mentioned in its docs) is
-  the reference and a possible alternative (**OPEN**).
+- **Dependency (decision): load the driver's management library directly.**
+  It is a C library that ships with NVIDIA's proprietary driver, loaded at
+  run time only when this backend is enabled, so there is no build-time C or
+  C++ dependency. NVIDIA's own attestation SDK is used as a reference for
+  the call sequence, not linked.
 - GPU attestation uses classical signatures, so 10.1 applies to it as to all
   other attestation.
 - Multi-GPU and switch attestation come after single-GPU support.
@@ -903,7 +903,7 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
 `enclaveme`, `enclaveme-core`, `enclaveme-tpm`, `enclaveme-cvm`,
 `enclaveme-nitro`, `enclaveme-apple`, `enclaveme-win`, `enclaveme-mpc`,
 `enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`, `enclaveme-android`,
-`enclaveme-ffi`. `enclaveme-nvidia` is also unclaimed and not yet reserved.
+`enclaveme-ffi`, `enclaveme-nvidia`.
 
 ## 13. Milestones
 
@@ -955,7 +955,7 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 21 | Sealing keys | Symmetric or post-quantum only; never classical-asymmetric |
 | 22 | TPM key default | Seeds derived from a TPM-held HMAC key; nothing private on disk |
 | 23 | Mobile | In scope: iOS in v0.2, Android in v0.4, with Swift and Kotlin bindings |
-| 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM |
+| 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM; driver library loaded directly at run time |
 
 ## 15. Open questions
 
@@ -970,7 +970,4 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
 7. External cryptographic review for Track B: who, and what budget?
-8. NVIDIA: load the driver's management library directly, or wrap NVIDIA's
-   attestation SDK? (4.2) And should `enclaveme-nvidia` be reserved on
-   crates.io?
-9. Claims in 6.4 still need primary sources.
+8. Claims in 6.4 still need primary sources.
