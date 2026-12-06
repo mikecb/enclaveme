@@ -6,6 +6,11 @@
 //! to a key the same evidence vouches for, so nothing in between can read
 //! it. The messages are plain bytes and need no secure channel.
 //!
+//! Over a [`Channel`] the two sides are one call each: the party calls
+//! [`Party::serve`] and the enclave calls [`ask`]. The channel adds that
+//! the enclave knows which party answered, and that the request cannot be
+//! read on the way.
+//!
 //! The party's side:
 //!
 //! ```
@@ -57,10 +62,12 @@
 //!   dealing, not because of who sent them.
 //! - The party's policy must name the code it accepts and a level above
 //!   [`Level::None`](enclaveme_core::Level::None). Otherwise anyone can ask.
-//! - The payload is authenticated but not secret.
+//! - The payload is authenticated but not secret, unless it travels over a
+//!   channel.
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use enclaveme_core::blob::SealedBlob;
@@ -70,6 +77,7 @@ use enclaveme_core::{
 use enclaveme_verify::{Policy, Rejection, Verified, verify};
 use sha2::{Digest, Sha512};
 
+use crate::channel::Channel;
 use crate::sharing::{Dealing, ID_LEN, Share};
 
 /// Length of a challenge, in bytes.
@@ -85,6 +93,9 @@ pub type Challenge = [u8; CHALLENGE_LEN];
 const VERSION: u8 = 1;
 const REQUEST_LABEL: &[u8] = b"enclaveme/v1/release/request";
 /// How many challenges a party remembers. Beyond this the oldest is dropped.
+/// Kinds of request a party answers over a channel (4.2).
+const KIND_CHALLENGE: u8 = 1;
+const KIND_RELEASE: u8 = 2;
 const MAX_CHALLENGES: usize = 64;
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -331,6 +342,113 @@ impl Party {
     }
 }
 
+impl Party {
+    /// Answers one request that arrived over a channel: `SPEC.md`, 4.2.
+    ///
+    /// [`serve`](Self::serve) does this for every message of one channel.
+    /// A party that talks to several at once calls this itself, for each
+    /// message as it arrives.
+    pub fn answer(&mut self, request: &[u8]) -> Vec<u8> {
+        let answer = match request {
+            [KIND_CHALLENGE] => self
+                .challenge()
+                .map(|challenge| challenge.to_vec())
+                .map_err(Refusal::Failed),
+            [KIND_RELEASE, request @ ..] => self.release(request),
+            _ => Err(Refusal::Malformed),
+        };
+        match answer {
+            Ok(body) => [&[0][..], &body].concat(),
+            Err(refusal) => vec![refusal.status()],
+        }
+    }
+
+    /// Answers the requests that arrive over `channel` until it ends.
+    ///
+    /// The channel only carries the requests. Who may have the share is
+    /// decided exactly as in [`release`](Self::release), on evidence, so it
+    /// does not matter whether the other side proved an identity.
+    pub fn serve<S: Read + Write>(&mut self, channel: &mut Channel<S>) -> Result<()> {
+        while let Some(request) = channel.receive()? {
+            channel.send(&self.answer(&request))?;
+        }
+        Ok(())
+    }
+}
+
+/// Asks the party at the other end of `channel` for its share of
+/// `dealing`: `SPEC.md`, section 4.
+///
+/// Open the channel to the party's identity key first; then the share that
+/// comes back is known to be from that party. `attest` is given the
+/// request's binding and returns a KEM key of this enclave's with an
+/// attestation of it whose nonce is that binding. `decapsulate` opens what
+/// the party encapsulates to that key.
+///
+/// Fails with [`Error::Refused`] if the party refuses, and with
+/// [`Error::ShareRejected`] if what it sends does not check against the
+/// dealing.
+///
+/// With `enclaveme`:
+///
+/// ```ignore
+/// let key = enclave.kem_key("release")?;
+/// let place = enclave.at_least(Level::Hardware)?;
+/// let share = release::ask(
+///     &mut channel, &dealing, payload,
+///     |binding| {
+///         let attested = place.nonce(binding).kem_key("release")?;
+///         Ok((attested.output.algorithm(), attested.output.as_bytes().to_vec(), attested.attestation))
+///     },
+///     |ciphertext| key.decapsulate(ciphertext),
+/// )?;
+/// ```
+pub fn ask<S: Read + Write>(
+    channel: &mut Channel<S>,
+    dealing: &Dealing,
+    payload: &[u8],
+    attest: impl FnOnce(&[u8; BINDING_LEN]) -> Result<(KemAlgorithm, Vec<u8>, Attestation)>,
+    decapsulate: impl FnOnce(&[u8]) -> Result<SharedSecret>,
+) -> Result<Share> {
+    let challenge = exchange(channel, &[KIND_CHALLENGE])?;
+    let challenge: Challenge = challenge
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::InvalidInput("malformed challenge"))?;
+
+    let (algorithm, public_key, attestation) = attest(&binding(&challenge, dealing, payload))?;
+    let request = request(
+        &challenge,
+        dealing,
+        payload,
+        algorithm,
+        &public_key,
+        &attestation,
+    )?;
+    let response = exchange(channel, &[&[KIND_RELEASE][..], &request].concat())?;
+    open(&response, &challenge, dealing, payload, decapsulate)
+}
+
+/// Sends one request and returns the body of the answer, or the party's
+/// refusal.
+fn exchange<S: Read + Write>(channel: &mut Channel<S>, request: &[u8]) -> Result<Vec<u8>> {
+    channel.send(request)?;
+    let answer = channel.receive()?.ok_or(Error::InvalidInput(
+        "the channel ended before the party answered",
+    ))?;
+    let reason = match answer.split_first() {
+        Some((0, body)) => return Ok(body.to_vec()),
+        Some((1, [])) => "it could not read the request",
+        Some((2, [])) => "the challenge is unknown, used or too old",
+        Some((3, [])) => "it holds no share of that dealing",
+        Some((4, [])) => "the evidence does not meet its policy",
+        Some((5, [])) => "its application did not approve the request",
+        Some((6, [])) => "it could not complete the release",
+        _ => "for a reason this version does not know",
+    };
+    Err(Error::Refused { reason })
+}
+
 impl fmt::Debug for Party {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Party")
@@ -357,6 +475,20 @@ pub enum Refusal {
     NotApproved,
     /// The party itself failed, for example its random source.
     Failed(Error),
+}
+
+impl Refusal {
+    /// The status a party answers with over a channel (4.2).
+    fn status(&self) -> u8 {
+        match self {
+            Refusal::Malformed => 1,
+            Refusal::Challenge => 2,
+            Refusal::Dealing => 3,
+            Refusal::Evidence(_) => 4,
+            Refusal::NotApproved => 5,
+            Refusal::Failed(_) => 6,
+        }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -449,6 +581,7 @@ mod tests {
     use enclaveme_core::Level;
 
     use super::*;
+    use crate::channel::testing::{End, identity, pair};
     use crate::sharing::deal;
 
     const SECRET: [u8; 32] = [0x42; 32];
@@ -531,6 +664,143 @@ mod tests {
         assert_eq!(shares[0].party(), 1);
         assert_eq!(shares[1].party(), 3);
         assert_eq!(*dealing.combine(&shares).unwrap(), SECRET);
+    }
+
+    impl Enclave {
+        fn ask(
+            &self,
+            channel: &mut Channel<End>,
+            dealing: &Dealing,
+            payload: &[u8],
+        ) -> Result<Share> {
+            ask(
+                channel,
+                dealing,
+                payload,
+                |binding| {
+                    let attestation =
+                        Attestation::of_kem_key(self.algorithm, &self.public_key, binding);
+                    Ok((self.algorithm, self.public_key.clone(), attestation))
+                },
+                |ciphertext| soft::decapsulate(self.algorithm, &self.seed, ciphertext),
+            )
+        }
+    }
+
+    /// Runs `enclave` against `party` serving at the other end of a
+    /// channel, until the enclave hangs up.
+    fn over_a_channel<T>(party: &mut Party, enclave: impl FnOnce(&mut Channel<End>) -> T) -> T {
+        let (mut near, mut far) = pair(None, &identity());
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| party.serve(&mut far));
+            let outcome = enclave(&mut near);
+            drop(near);
+            serving.join().unwrap().unwrap();
+            outcome
+        })
+    }
+
+    #[test]
+    fn an_enclave_asks_parties_over_channels() {
+        let (dealing, mut parties) = parties(2, 3);
+        let enclave = Enclave::new(KemAlgorithm::HybridP384MlKem1024);
+
+        let shares: Vec<Share> = parties
+            .iter_mut()
+            .skip(1)
+            .map(|party| {
+                over_a_channel(party, |channel| {
+                    enclave.ask(channel, &dealing, b"restore").unwrap()
+                })
+            })
+            .collect();
+        assert_eq!(shares[0].party(), 2);
+        assert_eq!(shares[1].party(), 3);
+        assert_eq!(*dealing.combine(&shares).unwrap(), SECRET);
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_enclave_and_the_channel_goes_on() {
+        let (dealing, mut shares) = deal(&SECRET, 2, 3, b"").unwrap();
+        let mut party = Party::new(dealing.clone(), shares.remove(0), Policy::new())
+            .unwrap()
+            .approve(|asking| asking.payload() == b"allowed");
+        let enclave = Enclave::new(KemAlgorithm::MlKem1024);
+        let (other, _) = deal(&SECRET, 2, 3, b"another dealing").unwrap();
+
+        over_a_channel(&mut party, |channel| {
+            let refused = enclave.ask(channel, &dealing, b"something else");
+            assert!(
+                matches!(refused, Err(Error::Refused { reason }) if reason.contains("approve"))
+            );
+            let refused = enclave.ask(channel, &other, b"allowed");
+            assert!(
+                matches!(refused, Err(Error::Refused { reason }) if reason.contains("dealing"))
+            );
+            let share = enclave.ask(channel, &dealing, b"allowed").unwrap();
+            assert_eq!(share.party(), 1);
+        });
+    }
+
+    #[test]
+    fn each_refusal_has_its_status() {
+        let enclave = Enclave::new(KemAlgorithm::MlKem768);
+        let (dealing, mut shares) = deal(&SECRET, 2, 3, b"").unwrap();
+        let (other, _) = deal(&SECRET, 2, 3, b"another dealing").unwrap();
+        let mut party = Party::new(dealing.clone(), shares.remove(0), Policy::new())
+            .unwrap()
+            .approve(|asking| asking.payload() != b"forbidden");
+        let asking = |party: &mut Party, dealing: &Dealing, payload: &[u8]| {
+            let challenge = party.answer(&[KIND_CHALLENGE]);
+            assert_eq!((challenge[0], challenge.len()), (0, 1 + CHALLENGE_LEN));
+            let challenge: Challenge = challenge[1..].try_into().unwrap();
+            [
+                &[KIND_RELEASE][..],
+                &enclave.request(&challenge, dealing, payload),
+            ]
+            .concat()
+        };
+
+        // Could not be read: nothing, an unknown kind, a challenge request
+        // with something after it, a release request with nothing in it.
+        for request in [&[][..], &[9], &[KIND_CHALLENGE, 0], &[KIND_RELEASE]] {
+            assert_eq!(party.answer(request), [1]);
+        }
+        // A good request is answered once; its challenge is then spent.
+        let request = asking(&mut party, &dealing, b"");
+        let answer = party.answer(&request);
+        assert_eq!(answer[0], 0);
+        assert!(answer.len() > 1);
+        assert_eq!(party.answer(&request), [2]);
+        // Another dealing.
+        let request = asking(&mut party, &other, b"");
+        assert_eq!(party.answer(&request), [3]);
+        // The application says no.
+        let request = asking(&mut party, &dealing, b"forbidden");
+        assert_eq!(party.answer(&request), [5]);
+        // Evidence that does not meet the policy.
+        let policy = Policy::at_least(Level::Hardware).any_measurement();
+        let mut party = Party::new(dealing.clone(), shares.remove(0), policy).unwrap();
+        let request = asking(&mut party, &dealing, b"");
+        assert_eq!(party.answer(&request), [4]);
+    }
+
+    #[test]
+    fn a_party_that_hangs_up_or_talks_nonsense_gives_no_share() {
+        let enclave = Enclave::new(KemAlgorithm::MlKem768);
+        let (dealing, _) = deal(&SECRET, 2, 3, b"").unwrap();
+
+        let (mut near, far) = pair(None, &identity());
+        drop(far);
+        assert!(enclave.ask(&mut near, &dealing, b"").is_err());
+
+        // A status this version does not know, an empty answer, and a
+        // challenge of the wrong length.
+        for answer in [&[7][..], &[], &[0, 1, 2, 3]] {
+            let (mut near, mut far) = pair(None, &identity());
+            far.send(answer).unwrap();
+            assert!(enclave.ask(&mut near, &dealing, b"").is_err());
+        }
     }
 
     #[test]

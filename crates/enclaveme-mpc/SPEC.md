@@ -4,9 +4,13 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are two: splitting a secret into shares that can
-be checked (section 1), and a party releasing its share to an enclave that
-proves what it is (section 2).
+implemented. So far there are five:
+
+1. Splitting a secret into shares that can be checked.
+2. A party releasing its share to an enclave that proves what it is.
+3. An encrypted, authenticated channel between two programs.
+4. Release (2) carried over a channel (3).
+5. Groups of parties, getting each party its share, and their acceptances.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -541,9 +545,454 @@ depend on which parties answered (1.8).
   readable in transit.
 - **It does not authenticate the party to the enclave**, because it does
   not need to (2.4). An enclave that wants to know *which* parties
-  answered, for a record say, needs more than this.
+  answered, for a record say, uses a channel (section 4).
 - **It does not deliver shares to parties in the first place**, collect
-  their acceptances (1.7), or carry messages. Those come with the party
-  channel (DESIGN.md, 7.5).
+  their acceptances (1.7), or carry messages. Those are sections 3 to 5.
 - **It evaluates no policy beyond the evidence.** Everything about who may
   ask for what is the application's check.
+
+## 3. Channel, version 1
+
+### 3.1 What it does
+
+A **channel** carries messages between two programs over any connection
+that delivers bytes in order, such as TCP. Nobody else can read the
+messages, change them, replay them, reorder them or drop one from the
+middle without being noticed, and that stays true against an attacker who
+records the traffic now and has a quantum computer later.
+
+The program that opens the connection is the **initiator**; the other is
+the **responder**. The responder always proves who it is. The initiator
+proves who it is if it has an identity, and otherwise stays anonymous.
+
+There is one version and nothing to negotiate.
+
+### 3.2 Notation
+
+- H, ‖ and labels are as in 1.2. Lengths written as "4 bytes" are
+  big-endian.
+- An **identity key** is an ML-DSA-87 key pair (FIPS 204). Its public key
+  is 2592 bytes and a signature is 4627 bytes. Signatures are over the
+  message as given, with an empty context string.
+- The **KEM** is `enclaveme-core`'s hybrid of P-384 and ML-KEM-1024
+  (algorithm id `0211`). Its public key and its ciphertext are 1665 bytes
+  each and its shared secret is 32 bytes. Reading the secret needs both
+  P-384 and ML-KEM-1024 to be broken.
+- HKDF is HKDF-SHA-512 (RFC 5869). The cipher is AES-256-GCM with a
+  12-byte nonce, a 16-byte tag and no associated data.
+
+### 3.3 Opening a channel
+
+The initiator must already know the responder's identity public key.
+
+**1. Hello.** The initiator makes a fresh KEM key pair, which it uses for
+this channel only, and sends
+
+`hello` = `01` ‖ `auth` ‖ KEM public key (1665 bytes)
+
+where `01` is the version, and `auth` is `01` if the initiator will prove
+an identity and `00` if not. The responder refuses any other version or
+`auth` value.
+
+**2. Reply.** The responder encapsulates to the KEM public key, giving a
+ciphertext and a shared secret, and sends the ciphertext (1665 bytes).
+
+Both sides now compute the **transcript digest**
+
+th = H("enclaveme/v1/channel/handshake" ‖ `hello` ‖ ciphertext ‖ responder's identity public key)
+
+and two keys of 32 bytes each:
+
+- *k*<sub>I</sub> = HKDF(salt = th, input = shared secret, info = "enclaveme/v1/channel/key/initiator")
+- *k*<sub>R</sub> = HKDF(salt = th, input = shared secret, info = "enclaveme/v1/channel/key/responder")
+
+The initiator computes th with the identity key it *expects* the responder
+to have. Everything the initiator sends from here on is encrypted under
+*k*<sub>I</sub>, and everything the responder sends under *k*<sub>R</sub>,
+as records (3.4).
+
+**3. The responder proves itself.** It sends one record holding its
+signature, with its identity key, over
+
+"enclaveme/v1/channel/responder" ‖ th
+
+The initiator opens the record and verifies the signature with the
+identity key it expects. If either fails it gives up.
+
+**4. The initiator proves itself**, if `auth` was `01`. It sends one record
+holding
+
+its identity public key (2592 bytes) ‖ its signature over ("enclaveme/v1/channel/initiator" ‖ th ‖ its identity public key)
+
+The responder opens the record and verifies the signature with the key in
+it. If either fails it gives up. It now knows which key the initiator
+holds; whether that key is welcome is for the responder's application to
+decide.
+
+If `auth` was `00`, step 4 is skipped.
+
+The channel is now open. The KEM private key and the shared secret are
+wiped.
+
+### 3.4 Records
+
+Every message, in either direction, travels as one **record**:
+
+| Field | Bytes |
+|---|---|
+| length of the ciphertext | 4 |
+| ciphertext | as given |
+
+The ciphertext is the message encrypted with AES-256-GCM under the
+sender's key. The nonce is 4 zero bytes followed by an 8-byte counter. Each
+direction has its own counter, which starts at 0 and goes up by one with
+every record sent in that direction, the records of steps 3 and 4 included.
+
+- A message is at most 2<sup>20</sup> bytes, so a ciphertext is 16 to
+  2<sup>20</sup> + 16 bytes. A longer or shorter length is an error.
+- A direction carries at most 2<sup>16</sup> records. Neither side sends
+  or accepts more.
+- A connection that ends exactly between two records ends the channel.
+  A connection that ends anywhere else, a length out of range, or a
+  record that does not open is an error, and the channel is not used
+  again.
+
+### 3.5 Rules for using it
+
+- **The initiator must have the responder's identity key from somewhere it
+  trusts**: a group (section 5), or its own measured image.
+- **The responder decides what an initiator may do** from the identity key
+  it proved, or from the fact that it proved none.
+- **An identity key signs nothing but this specification's messages.**
+  Each of them starts with a label of its own, so one cannot be passed off
+  as another. A key that also signed other things could be led into
+  signing something that reads as one of these.
+- **The end of a channel means nothing.** There is no closing message, so
+  a connection that was cut looks the same as one that was closed. A
+  protocol on top must never treat "no more messages" as an answer.
+- **Time limits are the caller's.** The channel waits as long as the
+  connection underneath lets it.
+
+### 3.6 Why it holds
+
+The shape is that of SIGMA-I (Krawczyk, CRYPTO 2003). Each side signs the
+transcript, and the proofs travel encrypted under keys that only the two
+ends hold, which does the work of SIGMA's MAC. A KEM stands where SIGMA
+has Diffie–Hellman.
+
+**Only the two ends hold the keys.** The shared secret is encapsulated to a
+KEM key whose private half exists only in the initiator, for the length of
+the handshake. Someone in the middle who swaps the KEM key or the
+ciphertext for their own changes th. The responder's signature is over th,
+and the responder only ever signs a th that contains a ciphertext it made
+itself. So when the initiator accepts the signature, the holder of the
+responder's identity key made the ciphertext for exactly the KEM key the
+initiator sent, and no one else knows the secret inside it.
+
+**The initiator's proof cannot be moved or borrowed.** Its signature covers
+th, so it is good for this handshake only, and covers its own public key.
+It travels encrypted under *k*<sub>I</sub>, which someone in the middle
+does not have, so they cannot replace it with a signature of their own and
+have the responder believe it is talking to them while the keys belong to
+someone else.
+
+**An anonymous initiator is one consistent stranger.** The responder
+learns nothing about who it is, only that every record came from whoever
+sent the hello.
+
+**Messages cannot be changed, replayed, reordered or dropped from the
+middle.** Each record is authenticated, and its nonce is its position in
+the stream. A record in the wrong place does not open. The two directions
+use different keys, so a record cannot be turned around and sent back.
+
+**Old traffic stays secret.** The KEM key pair is used once and wiped.
+Identity keys only sign. Someone who steals an identity key later can pose
+as its owner from then on, but learns nothing about channels already
+closed.
+
+**No downgrade.** There is one version and one choice of algorithms, and
+the version and `auth` bytes are inside th.
+
+**How much one key encrypts.** At most 2<sup>16</sup> records of at most
+2<sup>20</sup> bytes: 2<sup>32</sup> cipher blocks under one key, with
+nonces that never repeat. TLS 1.3 allows AES-GCM about 2<sup>34.5</sup>
+blocks under one key (RFC 8446, 5.5); this is well inside that.
+
+### 3.7 What it does not give
+
+- **It has not been analysed by anyone else.** It was designed for this
+  crate. The pieces are standard and the shape is a well-studied one, but
+  nobody has proved or reviewed this exact protocol.
+- **Authentication is post-quantum but not hybrid.** It rests on ML-DSA-87
+  and SHA-512 alone. Secrecy is hybrid.
+- **An identity key says who, not what.** It does not show what code the
+  other side runs or where. Identity keys vouched for by hardware evidence
+  come later (DESIGN.md, 7.5).
+- **It hides content only.** Message lengths, timing, and the fact that two
+  machines are talking are visible.
+- **No closing message** (3.5), no resuming a channel, no changing keys
+  part way.
+- **It does not protect an identity key.** Where the key lives is the
+  owner's choice; the implementation asks only for something that signs.
+
+### 3.8 Test vector
+
+The handshake uses fresh randomness on both sides, so the vector covers
+what both sides must compute alike: the transcript digest, the keys and
+the records. `reference/party_v1.py` is a second, independent
+implementation that prints it.
+
+The inputs are taken, in this order, from the byte stream
+H("enclaveme/v1/channel/test" ‖ *k*) for *k* = 0, 1, 2, … (*k* as 8
+bytes): a KEM public key (1665 bytes), a ciphertext (1665), a responder
+identity public key (2592) and a shared secret (32). They are not valid
+keys; nothing here needs them to be. `auth` is `00`.
+
+Transcript digest th:
+
+```
+ea8f7e675d7287c96eea2c18805e5a46b640dbaf28a3fdcbf27e2549df236b3c
+ed64ecc07baa75b8b890f2711d81676de1cf4d8d9309c8ab62a85bbe0761de3e
+```
+
+Initiator's key:
+
+```
+96f5574035c75c53ee787feb1eaa7d7b45189745ce6bc65a42d1aa002c19a370
+```
+
+Responder's key:
+
+```
+e7750fe84b4aec7b36fdba102ac348a947ebc21ac9e01d1c7e65c080b9a043d0
+```
+
+The initiator's first record, carrying "enclaveme" (ASCII):
+
+```
+000000199f41981ac2200e7d9506d45455aa966c673e4eef024a63af92
+```
+
+The responder's second record, carrying an empty message:
+
+```
+0000001069ec98bdcecb6556bd93c9097eff4ee8
+```
+
+## 4. Release over a channel, version 1
+
+### 4.1 What it does
+
+It carries the messages of section 2 over a channel (section 3). The
+enclave is the initiator and the party is the responder.
+
+Section 2 is safe over any transport. The channel adds two things:
+
+- The enclave knows *which party* it is talking to, because the party
+  proved its identity key.
+- The request and its payload cannot be read on the way.
+
+The party's decision is unchanged: it is exactly 2.3, step 3. The channel
+tells the party nothing it relies on, so the enclave normally opens the
+channel without an identity.
+
+### 4.2 Messages
+
+The enclave sends a request and the party sends one response to it, each
+as one channel message. A channel can carry any number of requests, one
+after another.
+
+A request is `kind` ‖ body:
+
+| `kind` | Meaning | Body |
+|---|---|---|
+| `01` | Give me a challenge (2.3, step 1) | empty |
+| `02` | Release your share (2.3, step 2) | the request of 2.3 |
+
+A response is `status` ‖ body:
+
+| `status` | Meaning | Body |
+|---|---|---|
+| `00` | Done | the challenge (32 bytes), or the response of 2.3 |
+| `01` | The request could not be read, its `kind` is not known, or its KEM key cannot be used | empty |
+| `02` | The challenge was not this party's, was used, or was too old | empty |
+| `03` | The party holds no share of that dealing | empty |
+| `04` | The evidence did not satisfy the party's policy, or does not vouch for the key in the request | empty |
+| `05` | The application's check did not approve | empty |
+| `06` | The party itself failed, for example its random source | empty |
+
+Statuses `01` to `05` follow the checks of 2.3, step 3, in order, and name
+the first that failed; `04` covers checks 4 and 5.
+
+### 4.3 Rules for using it
+
+- **The enclave must have the party's identity key from somewhere it
+  trusts**, the same place it has the dealing from (2.4).
+- **A status other than `00` is final for that request.** To try again the
+  enclave asks for a new challenge.
+- **Limits on how often anyone may ask are the party's application's.**
+  Anyone who can reach the party can open a channel and ask for
+  challenges.
+
+### 4.4 What it changes
+
+- **The enclave can record which parties answered.** Each response came
+  over a channel that only the holder of that party's identity key could
+  have opened.
+- **The payload is hidden from the network**, though still not from the
+  party.
+- **A refusal says which check failed.** That helps an honest enclave and
+  tells a dishonest one nothing it could not find by trying.
+- **Nothing else changes.** The party still releases on evidence alone.
+  It does not learn who operates the enclave. An application that cares
+  puts a signed statement in the payload and checks it.
+
+## 5. Groups and delivering shares, version 1
+
+### 5.1 What it does
+
+A **group** is the list of parties that hold the shares of a dealing: how
+many are needed, and each party's identity key (3.2).
+
+The dealer gives each party its share over a channel. The party checks the
+share against the dealing and answers with a signed **acceptance**. When
+the dealer holds an acceptance from every party, the dealing is in use
+(1.7). Anyone holding the group, the dealing and the acceptances can check
+that for themselves.
+
+### 5.2 A group
+
+A group is encoded as:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| *t*, the number of shares needed | 1 |
+| *n*, the number of parties | 1 |
+| the parties' identity public keys, in order | 2592 each |
+
+with 2 ≤ *t* ≤ *n* ≤ 255, and no key appearing twice. **Party *i*** is the
+holder of the *i*-th key, counting from 1; it holds share *i*.
+
+The **group id** is H("enclaveme/v1/group/id" ‖ the encoded group).
+
+A group says nothing about where the parties are found. Addresses are
+configuration, and may change without changing the group.
+
+### 5.3 Delivering a share
+
+The dealer has dealt (1.3) with the group's *t* and *n*. For each party
+*i* in turn:
+
+**1.** The dealer opens a channel to party *i*, as the initiator, expecting
+the group's *i*-th key, and proving its own identity key.
+
+**2.** The dealer sends one message:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| group id | 64 |
+| share *i* (1.6) | 82 |
+| dealing (1.6) | the rest |
+
+**3.** The party refuses unless every one of these holds, in this order:
+
+1. The message is well formed and of this version.
+2. The initiator of the channel proved the identity key the party expects
+   of its dealer.
+3. The group id is the id of the party's own copy of the group.
+4. The dealing's *t* and *n* are the group's.
+5. The share's party number is the party's own number in the group, and
+   the share checks against the dealing (1.4).
+
+**4.** The party answers with one message, `status` ‖ body:
+
+| `status` | Meaning | Body |
+|---|---|---|
+| `00` | Accepted | the party's signature (4627 bytes) |
+| `01` | The message could not be read | empty |
+| `02` | The sender is not this party's dealer | empty |
+| `03` | The group or the dealing's *t* and *n* are not this party's | empty |
+| `04` | The share is not this party's or does not check | empty |
+
+The signature is by the party's identity key over
+
+"enclaveme/v1/sharing/accept" ‖ group id ‖ dealing id (1.6) ‖ *i* (1 byte)
+
+**5.** The dealer verifies the signature with the group's *i*-th key. The
+**acceptance** it keeps is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| *i* | 1 |
+| signature | 4627 |
+
+### 5.4 An accepted dealing
+
+A dealing is **accepted by a group** when its *t* and *n* are the group's
+and there is, for every party 1 to *n*, an acceptance whose signature
+verifies with that party's key over that group's id and that dealing's id.
+
+Acceptances are not secret. The dealer keeps them with the dealing.
+
+### 5.5 Rules for using it
+
+- **Every party must hold the same group**, from somewhere it trusts, and
+  must know its dealer's identity key the same way.
+- **No acceptance, no dealing.** If any party refuses or does not answer,
+  the dealer throws the dealing away and deals again with fresh
+  randomness (1.7). A party left holding a share of a dealing that was
+  never completed may discard it.
+- **The party keeps its share itself**, sealed by its own machine's
+  enclave where it has one. This protocol ends when the share arrives.
+- **The dealer forgets the shares** once they are delivered, and the
+  secret too unless it is the secret's owner.
+
+### 5.6 Why it holds
+
+**Only party *i* receives share *i*.** The dealer sends it over a channel
+that it opened expecting the group's *i*-th key, so only the holder of
+that key can read it (3.6).
+
+**A party takes shares only from its dealer.** The channel's initiator
+proved the dealer's identity key. Nobody else can hand a party a share,
+whether to replace its real one or to fill its storage.
+
+**An acceptance means what it says and nothing else.** It is a signature
+that only party *i* can make, over the group, the dealing and its own
+number. It cannot be moved to another dealing, another group or another
+party. The party made it only after its share checked against that
+dealing.
+
+**With every acceptance in hand, any *t* parties can recover the secret.**
+Every party holds a share that passes the check against the same dealing,
+and shares that pass lie on one polynomial (1.8).
+
+### 5.7 What it does not give
+
+- **It says nothing about the secret.** Acceptances show that the parties
+  hold consistent shares of *a* secret, fixed by the dealing. Only the
+  dealer knows whether it is the right one.
+- **It does not show the dealer was an enclave.** The dealer is known by
+  its identity key only (3.7).
+- **It does not keep shares safe afterwards.** A party that accepts and
+  then loses its share, or gives it away, is not detected here.
+- **It does not replace or remove parties.** A new group needs a new
+  dealing; moving a secret from one group to another without bringing it
+  back together is resharing, which comes later.
+- **Roles** (DESIGN.md, 2.1) are not part of a group yet. With release as
+  the only operation there is nothing for a role to tell apart.
+
+### 5.8 Test vector
+
+For the group with *t* = 2, *n* = 3 and, as its three keys, 2592 bytes of
+`01`, of `02` and of `03` (not valid keys; nothing here needs them to be):
+
+Group id:
+
+```
+1a81f20862aef44a5d93be2404eaeb8d3e3ed49f463bcc3a96dc17649a610a6d
+ebf00ffed4f034f42bdc705bf43892d2c4b44fbc587a30b81db2628a655f2364
+```

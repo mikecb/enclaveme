@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 26** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 27** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -1071,8 +1071,9 @@ the primary document was not read, that is said.
   the Azure path.
 - Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
 - Virtual enclave: secret sharing uses `p384` for field arithmetic only
-  (7.8) and `sha2`. `frost-ed448` for the classical threshold half, only if
-  Composite mode is built (7.2, 7.6).
+  (7.8) and `sha2`. The channel (7.5) uses `hkdf` and `aes-gcm`, with the
+  KEM and signatures `enclaveme-core` already has. `frost-ed448` for the
+  classical threshold half, only if Composite mode is built (7.2, 7.6).
 - Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
   own files must be shared, our code is unaffected), accepted as the one
   exception to the permissive-only rule.
@@ -1226,6 +1227,13 @@ reference values of the combiner that parties will release shares to.
   The parties see versions and digests, never the state. Detailed design
   to follow with the milestone.
 
+What exists so far is narrower than this sketch. A group is the threshold
+and the parties' identity keys (7.10); addresses, roles and reference
+values are not in it yet, and there is no `group.toml`. A `Party` holds one
+share and serves release requests (7.9). There is no `Transport` trait yet:
+with two sides to every exchange, the channel of 7.5 over any byte stream
+is enough.
+
 Key lifecycle:
 
 - **Generate** — dealerless DKG for Threshold keys; dealt (by the combiner)
@@ -1245,14 +1253,34 @@ without them. Shares in transit are also a harvest-now-decrypt-later target,
 so the channel must be post-quantum even when the key being protected is
 classical.
 
-- Each party has a long-term ML-DSA identity key, listed in `group.toml`.
-- Sessions use P-384 + ML-KEM-1024 key exchange, mutual identity signatures
-  over the handshake transcript, and AEAD with ordered nonces.
-- When a party runs in a TEE, its attestation evidence carries its identity
-  key and the peer verifies evidence before the handshake, binding the
-  session to the measured code (the Oak Session pattern, section 3). This
-  step needs `enclaveme-verify` and arrives with it; before that, parties are
-  authenticated by identity key only.
+Specified in `crates/enclaveme-mpc/SPEC.md`, section 3, and built as
+`enclaveme_mpc::channel`. In short:
+
+- Each party has a long-term ML-DSA-87 identity key, listed in its group
+  (7.10). The private half can stay in the party's own enclave: the channel
+  asks only for something that signs.
+- The side that connects sends a fresh P-384 + ML-KEM-1024 key. The side
+  that answers encapsulates to it and signs the transcript, which includes
+  its own identity key. The side that connects must already know that key.
+  It may then prove an identity of its own, or stay anonymous: an enclave
+  asking for a share is known by its evidence, not by a key (7.9).
+- Messages are encrypted with AES-256-GCM, a key for each direction, with
+  the message's position as the nonce, so nothing can be replayed,
+  reordered or dropped from the middle.
+- There is one version and nothing to negotiate. The fresh key is used
+  once, so stealing an identity key later opens no past traffic.
+
+Decision: **the channel is our own protocol**, in the shape of SIGMA-I with
+a KEM in place of Diffie–Hellman. TLS 1.3 was the alternative. It would
+bring certificates, negotiation and a large dependency, where a protocol
+with one fixed set of algorithms fits in a page of specification. The cost
+is that nobody else has analysed it, which is stated wherever the channel
+is described and is for the external review.
+
+Not built yet: when a party runs in a TEE, its attestation evidence should
+carry its identity key, binding the session to the measured code (the Oak
+Session pattern, section 3). Until then an identity key says who, not what
+code.
 
 ### 7.6 Implementation: our own MPC library
 
@@ -1426,13 +1454,37 @@ altered, because the evidence covers it. The share cannot be read, because
 it is encrypted to the attested key with a post-quantum KEM. And the party
 does not have to prove who it is, because its share either checks against
 the dealing or is thrown away. What the enclave does need is the right
-dealing, from somewhere it trusts, such as its own measured image. The
-channel is still needed for what comes next: getting shares to the parties
-in the first place, their acceptances, and everything in milestone 4.
+dealing, from somewhere it trusts, such as its own measured image.
 
-The request's payload is authenticated but readable in transit. Roles
-(2.1) are not built yet: with one operation, there is nothing for a role to
-distinguish, and the application's check already sees every request.
+Carried over a channel (SPEC section 4: `Party::serve` on one side,
+`release::ask` on the other), two things are added: the enclave knows
+which party answered, and the request's payload, otherwise authenticated
+but readable, is hidden from the network. The party's decision does not
+change. The enclave opens the channel without an identity.
+
+Decision: **roles (2.1) move to milestone 4.** With release as the only
+operation there is nothing for a role to tell apart, and the application's
+check already sees every request. Resharing gives the second operation.
+
+### 7.10 Groups and delivering shares
+
+Specified in `crates/enclaveme-mpc/SPEC.md`, section 5, and built as
+`enclaveme_mpc::group`.
+
+A **group** is the threshold and the parties' identity keys, in order. Its
+id is a digest of all of it. The dealer opens a channel to each party,
+proving its own identity key, and sends the share and the dealing. The
+party checks that the sender is its dealer, that the group is its own and
+that the share checks against the dealing (7.8), and answers with an
+**acceptance**: its signature over the group's id, the dealing's id and
+its own number. The dealing is in use when the dealer holds an acceptance
+from every party, which anyone can check from the group, the dealing and
+the acceptances. This is the "everyone accepts, or redo" rule of 7.8 made
+concrete.
+
+A party takes shares only from the dealer it was told to expect, so that
+nobody else can replace its share. Acceptances say that the parties hold
+consistent shares of one secret; they say nothing about which secret.
 
 ## 8. Sealed blob format
 
@@ -1539,7 +1591,8 @@ act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
 `ProtectionUnavailable { required, available }`,
 `LevelUnavailable { axis, required, available }` (5.9), `InvalidName`,
 `InvalidInput`, `VerificationFailed`, `UnsealFailed`,
-`QuorumUnavailable { have, need }`, `ToolMissing { tool, hint }`, `Store`,
+`QuorumUnavailable { have, need }`, `ShareRejected { party }`,
+`Refused { reason }`, `ToolMissing { tool, hint }`, `Store`,
 `Backend { source }`. No backend error types
 leak into the public API.
 
@@ -1687,20 +1740,24 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    *Done:* the policy and level derivation; SEV-SNP, TDX and Nitro, each
    checked against genuine evidence; encrypting to an attested enclave's
    key. Firmware-version and revocation checks are part of milestone 9.
-3. **Attested secret release (next)** — the first part of `enclaveme-mpc`
+3. **Attested secret release** — the first part of `enclaveme-mpc`
    (2.1, 7.3): verifiable secret sharing, the post-quantum party channel
-   (7.5), parties that release a share only to an enclave whose evidence
-   matches, the policy hook and party roles.
-   *Done so far:* verifiable secret sharing (7.8), specified and checked
-   against a second, independent implementation; a party releasing its
-   share to an attested enclave, with the application's check (7.9),
-   tested end to end but only with a process that has no hardware
-   evidence. *Still to do:* getting shares to the parties and collecting
-   their acceptances, the party channel and a party that serves requests
-   over it, and roles.
-4. **Virtual enclave, engineering track** — the rest of `enclaveme-mpc`
-   Track A (7.6): SharedAtRest keys behind the `KeyEnclave` API with an
-   attested combiner, refresh, reshare, backup, and rollback-proof state
+   (7.5), getting shares to the parties, parties that release a share only
+   to an enclave whose evidence matches, and the policy hook.
+   *Done:* verifiable secret sharing (7.8), specified and checked against
+   a second, independent implementation; the channel (7.5); groups,
+   delivery and signed acceptances (7.10); a party releasing its share to
+   an attested enclave, with the application's check, directly or served
+   over a channel (7.9). Tested end to end over TCP.
+   *Not done:* a release against real hardware evidence. Every test so far
+   uses a process that has none, with a policy that asks for no level. The
+   verifier has been checked against genuine SNP, TDX and Nitro evidence
+   (milestone 2), but the two have not been run together on a real
+   confidential VM.
+4. **Virtual enclave, engineering track (next)** — the rest of
+   `enclaveme-mpc` Track A (7.6): SharedAtRest keys behind the `KeyEnclave`
+   API with an attested combiner, refresh, reshare, party roles, backup,
+   identity keys vouched for by evidence (7.5), and rollback-proof state
    kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
@@ -1789,6 +1846,9 @@ PQ Threshold mode.
 | 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access. Stated plainly. An application secret mixed into the derivation is a planned option (8.1) |
 | 52 | Checking without the data | `matches_digests` is first-class beside `matches`; salted commitments for guessable inputs are the application's; the nonce is for freshness only (5.9) |
 | 53 | Verifiable secret sharing | Shamir over a prime field with hash commitments and one hashed challenge; everyone accepts or the dealing is redone; a version on every dealing and share, with reshare as the way to another scheme; nothing curve-based is published about a secret. Feldman and Pedersen are not used (7.8) |
+| 54 | Party channel | Our own protocol, not TLS: SIGMA-I's shape with a P-384 + ML-KEM-1024 KEM, ML-DSA-87 identity keys and AES-256-GCM, one version, nothing negotiated. The side that connects may stay anonymous. Not yet analysed by anyone else (7.5) |
+| 55 | Groups and acceptances | A group is the threshold and the parties' identity keys; a party accepts a dealing by signing the group's id, the dealing's id and its number, and takes shares only from the dealer it expects (7.10) |
+| 56 | Party roles | Moved from milestone 3 to milestone 4, where resharing gives a second operation for a role to tell apart (7.9) |
 
 ## 15. Open questions
 
@@ -1802,4 +1862,5 @@ For the secret sharing of 7.8, the proof of security against a quantum
 attacker exists for a close relative of the scheme (two commitments per
 party where ours has one) and is asserted, not written out, for ours. Having
 read the proofs it derives from, we expect it to carry over (SPEC 1.10);
-confirming that is for the external review.
+confirming that is for the external review. So is the party channel of
+7.5, which is our own design.

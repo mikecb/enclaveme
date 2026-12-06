@@ -1,6 +1,6 @@
 [package]
 name = "enclaveme-mpc"
-description = "MPC virtual enclave backend for EnclaveMe (experimental; secret sharing and attested release so far)"
+description = "MPC virtual enclave backend for EnclaveMe (experimental; attested secret release so far)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,8 @@ exclude = ["reference"]
 [dependencies]
 enclaveme-core = { workspace = true, features = ["soft"] }
 enclaveme-verify = { workspace = true }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hkdf = { version = "0.13.0" }
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
 sha2 = { version = "0.11.3", default-features = false }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }

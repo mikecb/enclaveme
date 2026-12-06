@@ -334,8 +334,10 @@ version = "0.1.0-dev"
 name = "enclaveme-mpc"
 version = "0.1.0-dev"
 dependencies = [
+ "aes-gcm",
  "enclaveme-core",
  "enclaveme-verify",
+ "hkdf",
  "p384",
  "sha2",
  "zeroize",
