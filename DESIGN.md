@@ -1,9 +1,12 @@
 # EnclaveMe Design
 
-Status: **draft 10** — derived from the "EnclaveMe Architecture & Post-Quantum
-Design Plan" doc, with four rounds of decisions recorded in
+Status: **draft 11** — derived from the "EnclaveMe Architecture & Post-Quantum
+Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
+
+**EXPERIMENT. This project is an experiment. Nothing described here has been
+audited or reviewed.**
 
 ## 1. Summary
 
@@ -48,7 +51,8 @@ Goals
 
 Non-goals
 
-- Being a TLS stack, a KMS, or a key-broker service.
+- Being a TLS stack, a KMS, a key-broker service, or a hosted co-signing
+  service.
 - Implementing standard cryptographic primitives (ML-KEM, ML-DSA, AEAD,
   hashes, curves). Those come from RustCrypto (6.5). MPC protocols are the
   exception: they are implemented in this project (7.6).
@@ -58,7 +62,7 @@ Non-goals
 
 ## 3. Prior art
 
-Three projects were reviewed for this draft. What was read, and what
+Two open-source projects were reviewed for this draft. What was read, and what
 `enclaveme` takes from each:
 
 **Project Oak** (Google, Apache-2.0, mostly Rust). A platform for "enclave
@@ -81,19 +85,6 @@ stage-0 firmware, a minimal restricted kernel, and a containers stack.
   could be endorsed this way later.
 - Oak supports two TEEs and owns the whole guest stack. `enclaveme` is the
   opposite trade: many TEEs, no guest stack of its own.
-
-**Anjuna Seaglass** (commercial; vendor site was not reachable while
-drafting, so this is from search results and should be re-checked). Runs
-unmodified applications, packaged as OCI containers, inside TEEs across
-clouds; a policy manager verifies attestation before releasing secrets. An
-academic survey lists SGX, AMD SEV and Nitro Enclaves as supported.
-
-- → Confirms the "lift and shift, no code changes" model as the one users
-  want for compute, which is why SGX support goes through a LibOS rather than
-  an enclave-authoring SDK (5.4), and why the packaging tool is one wrapper
-  command across targets.
-- → Attestation-gated secret release is the natural first use of the virtual
-  enclave's share release (7.3).
 
 **cb-mpc** (Coinbase, MIT, C++17). A threshold-cryptography library:
 EC-DKG, ECDSA two-party and multi-party, Schnorr/EdDSA two-party and
@@ -128,8 +119,8 @@ by Cure53 (December 2024).
 | `enclaveme-apple` | Apple Secure Enclave on macOS (Apple Silicon, T2) and iOS | Key | v0.2 |
 | `enclaveme-nvidia` | NVIDIA GPUs in confidential-computing mode, attached to an SNP/TDX VM | Attached device | v0.2 |
 | `enclaveme-win` | Windows CNG Platform Crypto Provider; VBS enclaves | Key, then host | v0.2 key side |
-| `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | v0.3 |
-| `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.4 |
+| `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.3 |
+| `enclaveme-mpc` | No hardware required; any mix of the above per party | Key (virtual) | Last |
 | `enclaveme-sgx` | Intel SGX via Gramine LibOS | Compute (guest + host) | SDK milestone |
 | — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE as a compute target | — | Not planned |
 
@@ -148,9 +139,9 @@ layout to be confirmed against Azure documentation during implementation.
 ### 4.1 Mobile
 
 Decision: **mobile is in scope, with Swift and Kotlin bindings.** iOS arrives
-with the Apple backend in v0.2; Android and the bindings are the v0.4
-milestone, after the virtual enclave, because phone-plus-co-signer is the
-main mobile use.
+with the Apple backend in v0.2; Android and the bindings are the v0.3
+milestone. The phone-plus-co-signer setup arrives later, with the virtual
+enclave, which is the last milestone.
 
 Phones fit the key tier well and the compute tier not at all. Platform facts
 below are from general knowledge and need confirming before implementation.
@@ -466,8 +457,17 @@ Decision: **both hybrids are supported**, with the default chosen by where
 the key lives. On key hardware the P-256 half can stay hardware-native
 (non-exportable ECDH) while the ML-KEM half is sealed; most such hardware
 cannot do X25519. Everywhere else X25519 + ML-KEM-768 is the more widely
-deployed pairing. The exact combiner for each (X-Wing vs TLS-style
-concatenation, and the corresponding construction for P-256) is **OPEN**.
+deployed pairing.
+
+Decision: **combiners follow published constructions; none is designed
+here.** X25519 + ML-KEM-768 is X-Wing (an IETF individual draft, revision 11
+as of September 2026; the RustCrypto `x-wing` crate tracks an earlier
+revision, so the version must be pinned and checked). P-256 + ML-KEM-768
+follows the `MLKEM768-P256` definition in the IETF HPKE post-quantum draft
+(a working-group document, not yet an RFC). Both are drafts and can still
+change; ciphertexts carry a construction/version tag so a later revision is
+not a silent break. The same HPKE draft defines `MLKEM1024-P384`, see open
+question 2.
 
 ### 6.2 Algorithm types
 
@@ -499,18 +499,64 @@ HardwareSealed is a real downgrade from HardwareNative: malware running as
 the user, or a memory dump, can take the PQC private key. The library never
 describes sealed keys as "hardware-bound" without qualification.
 
-### 6.4 Claims still to verify
+### 6.4 Claims from the original plan, checked
 
-- **NSA advisory dated 2 December 2026** recommending immediate transition
-  away from standalone P-256. Not independently confirmed; cite the primary
-  source before the README repeats it.
-- **Native PQC in hardware.** Recent Apple OS releases are reported to expose
-  ML-KEM/ML-DSA Secure Enclave keys through CryptoKit, and TCG has specified
-  PQC for TPM 2.0. Confirm OS minimums, real TPM availability, and whether
-  the Swift-only CryptoKit API is reachable from Rust without a Swift shim.
-- **Plan-doc crate suggestions.** `tdx-quote` parses/verifies quotes rather
-  than generating them; `rats-rs` maturity is unknown.
-- **Anjuna** details in section 3 (vendor site unreachable while drafting).
+Checked by web search on 2026-12-06. Secondary sources unless stated; where
+the primary document was not read, that is said.
+
+- **NSA advisory of 2 December 2026.** It exists: "Immediate Actions to Push
+  Toward Post-Quantum" (PP-26-4956). As reported, it sets 31 December 2030
+  for post-quantum key establishment and 31 December 2031 for signatures on
+  high-value systems, and its inventory step flags "elliptic curves other
+  than P-384 or P-521". **Whether it singles out P-256, and whether it
+  signals an actual weakness in 256-bit curves (P-256, X25519, Ed25519), is
+  disputed** among commentators: some read it as restating existing CNSA
+  policy, others as implying a break. The primary document was not read.
+  The plan's wording ("recommending immediate transition away from
+  standalone 256-bit elliptic curves") is one reading, not an established
+  fact; the README should describe the advisory in the cautious form above.
+  Design consequences are in 10.1.
+  Sources: [postquantum.com](https://postquantum.com/security-pqc/nsa-post-quantum-advisory/),
+  [Bitsight](https://www.bitsight.com/blog/is-nist-p-256-elliptic-curve-broken),
+  [Cyble](https://cyble.com/blog/post-quantum-cryptography-after-the-nsa-warning/).
+- **Native PQC in the Secure Enclave: confirmed in part.** Apple's security
+  guide says CryptoKit gained ML-KEM-768/1024 and ML-DSA-65/87 in iOS 26 and
+  macOS 26. Apple's sample code uses Secure Enclave key types for
+  ML-KEM-768, ML-KEM-1024 and ML-DSA-87; Secure Enclave ML-DSA-65 was not
+  confirmed. CryptoKit is a Swift framework, so `enclaveme-apple` needs a
+  small Swift shim to reach these keys: the one planned exception to
+  "pure Rust". Older OS versions fall back as described in section 8.
+  Sources: [Apple security guide](https://support.apple.com/guide/security/secc7c82e533/web),
+  [Apple developer documentation](https://developer.apple.com/tutorials/data/documentation/cryptokit/enhancing-your-app-s-privacy-and-security-with-quantum-secure-workflows.md).
+- **Native PQC in TPMs: specified, not yet found in hardware.** TCG published
+  TPM 2.0 Library Specification v1.85 in March 2026 with ML-KEM and ML-DSA.
+  No shipping TPM chip implementing it was found; a software/firmware TPM
+  (wolfTPM) does, and is reported to be the practical way to test this path
+  today. So on TPMs, HMAC-derived seeds (8.1) are the norm for the
+  foreseeable future and HardwareNative PQC the exception.
+  Sources: [TCG announcement](https://trustedcomputinggroup.org/new-computing-specification-implements-pqc-measures-to-protect-users-from-quantum-attacks/),
+  [wolfSSL](https://www.wolfssl.com/wolftpm-post-quantum-cryptography-release-ml-dsa-and-ml-kem-support-via-tcg-tpm-2-0-library-specification-v1-85/).
+- **Plan-doc crate suggestions** (checked on crates.io):
+  - `tdx-quote` and `configfs-tsm` are **AGPL-3.0-or-later**. They cannot be
+    dependencies of an `MIT OR Apache-2.0` library. `tdx-quote` also only
+    parses and verifies; it does not generate quotes.
+  - `rats-rs` on crates.io is an unrelated time-series library. The
+    attestation project of that name is not published there. Not used.
+  - `tokio-vsock` is async; the sync `vsock` crate fits this design.
+  - `sev`, `aws-nitro-enclaves-nsm-api`, `kbs-types`, `security-framework`,
+    `objc2-security` and `windows` exist, are permissively licensed and are
+    actively maintained. `tss-esapi` is replaced by the pure-Rust approach.
+- **Threshold ML-DSA candidate** (not in the plan, but relied on in 7.6):
+  the Celi et al. scheme ("Efficient Threshold ML-DSA", USENIX Security 2026;
+  submitted to NIST's threshold call as Mithril) is described by its authors
+  as secure with a dishonest majority (up to *T − 1* corrupted for any
+  *T ≤ N*), for up to 6 parties, with output that verifies under standard
+  ML-DSA. That matches the requirements in 7.6. Published timings are for
+  the smallest parameter set, and the reference implementation is in Go;
+  support and cost for ML-DSA-87 remain to be checked. The paper itself was
+  not read.
+  Sources: [ePrint 2026/013](https://eprint.iacr.org/2026/013),
+  [USENIX Security '26](https://www.usenix.org/conference/usenixsecurity26/presentation/celi).
 
 ### 6.5 Dependencies
 
@@ -518,6 +564,18 @@ describes sealed keys as "hardware-bound" without qualification.
   `chacha20poly1305`, `hkdf`, `sha2`/`sha3`, `p256`, `x25519-dalek`,
   `zeroize`. Pure Rust, `no_std`. Not FIPS-validated modules; a user who
   needs a validated module cannot get one from v0.x.
+- **Licence policy:** dependencies must be permissively licensed. No GPL or
+  AGPL crates (this rules out `tdx-quote` and `configfs-tsm`, see 6.4).
+- Confidential VMs: `sev` (Apache-2.0) for SNP guest reports; for TDX, the
+  kernel's configfs-tsm interface is used directly (it is a few file
+  operations), with Intel's `tdx-guest` (BSD-3-Clause) as an alternative.
+  The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
+  the Azure path.
+- Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
+- Virtual enclave: `frost-ed25519` for the classical threshold half (7.6).
+- Bindings: UniFFI is the candidate generator; it is MPL-2.0 (file-level
+  copyleft), which needs a yes/no before adoption (open question 3).
+- NVIDIA: `libloading` to load the driver library at run time.
 - **TPM (decision): pure Rust**, no `tpm2-tss`. Command marshalling from the
   `tpm2-protocol` crate; `enclaveme-tpm` supplies the transport (read/write
   on `/dev/tpmrm0`; TBS on Windows through the `windows` crate) and the
@@ -579,14 +637,16 @@ combination of the two:
   an attested compute TEE; parties then release shares only against its
   attestation evidence. Without one, the combiner is the calling process and
   the mode is no stronger in use than HardwareSealed.
-- **Composite** (default for virtual-enclave signing keys). Both at once: a
+- **Composite** (decision: the default for virtual-enclave signing keys). Both at once: a
   Threshold classical signature *and* a SharedAtRest ML-DSA signature over
   the same message; verifiers require both. An attacker without a quantum
   computer must corrupt *t* parties, because compromising the combiner yields
   only the ML-DSA half. An attacker with one can forge the classical half but
   still needs the ML-DSA seed. This mirrors the hybrid-KEM argument in 6.1.
   Encoding should follow the IETF composite-signature work rather than an
-  ad-hoc format (to be checked).
+  ad-hoc format (to be checked). This holds only while the classical curve
+  itself is sound; see 10.1 for what the December 2026 NSA advisory may mean
+  for 256-bit curves.
 
 For KEM keys the equivalent is the hybrid KEM with the ML-KEM half
 SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
@@ -598,7 +658,7 @@ SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
 | 2-of-2 | A device and a co-signing service | Client keys without client hardware |
 | *t*-of-*n* servers | Machines in different regions, clouds or organisations | Service signing keys, release signing |
 | *t*-of-*n* across TEEs | Each party inside a different vendor's TEE; combiner in a TEE | Highest assurance; needs `enclaveme-verify` |
-| Secret release | Parties hold shares of a sealing key and release them against attestation | Attestation-gated secrets for a compute TEE (the Anjuna-style policy-manager role, without a single trusted server) |
+| Secret release | Parties hold shares of a sealing key and release them against attestation | Attestation-gated secrets for a compute TEE, without a single trusted policy server |
 
 ### 7.4 Architecture
 
@@ -677,7 +737,8 @@ for the research.
 **Track A — engineering, no new cryptography.** Everything in 7.4 and 7.5
 that rests on well-understood building blocks: verifiable secret sharing,
 the SharedAtRest and Composite modes, party channels, refresh, reshare and
-backup. Built on RustCrypto primitives. This ships first (v0.3).
+backup. Built on RustCrypto primitives. This ships before any Track B code,
+in the final milestone (section 13).
 
 **Track B — research into PQ MPC primitives.** The goal is Threshold-mode
 (never reassembled) ML-DSA and ML-KEM. Work items, each starting with a
@@ -704,22 +765,26 @@ Rules for Track B code:
 - Each protocol has a written specification in the repo (as cb-mpc does)
   before it is implemented, and known-answer plus adversarial tests.
 - Nothing from Track B is described as production-ready before an external
-  cryptographic review. Budget and reviewer are **OPEN**.
+  cryptographic review. Decision: a review will be commissioned; until then
+  the whole project is labelled an experiment (section 12).
 
 **Requirements for threshold ML-DSA and ML-KEM (decision):** secure against a
 **dishonest majority** (up to *t − 1* of *t* participants malicious, any *t ≤ n*),
 for **up to 5 parties**. This rules out honest-majority schemes such as
-Quorus 2.0 and makes the small-group line of work (Celi et al., reported to
-support up to six parties) the first candidate to evaluate; whether it meets
-the dishonest-majority requirement as stated is the first thing the survey
-must confirm. Threshold ML-KEM decapsulation has the same two requirements,
+Quorus 2.0 and makes the Celi et al. scheme the first candidate to evaluate:
+its authors describe it as dishonest-majority, for up to six parties, with
+standard-verifiable output (6.4). The survey must confirm that from the
+paper and establish its cost at ML-DSA-87. Threshold ML-KEM decapsulation has the same two requirements,
 which constrains the choice of generic MPC framework to one with
 dishonest-majority (malicious) security. The 5-party cap applies to PQ
 Threshold mode only; SharedAtRest has no such limit.
 
 **Classical threshold signing (decision):** the classical half of Composite
-mode reuses the existing pure-Rust `frost-*` crates for now (Ed25519 and
-P-256 are both available) rather than an in-house implementation. Their audit
+mode reuses the existing pure-Rust `frost-*` crates for now rather than an
+in-house implementation. Decision: the default curve is **Ed25519**
+(`frost-ed25519`). Ed25519 is one of the 256-bit curves the NSA advisory may
+be pointing at (6.4, 10.1); `frost-ed448` exists as a larger-curve
+alternative, and whether to switch is open question 1. Their audit
 status is to be checked before release. Threshold ECDSA is not planned for
 now. FROST may be replaced by in-house code later if there is a reason to;
 nothing in the `Scheme` trait depends on it.
@@ -727,6 +792,9 @@ nothing in the `Scheme` trait depends on it.
 ### 7.7 Security assumptions
 
 - Fewer than *t* parties are corrupted at the same time (between refreshes).
+- **Users run all of their own parties** (decision). The project provides
+  the party software, not a hosted co-signing service; a phone's co-signer is
+  a server its owner or their organisation operates.
 - Parties are independent in practice: separate machines, credentials and,
   ideally, operators and TEE vendors. *t*-of-*n* on one host is not a virtual
   enclave.
@@ -824,8 +892,17 @@ in a vendor attestation chain, and denial of service.
 
 ### 10.1 If P-256 (classical elliptic-curve cryptography) is broken
 
-The realistic way this happens is a quantum computer, which breaks P-256,
-P-384, X25519, Ed25519 and RSA together. What is left:
+There are two scenarios, and the December 2026 NSA advisory (6.4) makes the
+second one worth planning for:
+
+- **A quantum computer**, which breaks P-256, P-384, X25519, Ed25519 and RSA
+  together, at some future date. The table below assumes this case.
+- **A weakness specific to 256-bit curves** (P-256, X25519, Ed25519), which
+  some commentators read into the advisory. This would leave P-384 and RSA
+  standing, but could apply *now* and without a quantum computer. The
+  differences are listed after the table.
+
+What is left after a quantum break:
 
 | Component | After the break | Why |
 |---|---|---|
@@ -856,6 +933,18 @@ every protection that today exists *only* for classical keys:
   time of the attack, so it does not expose anything retroactively. Parties
   are therefore always authenticated by pre-provisioned ML-DSA identity keys
   as well, never by attestation alone.
+
+**If only 256-bit curves are weak.** Everything marked broken above that
+uses P-256, X25519 or Ed25519 is still broken, including both hybrid KEMs'
+classical halves, Secure Enclave P-256 keys, the Ed25519 FROST half of a
+Composite signature, and attestation that is signed with P-256 (understood to
+include Intel TDX/SGX quotes, most TPM attestation keys, and phone key
+attestation). Attestation signed with P-384 (understood to include AMD
+SEV-SNP and AWS Nitro) would survive. The important difference is timing:
+the classical halves could not be assumed safe *today*, so nothing in this
+design may rely on a 256-bit curve alone for anything, even in the short
+term. That is already the rule for KEMs and sealing; for Composite
+signatures it is the argument for a larger FROST curve (open question 1).
 
 In short: after the break the system is as secure as its PQC keys in their
 weakest location (one machine's memory during use), and no longer benefits
@@ -891,7 +980,7 @@ users on an older toolchain get a clear message instead of a compile error.
 A low MSRV helps distro packagers and slow-moving companies; a high one lets
 the code use newer language features and newer dependencies.
 
-Proposed: **Rust 1.95, edition 2024**, for the whole workspace. The floor is
+Decision: **Rust 1.95, edition 2024**, for the whole workspace. The floor is
 set by dependencies: `ml-kem` and `ml-dsa` need 1.87 and `tpm2-protocol`
 needs 1.95. Policy: MSRV may rise in a minor release, never in a patch
 release, and stays at least six months behind the current stable. CI builds
@@ -899,7 +988,13 @@ on both MSRV and stable.
 
 Licence: `MIT OR Apache-2.0`.
 
-Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
+**Experimental status (decision).** This project is an experiment. Every
+README in the repository, the root one and each crate's, carries a bold
+notice saying so as its first line after the title, and that notice stays
+until an external review has been completed and the maintainers decide
+otherwise. CI should fail if a README lacks it.
+
+Crate names reserved on crates.io (as `0.0.0` placeholders):
 `enclaveme`, `enclaveme-core`, `enclaveme-tpm`, `enclaveme-cvm`,
 `enclaveme-nitro`, `enclaveme-apple`, `enclaveme-win`, `enclaveme-mpc`,
 `enclaveme-sgx`, `enclaveme-verify`, `cargo-enclaveme`, `enclaveme-android`,
@@ -913,20 +1008,21 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
    `enclaveme-nitro` guest side.
 2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
-3. **v0.3** — `enclaveme-mpc` Track A: SharedAtRest, Composite signatures,
-   PQ party channels, refresh and backup. No hardware dependency, so it can
-   be pulled earlier if wanted.
-4. **v0.4 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
-   bindings, client-party role for the 2-of-2 virtual enclave.
-5. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+   bindings.
+4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine.
-6. **Later** — `enclaveme-verify` (including GPU evidence), attested
-   channels, attested MPC parties and combiner.
+5. **Verification** — `enclaveme-verify` (including GPU evidence) and
+   attested channels.
+6. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
+   Composite signatures, PQ party channels, refresh and backup, the
+   client-party role for phones, attested parties and combiner. Then
+   Track B (7.6): written specifications, experimental threshold ML-DSA,
+   threshold ML-KEM, external review.
 
-In parallel, not tied to a release: **MPC Track B** (7.6) — survey and scheme
-selection, written specifications, experimental threshold ML-DSA, then
-threshold ML-KEM, then external review. This is open-ended research and sets
-the overall project timeline; no date is promised for PQ Threshold mode.
+The Track B literature survey can start at any time, since it is reading
+rather than code. Track B is open-ended research; no date is promised for
+PQ Threshold mode.
 
 ## 14. Decisions
 
@@ -954,20 +1050,21 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 20 | Threshold ML-DSA and ML-KEM requirements | Dishonest majority, up to 5 parties |
 | 21 | Sealing keys | Symmetric or post-quantum only; never classical-asymmetric |
 | 22 | TPM key default | Seeds derived from a TPM-held HMAC key; nothing private on disk |
-| 23 | Mobile | In scope: iOS in v0.2, Android in v0.4, with Swift and Kotlin bindings |
+| 23 | Mobile | In scope: iOS in v0.2, Android in v0.3, with Swift and Kotlin bindings |
 | 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM; driver library loaded directly at run time |
+| 25 | MSRV | Rust 1.95, edition 2024 |
+| 26 | Virtual-enclave signing default | Composite (FROST + shared-at-rest ML-DSA) |
+| 27 | FROST curve | Ed25519 (to reconfirm, open question 1) |
+| 28 | Ordering | Virtual enclave is the last milestone |
+| 29 | Hybrid KEM combiners | Published constructions only: X-Wing and the HPKE-PQ `MLKEM768-P256` |
+| 30 | Co-signing service | None; users run all of their own parties |
+| 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
+| 32 | Dependency licences | Permissive only; no GPL/AGPL |
 
 ## 15. Open questions
 
-1. MSRV 1.95 — acceptable? (section 12)
-2. Is Composite (threshold classical + shared-at-rest ML-DSA) acceptable as
-   the default for virtual-enclave signing keys, given a verifier must check
-   two signatures?
-3. Which FROST curve for the threshold half by default: Ed25519 (simplest)
-   or P-256 (matches the hardware backends)?
-4. Should the virtual enclave ship before the Apple and Windows backends?
-5. Hybrid KEM combiners (6.1).
-6. Hosted co-signer: is running a public co-signing service for the 2-of-2
-   topology in scope for the project, or do users always run every party?
-7. External cryptographic review for Track B: who, and what budget?
-8. Claims in 6.4 still need primary sources.
+1. FROST curve: keep Ed25519, or move to Ed448 (`frost-ed448`) given that
+   the NSA advisory may be pointing at 256-bit curves? (6.4, 10.1)
+2. Add a P-384 + ML-KEM-1024 hybrid (`MLKEM1024-P384`) for the same reason,
+   and make it the default where the hardware supports P-384?
+3. Is UniFFI's MPL-2.0 licence acceptable for the Swift and Kotlin bindings?
