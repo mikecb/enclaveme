@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 17** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 18** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -40,7 +40,8 @@ Goals
   do. Capabilities and the protection mode of every key are queryable.
 - PQC by default; classical P-256 only as an explicit, named fallback.
 - An application can ask for a security level for a computation and get back
-  an attestation that the place it ran was at least that good (5.9).
+  an attestation that the place it ran was at least that good, separately
+  for the secrecy of what it held and the integrity of its result (5.9).
 - Backends are separate crates behind `cfg`/features, so a macOS build never
   pulls in TPM or SEV dependencies.
 - Pure Rust wherever possible: no C libraries in the default dependency tree.
@@ -60,7 +61,7 @@ Non-goals
   exception: they are implemented in this project (7.6).
 - Writing a LibOS, kernel or firmware. Enclave packaging wraps existing tools.
 - Attestation *verification* in the main crates. It lives in the separate
-  `enclaveme-verify` crate (timing: see 5.9, **OPEN**).
+  `enclaveme-verify` crate, whose first part follows v0.1 directly (5.9).
 
 ## 3. Prior art
 
@@ -621,23 +622,47 @@ computation, and receive an attestation that the place where it was computed
 was at least as good as that level.** Section 6.3 does this for keys
 (`require(Protection::..)`); this section does it for computation.
 
-**The ladder (OPEN: the levels and their order need confirming).** A
-`ComputeLevel` says how well the place that ran the code is isolated, and
-who vouches for that:
+**One ladder, two axes.** A `Level` names whose protection a place relies
+on (decision: three levels, in this order):
 
-| Level | Isolated from | Who signs the evidence | Platforms |
+| Level | Protected from | Who signs the evidence | Platforms |
 |---|---|---|---|
-| **HardwareIsolated** | The host OS, the hypervisor and the machine's operator: memory is encrypted and access-controlled by the CPU | The CPU maker's key chain | SEV-SNP, TDX, SGX |
-| **OperatorIsolated** | Everything else on the machine, but not the operator's own hypervisor | The operator's hypervisor | Nitro Enclaves (AWS), VBS enclaves (Windows hypervisor) |
-| **Unprotected** | Nothing | Nobody; there is nothing to prove | An ordinary process |
+| **Hardware** | The host OS, the hypervisor and the machine's operator: the CPU encrypts and access-controls memory | The CPU maker's key chain | SEV-SNP, TDX, SGX |
+| **Operator** | Everything else on the machine, but not the operator's own hypervisor | The operator's hypervisor | Nitro Enclaves (AWS), VBS enclaves (Windows hypervisor) |
+| **None** | Nothing | Nobody; there is nothing to prove | An ordinary process |
 
-Rules that go with it:
+The ladder is applied twice, because two different things can be asked of
+the place where something was computed (**proposed**, in answer to the
+question of whether the two should be separate; see section 15):
 
-- **Weakest link.** A computation's level is the lowest level of anything
-  it touched. A confidential VM using a GPU that is not attested, or not in
-  confidential mode, is not HardwareIsolated (4.2).
-- **Debug is Unprotected.** An enclave or VM launched with debugging enabled
-  counts as Unprotected, whatever the hardware.
+- **Confidentiality: where the secrets were held.** Who could have read the
+  inputs, keys and intermediate data while they were there.
+- **Integrity: the result presented.** Who vouches that this output came
+  from the stated code and input, and was not altered or made up.
+
+On the platforms in scope today the two move together: SNP, TDX and SGX give
+Hardware on both; Nitro and VBS give Operator on both. That is why one
+number looked sufficient. They come apart in cases that matter:
+
+| Case | Confidentiality | Integrity |
+|---|---|---|
+| A result signed by a TPM-held key, from an ordinary process | None for the data (the *key* is HardwareNative, 6.3) | None: the key being in hardware says nothing about the code that used it |
+| A confidential VM whose GPU is attested but not in confidential mode | None for what went to the GPU | Hardware, if the GPU's firmware state is attested |
+| Encrypted memory without integrity protection (SEV before SNP) | Hardware | None: the host can alter or replay memory |
+| Measured boot with a TPM quote, no memory encryption (not offered in v0.1) | None | At best what the TPM vouches for: what booted, not what happened after |
+| An application that only needs a correct, attributable result (a public computation) | Not needed | Whatever it asks for |
+
+So an application asks for each axis on its own terms, and a verified
+attestation reports each separately. Asking for "at least Hardware" with no
+axis named means both.
+
+Rules that go with it (decisions):
+
+- **Weakest link, per axis.** A computation's level on each axis is the
+  lowest level of anything it touched. A confidential VM using a GPU that is
+  not attested is not Hardware on either axis (4.2).
+- **Debug is None.** An enclave or VM launched with debugging enabled counts
+  as None on both axes, whatever the hardware.
 - **Stale firmware is the verifier's call.** Evidence showing out-of-date or
   revoked platform firmware fails verification by default; a policy may
   accept it explicitly.
@@ -645,6 +670,10 @@ Rules that go with it:
   ran* is the measurement in the same evidence, checked against reference
   values (signer-bound by default, exact measurement optional, as for the
   key agent in 5.8). An attestation always carries both.
+- **Keys keep their own ladder.** How a key is held is `Protection` (6.3),
+  which has rungs a place for computation cannot have (HardwareNative,
+  Threshold). A request can constrain both: the key that signs a result and
+  the place that computed it.
 - The virtual enclave (section 7) is not a place for general computation and
   has no compute level; its protection of keys is reported through 6.3.
 
@@ -666,20 +695,21 @@ output_digest || nonce)`, each field length-prefixed. So the evidence says:
 *code with this measurement, in a place of this kind, vouches that this
 output came from this label and input, after this nonce was issued.*
 
-**The level is derived, never claimed.** The side that ran the computation
-cannot be trusted to state its own level. There is deliberately no level
-field in `Attestation`. The checking side computes it from the evidence:
+**The levels are derived, never claimed.** The side that ran the computation
+cannot be trusted to state its own levels. There is deliberately no level
+field in `Attestation`. The checking side computes them from the evidence:
 
 ```rust
 // enclaveme-verify
-let verified = enclaveme_verify::verify(&attestation, &policy)?;   // fails below policy.min_level
-verified.level();          // from the signature chain and flags in the evidence
+let verified = enclaveme_verify::verify(&attestation, &policy)?;   // fails below the policy's minimums
+verified.confidentiality(); // each from the signature chain and flags in the evidence
+verified.integrity();
 verified.measurement();
 verified.matches(label, &input, &output)?;
 ```
 
-`Policy` carries the minimum level, the accepted measurements or signers,
-and the expected nonce.
+`Policy` carries the minimum level on each axis, the accepted measurements
+or signers, and the expected nonce.
 
 **Asking for a level.** Two situations, one result type:
 
@@ -687,9 +717,12 @@ and the expected nonce.
 // (a) The application is already running inside the TEE (confidential VM,
 //     Nitro enclave, Gramine). The computation runs in place.
 let attested = enclave
-    .at_least(ComputeLevel::HardwareIsolated)?      // fails fast: LevelUnavailable
+    .at_least(Level::Hardware)?                     // both axes; fails fast: LevelUnavailable
     .nonce(&challenge)
     .run(b"resize/v1", &input, |input| resize(input))?;
+
+// Or each axis on its own terms:
+let place = enclave.confidentiality(Level::Hardware)?.integrity(Level::Operator)?;
 
 attested.output;        // what the closure returned
 attested.attestation;   // send this to whoever needs convincing
@@ -698,26 +731,26 @@ attested.attestation;   // send this to whoever needs convincing
 //     enclave of at least that level, sends the input, and returns the same
 //     type. The host checks the attestation before returning the output.
 let attested = host
-    .at_least(ComputeLevel::OperatorIsolated)?
+    .at_least(Level::Operator)?
     .call(b"resize/v1", &input)?;
 ```
 
-- `at_least` fails with `LevelUnavailable { required, available }` before
+- These fail with `LevelUnavailable { axis, required, available }` before
   anything runs, the same shape as `ProtectionUnavailable` for keys. The
   local check uses what `detect()` found; it is a convenience, not the
   proof.
-- Asking for `Unprotected` (or not asking) always succeeds and returns an
+- Asking for `None` (or not asking) always succeeds and returns an
   attestation with no hardware evidence, so application code has one path
   on a laptop and in production; the level tells the two apart.
 - In (a) the proof is only as good as the check done by whoever receives the
   attestation. In (b) the host is that checker.
 
-**Schedule (OPEN).** Form (a) needs only the guest crates, so it can ship in
-v0.1 with `enclaveme-cvm` and `enclaveme-nitro`. Form (b) needs the SDK
-milestone. But the requirement is not met until someone can *check* a level,
-and `enclaveme-verify` is currently milestone 6. Proposal: bring forward a
-minimal verifier (signature chains and level derivation for SNP, TDX and
-Nitro; no GPU, no attested channels) to follow v0.1 directly.
+**Schedule (decision).** Form (a) needs only the guest crates, so it ships
+in v0.1 with `enclaveme-cvm` and `enclaveme-nitro`. Form (b) needs the SDK
+milestone. The requirement is not met until someone can *check* a level, so
+a minimal `enclaveme-verify` (signature chains and level derivation for SNP,
+TDX and Nitro; no GPU, no attested channels) follows v0.1 directly instead
+of waiting for the full verification milestone (section 13).
 
 ## 6. Cryptography
 
@@ -1178,7 +1211,7 @@ One `enclaveme_core::Error`, `#[non_exhaustive]`, with variants callers can
 act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
 `AuthRequired`, `KeyNotFound`, `KeyExists`, `AlgorithmMismatch { existing }`,
 `ProtectionUnavailable { required, available }`,
-`LevelUnavailable { required, available }` (5.9), `InvalidName`,
+`LevelUnavailable { axis, required, available }` (5.9), `InvalidName`,
 `InvalidInput`, `VerificationFailed`, `UnsealFailed`,
 `QuorumUnavailable { have, need }`, `ToolMissing { tool, hint }`, `Store`,
 `Backend { source }`. No backend error types
@@ -1314,19 +1347,21 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    *Done so far:* `enclaveme-core`, the facade, the key store and the
    software backend, with ML-DSA-87/65, ML-KEM-1024/768 and the three hybrid
    KEMs. *Still to do:* the three hardware crates.
-2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
+2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
+   level derivation (5.9) for SNP, TDX and Nitro evidence.
+3. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
-3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+4. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
    bindings.
-4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+5. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine. Includes the key agent (5.8) as the first
    application: Nitro (per-boot keys), then SGX (sealed keys).
-5. **Cloud key release** — persistent agent keys through attestation-gated
+6. **Cloud key release** — persistent agent keys through attestation-gated
    release from cloud key services: AWS KMS for Nitro first, then the Azure
    and Google Cloud equivalents (which also cover TDX VMs).
-6. **Verification** — `enclaveme-verify` (including GPU evidence) and
-   attested channels.
-7. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
+7. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
+   evidence, stale-firmware policy) and attested channels.
+8. **Virtual enclave (last)** — `enclaveme-mpc` Track A: SharedAtRest,
    Composite signatures, PQ party channels, refresh and backup, the
    client-party role for phones, attested parties and combiner, and release
    of the key agent's root key. Then Track B (7.6): written specifications,
@@ -1376,18 +1411,16 @@ PQ Threshold mode.
 | 34 | Starting the agent | `detect()` discovers a running agent, launches one if the machine can host it, and says why if it cannot |
 | 35 | Agent key binding | Signer-bound by default; exact measurement optional; users may re-sign images |
 | 36 | Agent persistence on Nitro | Per-boot keys first; cloud key release (AWS KMS, then Azure and Google equivalents) as a later milestone |
+| 37 | Attested computation | An application asks for a security level and gets an attestation that the place was at least that good; levels are derived by the verifier, never claimed |
+| 38 | Compute levels | Three, in order: Hardware (SNP, TDX, SGX), Operator (Nitro, VBS), None |
+| 39 | Level downgrades | Debug counts as None; stale firmware fails unless a policy accepts it; weakest link wins |
+| 40 | First verifier | A minimal `enclaveme-verify` (SNP, TDX, Nitro) follows v0.1 directly |
 
 ## 15. Open questions
 
-1. **Compute levels (5.9).** Are three levels right, and is the order right:
-   CPU-enforced isolation (SNP, TDX, SGX) above operator-enforced isolation
-   (Nitro, VBS) above an ordinary process? Proposal: yes.
-2. **Downgrade rules (5.9).** Debug-enabled counts as Unprotected; stale
-   firmware fails verification unless a policy accepts it; a computation is
-   as weak as the weakest thing it touched. Proposal: yes to all three.
-3. **When a level can be checked (5.9).** Bring a minimal `enclaveme-verify`
-   (SNP, TDX, Nitro) forward to follow v0.1 directly, instead of leaving all
-   verification to milestone 6? Proposal: yes.
+1. **Two axes for compute levels (5.9).** Confidentiality (where secrets
+   were held) and integrity (of the result presented) are written up as
+   separate axes sharing one ladder. Proposed; to be confirmed.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA
