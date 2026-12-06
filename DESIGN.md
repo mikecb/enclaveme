@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 15** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 17** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -39,6 +39,8 @@ Goals
 - A small trait surface that is honest about what each backend can and cannot
   do. Capabilities and the protection mode of every key are queryable.
 - PQC by default; classical P-256 only as an explicit, named fallback.
+- An application can ask for a security level for a computation and get back
+  an attestation that the place it ran was at least that good (5.9).
 - Backends are separate crates behind `cfg`/features, so a macOS build never
   pulls in TPM or SEV dependencies.
 - Pure Rust wherever possible: no C libraries in the default dependency tree.
@@ -57,8 +59,8 @@ Non-goals
   hashes, curves). Those come from RustCrypto (6.5). MPC protocols are the
   exception: they are implemented in this project (7.6).
 - Writing a LibOS, kernel or firmware. Enclave packaging wraps existing tools.
-- Attestation *verification* in the main crates. It lands later as a separate
-  `enclaveme-verify` crate.
+- Attestation *verification* in the main crates. It lives in the separate
+  `enclaveme-verify` crate (timing: see 5.9, **OPEN**).
 
 ## 3. Prior art
 
@@ -274,10 +276,12 @@ let enclave = enclaveme::detect()?;            // best available, or NoEnclave
 
 let key = enclave.signing_key("release")?;     // ML-DSA-87; created if absent
 let sig = key.sign(b"message")?;
-let public = key.public_key();
+let public = key.public_key();                 // a VerifyingKey
+public.verify(b"message", &sig)?;
 println!("{:?}", key.protection());            // e.g. HardwareSealed
 
 let kem = enclave.kem_key("inbox")?;           // hybrid KEM by default
+let (ciphertext, sent) = kem.public_key().encapsulate()?;   // the sender's side
 let secret = kem.decapsulate(&ciphertext)?;
 
 let blob = enclave.seal(b"api token")?;        // bytes only this machine can open
@@ -288,9 +292,29 @@ if let Some(tee) = enclave.compute() {         // inside SNP / TDX / Nitro / SGX
 }
 ```
 
-Builders exist for the non-default cases (`.algorithm(..)`,
-`.require(Protection::HardwareNative)`, `.user_presence(true)`), but nothing
-requires them.
+Builders exist for the non-default cases, but nothing requires them:
+
+```rust
+let key = enclave
+    .build_signing_key("release")
+    .algorithm(SigAlgorithm::MlDsa65)
+    .require(Protection::HardwareSealed)
+    .user_presence(true)
+    .open()?;
+```
+
+- Opening a name without asking for an algorithm returns the key as it is,
+  so a later change of default never orphans an existing key. Asking for an
+  algorithm the existing key does not have is an error
+  (`AlgorithmMismatch`), never a silent replacement.
+- `enclaveme::Config` carries the settings `detect()` defaults: the
+  application id, a different store directory, or a caller-supplied store.
+- The software backend is behind the `software` cargo feature and is reached
+  only by name (`enclaveme::software()`), so a fallback is always visible in
+  the caller's code: `detect().or_else(|_| enclaveme::software())`.
+- Key names are 1 to 64 characters of `a-z 0-9 . _ -`, starting with a letter
+  or digit. Lower case only, so that two names never differ only by case
+  (they would be one file on macOS and Windows).
 
 ### 5.3 Traits
 
@@ -307,19 +331,21 @@ The plan doc proposes `KeyEnclave` and `ComputeEnclave: KeyEnclave`.
 
 ```rust
 /// Something that holds or wraps keys on behalf of the calling process.
-pub trait KeyEnclave {
+pub trait KeyEnclave: Send + Sync {
     fn capabilities(&self) -> KeyCapabilities;
-    fn generate(&self, alg: Algorithm, policy: &KeyPolicy) -> Result<KeyHandle>;
-    fn load(&self, id: &KeyId) -> Result<KeyHandle>;
-    fn delete(&self, id: &KeyId) -> Result<()>;
-    fn sign(&self, key: &KeyHandle, msg: &[u8]) -> Result<Signature>;
-    fn decapsulate(&self, key: &KeyHandle, ct: &[u8]) -> Result<SharedSecret>;
-    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<SealedBlob>;
-    fn unseal(&self, blob: &SealedBlob, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
+    /// How a new key of this algorithm would be protected; None if it cannot be held.
+    fn protection_for(&self, alg: Algorithm) -> Option<Protection>;
+    fn generate(&self, name: &KeyName, alg: Algorithm, policy: &KeyPolicy) -> Result<KeyInfo>;
+    fn load(&self, name: &KeyName) -> Result<KeyInfo>;
+    fn delete(&self, name: &KeyName) -> Result<()>;
+    fn sign(&self, name: &KeyName, msg: &[u8]) -> Result<Vec<u8>>;
+    fn decapsulate(&self, name: &KeyName, ct: &[u8]) -> Result<SharedSecret>;
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
+    fn unseal(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
 }
 
 /// A TEE this process is running inside.
-pub trait ComputeEnclave {
+pub trait ComputeEnclave: Send + Sync {
     fn kind(&self) -> TeeKind;
     /// Evidence binding caller data (e.g. a public key hash) to the measurement.
     fn attest(&self, report_data: &[u8]) -> Result<AttestationEvidence>;
@@ -431,16 +457,19 @@ unless they ask to.
 - Default location per OS: `$XDG_DATA_HOME/enclaveme` (Linux),
   `~/Library/Application Support/enclaveme` (macOS),
   `%LOCALAPPDATA%\enclaveme` (Windows), namespaced by an application id.
-- One file per key containing the sealed private key (or the hardware key
-  reference, for hardware-native keys), the public key, the algorithm and the
-  protection mode. Owner-only permissions, atomic replace on write.
+- One file per key (`key-<name>.bin`) containing the sealed private key (or
+  the hardware key reference, for hardware-native keys), the public key, the
+  algorithm and the protection mode. Owner-only permissions. A record is
+  created whole or not at all, and creating a name that exists fails, so two
+  processes that first use a name at the same moment end up with one key.
 - Where the platform has a better native home (macOS Keychain for Secure
   Enclave key references), the backend uses it behind the same interface.
 - Environments with no persistent disk (Nitro Enclaves) get an in-memory
   store by default; keys there are per-boot unless the caller plugs in a
   store.
-- A `KeyStore` trait allows replacing all of this (database, object storage);
-  it is the escape hatch, not the normal path.
+- A `KeyStore` trait (`get`, `create`, `delete`, `list`) allows replacing all
+  of this (database, object storage); it is the escape hatch, not the normal
+  path.
 
 ### 5.8 Key agent: a compute enclave as key hardware
 
@@ -585,6 +614,111 @@ a bare-metal host purely as a key agent is possible but not proposed.
 its first application: Nitro first, then SGX. Cloud key release follows as
 its own milestone (section 13).
 
+### 5.9 Attested computation: asking for a security level
+
+Requirement: **an application can call for a security level for some
+computation, and receive an attestation that the place where it was computed
+was at least as good as that level.** Section 6.3 does this for keys
+(`require(Protection::..)`); this section does it for computation.
+
+**The ladder (OPEN: the levels and their order need confirming).** A
+`ComputeLevel` says how well the place that ran the code is isolated, and
+who vouches for that:
+
+| Level | Isolated from | Who signs the evidence | Platforms |
+|---|---|---|---|
+| **HardwareIsolated** | The host OS, the hypervisor and the machine's operator: memory is encrypted and access-controlled by the CPU | The CPU maker's key chain | SEV-SNP, TDX, SGX |
+| **OperatorIsolated** | Everything else on the machine, but not the operator's own hypervisor | The operator's hypervisor | Nitro Enclaves (AWS), VBS enclaves (Windows hypervisor) |
+| **Unprotected** | Nothing | Nobody; there is nothing to prove | An ordinary process |
+
+Rules that go with it:
+
+- **Weakest link.** A computation's level is the lowest level of anything
+  it touched. A confidential VM using a GPU that is not attested, or not in
+  confidential mode, is not HardwareIsolated (4.2).
+- **Debug is Unprotected.** An enclave or VM launched with debugging enabled
+  counts as Unprotected, whatever the hardware.
+- **Stale firmware is the verifier's call.** Evidence showing out-of-date or
+  revoked platform firmware fails verification by default; a policy may
+  accept it explicitly.
+- **The level says where, not what.** It describes the place. *What code
+  ran* is the measurement in the same evidence, checked against reference
+  values (signer-bound by default, exact measurement optional, as for the
+  key agent in 5.8). An attestation always carries both.
+- The virtual enclave (section 7) is not a place for general computation and
+  has no compute level; its protection of keys is reported through 6.3.
+
+**What an attestation of a computation contains.**
+
+```rust
+pub struct Attestation {
+    pub evidence: AttestationEvidence,   // 5.6: hardware report + collateral, device evidence
+    pub label: Vec<u8>,                  // which computation, chosen by the application
+    pub input_digest: [u8; 64],          // SHA-512
+    pub output_digest: [u8; 64],
+    pub nonce: Vec<u8>,                  // from whoever will check it, for freshness
+}
+```
+
+The hardware report's caller-data field (64 bytes on SNP and TDX) is set to
+`SHA-512("enclaveme/v1/computation" || label || input_digest ||
+output_digest || nonce)`, each field length-prefixed. So the evidence says:
+*code with this measurement, in a place of this kind, vouches that this
+output came from this label and input, after this nonce was issued.*
+
+**The level is derived, never claimed.** The side that ran the computation
+cannot be trusted to state its own level. There is deliberately no level
+field in `Attestation`. The checking side computes it from the evidence:
+
+```rust
+// enclaveme-verify
+let verified = enclaveme_verify::verify(&attestation, &policy)?;   // fails below policy.min_level
+verified.level();          // from the signature chain and flags in the evidence
+verified.measurement();
+verified.matches(label, &input, &output)?;
+```
+
+`Policy` carries the minimum level, the accepted measurements or signers,
+and the expected nonce.
+
+**Asking for a level.** Two situations, one result type:
+
+```rust
+// (a) The application is already running inside the TEE (confidential VM,
+//     Nitro enclave, Gramine). The computation runs in place.
+let attested = enclave
+    .at_least(ComputeLevel::HardwareIsolated)?      // fails fast: LevelUnavailable
+    .nonce(&challenge)
+    .run(b"resize/v1", &input, |input| resize(input))?;
+
+attested.output;        // what the closure returned
+attested.attestation;   // send this to whoever needs convincing
+
+// (b) The application is outside. The SDK (5.4) finds or launches an
+//     enclave of at least that level, sends the input, and returns the same
+//     type. The host checks the attestation before returning the output.
+let attested = host
+    .at_least(ComputeLevel::OperatorIsolated)?
+    .call(b"resize/v1", &input)?;
+```
+
+- `at_least` fails with `LevelUnavailable { required, available }` before
+  anything runs, the same shape as `ProtectionUnavailable` for keys. The
+  local check uses what `detect()` found; it is a convenience, not the
+  proof.
+- Asking for `Unprotected` (or not asking) always succeeds and returns an
+  attestation with no hardware evidence, so application code has one path
+  on a laptop and in production; the level tells the two apart.
+- In (a) the proof is only as good as the check done by whoever receives the
+  attestation. In (b) the host is that checker.
+
+**Schedule (OPEN).** Form (a) needs only the guest crates, so it can ship in
+v0.1 with `enclaveme-cvm` and `enclaveme-nitro`. Form (b) needs the SDK
+milestone. But the requirement is not met until someone can *check* a level,
+and `enclaveme-verify` is currently milestone 6. Proposal: bring forward a
+minimal verifier (signature chains and level derivation for SNP, TDX and
+Nitro; no GPU, no attested channels) to follow v0.1 directly.
+
 ## 6. Cryptography
 
 ### 6.1 Defaults
@@ -609,13 +743,27 @@ preferred to any hybrid there (6.4). X25519 + ML-KEM-768 remains available
 for interoperability, never as a default.
 
 Decision: **combiners follow published constructions; none is designed
-here.** X25519 + ML-KEM-768 is X-Wing (an IETF individual draft, revision 11
-as of September 2026; the RustCrypto `x-wing` crate tracks an earlier
-revision, so the version must be pinned and checked). P-256 + ML-KEM-768
-and P-384 + ML-KEM-1024 follow the `MLKEM768-P256` and `MLKEM1024-P384`
-definitions in the IETF HPKE post-quantum draft (a working-group document,
-not yet an RFC). All are drafts and can still change; ciphertexts carry a
-construction/version tag so a later revision is not a silent break.
+here.** All three hybrids are the instances defined in the CFRG draft
+*Concrete Hybrid PQ/T KEMs* (`draft-irtf-cfrg-concrete-hybrid-kems-04`, July
+2026): `MLKEM1024-P384`, `MLKEM768-P256` and `MLKEM768-X25519`. They share
+one construction, the "CG" framework of `draft-irtf-cfrg-hybrid-kems-12`:
+SHAKE256 expands a 32-byte seed into both private keys, and the shared
+secret is SHA3-256 over the two component secrets, the elliptic-curve
+ciphertext and public key, and a per-instance label. `MLKEM768-X25519` is
+byte-for-byte X-Wing, and the IETF HPKE post-quantum draft uses the same
+three definitions.
+
+Because they share a construction they share an implementation
+(`enclaveme-core`, on the RustCrypto `ml-kem`, `p256`, `p384`, `sha3` and
+`shake` crates plus `x25519-dalek`), and it is checked against all thirty
+test vectors in the draft. The RustCrypto `x-wing` crate is not used: it
+would be a second implementation of one of the three.
+
+All of these are drafts and can still change. Public keys and ciphertexts
+are exactly the drafts' bytes, so they interoperate with other
+implementations of the same revision. A stored key's algorithm id names the
+construction; if a later revision changes the bytes it gets a new id, so the
+change is never a silent break.
 
 ### 6.2 Algorithm types
 
@@ -629,7 +777,7 @@ Here they are separate, so `sign()` cannot be called with a KEM algorithm.
 
 ### 6.3 Key protection modes
 
-Every key reports one of these through `KeyHandle::protection()`:
+Every key reports one of these through `protection()`:
 
 | Mode | Private key lives | Available on |
 |---|---|---|
@@ -962,8 +1110,11 @@ nothing in the `Scheme` trait depends on it.
 ## 8. Sealed blob format
 
 - `SealedBlob` is a versioned, self-describing envelope:
-  `magic | version | backend | kek-id | aead | nonce | ciphertext | tag`, with
-  caller AAD bound in.
+  `magic | version | backend | aead | kek-id | salt | ciphertext | tag`, with
+  the header and the caller's AAD bound in.
+- The first AEAD suite is AES-256-GCM under a per-blob key: HKDF-SHA-512 of
+  the KEK and a fresh 32-byte random salt. Each key encrypts one blob, so the
+  nonce is fixed and there is no limit on how many blobs one KEK may seal.
 - Per-backend KEK: TPM storage-key-wrapped secret, optionally bound to PCR
   policy; SNP derived key; on Apple and Windows whichever hardware path is
   symmetric or PQ (see below); for the virtual enclave, a key released by
@@ -1025,8 +1176,12 @@ after a break, like all other attestation (10.1).
 
 One `enclaveme_core::Error`, `#[non_exhaustive]`, with variants callers can
 act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
-`AuthRequired`, `KeyNotFound`, `QuorumUnavailable { have, need }`,
-`ToolMissing { tool, hint }`, `Backend { source }`. No backend error types
+`AuthRequired`, `KeyNotFound`, `KeyExists`, `AlgorithmMismatch { existing }`,
+`ProtectionUnavailable { required, available }`,
+`LevelUnavailable { required, available }` (5.9), `InvalidName`,
+`InvalidInput`, `VerificationFailed`, `UnsealFailed`,
+`QuorumUnavailable { have, need }`, `ToolMissing { tool, hint }`, `Store`,
+`Backend { source }`. No backend error types
 leak into the public API.
 
 ## 10. Threat model (to be expanded)
@@ -1156,6 +1311,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    opt-in software backend; `enclaveme-tpm` (pure Rust; keys, sealing, PQC
    native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
    `enclaveme-nitro` guest side.
+   *Done so far:* `enclaveme-core`, the facade, the key store and the
+   software backend, with ML-DSA-87/65, ML-KEM-1024/768 and the three hybrid
+   KEMs. *Still to do:* the three hardware crates.
 2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -1221,7 +1379,15 @@ PQ Threshold mode.
 
 ## 15. Open questions
 
-None at present.
+1. **Compute levels (5.9).** Are three levels right, and is the order right:
+   CPU-enforced isolation (SNP, TDX, SGX) above operator-enforced isolation
+   (Nitro, VBS) above an ordinary process? Proposal: yes.
+2. **Downgrade rules (5.9).** Debug-enabled counts as Unprotected; stale
+   firmware fails verification unless a policy accepts it; a computation is
+   as weak as the weakest thing it touched. Proposal: yes to all three.
+3. **When a level can be checked (5.9).** Bring a minimal `enclaveme-verify`
+   (SNP, TDX, Nitro) forward to follow v0.1 directly, instead of leaving all
+   verification to milestone 6? Proposal: yes.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA

@@ -1,4 +1,81 @@
-//! Detect and use whatever hardware enclave or TEE is available, with post-quantum defaults.
+//! Detect and use whatever hardware enclave or TEE is available, with
+//! post-quantum defaults.
 //!
-//! Placeholder release: no functionality yet. See
-//! <https://github.com/mikecb/enclaveme> for the design.
+//! **EXPERIMENT. This project is an experiment. It has not been audited or
+//! reviewed. Do not use it to protect anything that matters.**
+//!
+//! Keys are addressed by name, created on first use, and stored by the
+//! library:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let enclave = enclaveme::detect()?; // best available, or Error::NoEnclave
+//!
+//! let key = enclave.signing_key("release")?; // ML-DSA-87; created if absent
+//! let signature = key.sign(b"message")?;
+//! key.public_key().verify(b"message", &signature)?;
+//! println!("{:?}", key.protection()); // how the private key is protected
+//!
+//! let inbox = enclave.kem_key("inbox")?; // P-384 + ML-KEM-1024 hybrid
+//! let (ciphertext, sent) = inbox.public_key().encapsulate()?;
+//! let received = inbox.decapsulate(&ciphertext)?;
+//! assert_eq!(sent.as_bytes(), received.as_bytes());
+//!
+//! let blob = enclave.seal(b"api token")?; // only this enclave can open it
+//! let plain = enclave.unseal(&blob)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Status
+//!
+//! No hardware backend is implemented yet, so [`detect`] always returns
+//! [`Error::NoEnclave`]. The only working backend is the software one, behind
+//! the `software` cargo feature: it has no hardware protection and reports
+//! [`Protection::Software`] on every key. It is never chosen automatically;
+//! code that wants it as a fallback says so:
+//!
+//! ```ignore
+//! let enclave = enclaveme::detect().or_else(|_| enclaveme::software())?;
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod config;
+mod enclave;
+mod keys;
+#[cfg(feature = "software")]
+mod software;
+mod store;
+
+pub use enclaveme_core::{
+    Algorithm, AttestationEvidence, ComputeEnclave, Error, EvidenceKind, KemAlgorithm,
+    KeyCapabilities, KeyEnclave, KeyInfo, KeyName, KeyPolicy, KeyStore, Protection, Provider,
+    Result, SharedSecret, SigAlgorithm, TeeKind,
+};
+pub use zeroize::Zeroizing;
+
+pub use config::Config;
+pub use enclave::{Enclave, KemKeyBuilder, SigningKeyBuilder};
+pub use keys::{EncapsulationKey, KemKey, SigningKey, VerifyingKey};
+#[cfg(feature = "software")]
+pub use software::SoftwareEnclave;
+pub use store::{FileStore, MemoryStore};
+
+/// Finds the best enclave available to this process.
+///
+/// Fails with [`Error::NoEnclave`] if there is none. It never falls back to
+/// software. Shorthand for [`Config::new().detect()`](Config::detect).
+pub fn detect() -> Result<Enclave> {
+    Config::new().detect()
+}
+
+/// An enclave in name only: keys held by ordinary software, stored
+/// unencrypted in the key store, reported as [`Protection::Software`].
+///
+/// Shorthand for [`Config::new().software()`](Config::software).
+#[cfg(feature = "software")]
+pub fn software() -> Result<Enclave> {
+    Config::new().software()
+}
