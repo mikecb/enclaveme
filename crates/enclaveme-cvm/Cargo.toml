@@ -1,6 +1,6 @@
 [package]
 name = "enclaveme-cvm"
-description = "AMD SEV-SNP and Intel TDX confidential VM backend for EnclaveMe (placeholder; under development)"
+description = "AMD SEV-SNP and Intel TDX confidential VM backend for EnclaveMe (experimental)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,10 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+
+[dependencies]
+enclaveme-core = { workspace = true }
+zeroize = { version = "1.9.2", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

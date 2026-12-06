@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 19** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 21** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -62,6 +62,76 @@ Non-goals
 - Writing a LibOS, kernel or firmware. Enclave packaging wraps existing tools.
 - Attestation *verification* in the main crates. It lives in the separate
   `enclaveme-verify` crate, whose first part follows v0.1 directly (5.9).
+
+### 2.1 Target use cases
+
+[USE_CASES.md](USE_CASES.md) describes nine applications the library is
+meant to make possible. They are applications built *on* EnclaveMe, not
+things it becomes: the non-goals above still hold (it is not itself a KMS, a
+custody service or an identity provider).
+
+All nine have the same core: **a secret is split across parties, and a party
+uses or releases its share only to an enclave that proves, by attestation,
+that it is running the agreed code, and only when that code's policy
+approves the request.** What each needs from the library:
+
+| Use case | Needs | Where in this design |
+|---|---|---|
+| 1. Policy-gated decryption | Shares released to an attested enclave; policy checks signed tokens and warrants | 7.2 SharedAtRest with attested combiner; 7.3 secret release; **policy hook: gap** |
+| 2. KYC-backed identity | Enclave-held keys; blind signatures, OPRF, unlinkable presentations, revocation | Keys: 5.2. **The identity protocols: gap** |
+| 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare. **Chain signature schemes, share roles, rollback-proof state: gaps** |
+| 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare. **Rollback-proof state: gap** |
+| 5. Confidential AI inference | Key release to an attested CPU and GPU; encrypting to an attested enclave's key | 4.2, 7.3 secret release. **Encrypt-to-enclave: planned late (attested channels)** |
+| 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release. **Rollback-proof state: gap** |
+| 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.4 backup. **Chain signature schemes, policy hook, agreed state across parties: gaps** |
+| 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest. **Policy hook: gap** |
+| 9. Heterogeneous-TEE KMS | Threshold root keys across TDX, SEV-SNP and Nitro; refresh; verifying every vendor's evidence | 7.3 *t*-of-*n* across TEEs, 7.4 refresh, `enclaveme-verify` |
+
+What follows from this (all **OPEN**, section 15):
+
+- **Ordering.** Every use case needs evidence to be *verified*
+  (`enclaveme-verify`) and a split secret (`enclaveme-mpc`); none is served
+  by the single-machine key API alone. The plan has the virtual enclave
+  last. Proposed: bring forward its simplest part, **attested secret
+  release** (7.3: parties hold shares of a secret and release them to an
+  enclave whose evidence matches), to follow the minimal verifier. It needs
+  secret sharing, the party channel (7.5) and verification, and none of the
+  threshold-signing or research work. It serves use cases 1, 4, 5, 6, 8 and
+  9 directly.
+- **Policy hook.** A party must be able to run the application's own check
+  before taking part: who is asking (their evidence), for what (a label and
+  request the application defines), with what authorisation (tokens,
+  warrants, approvals). The library carries the request and binds it to the
+  session; the application decides. Proposed as part of `Party` (7.4).
+- **Share roles.** "This share may reshare but never sign" (use case 3)
+  cannot be a property of the share itself: any *t* shares can do anything.
+  It is enforced by the *other* parties' policy refusing to take part,
+  inside enclaves whose code is attested. Proposed: a role per party in the
+  group configuration, enforced through the policy hook.
+- **State that cannot be rolled back.** Attempt counters, spend totals,
+  privacy budgets and time delays are worthless if the host can restore an
+  old disk image. SNP, TDX and Nitro offer no monotonic counter; a TPM does.
+  Proposed: a small versioned-state facility kept by a quorum of parties,
+  each refusing anything older than it has seen, with a TPM counter where
+  one exists. Not designed yet.
+- **Signature schemes blockchains accept.** Use cases 3 and 7 need
+  signatures a chain verifies: Ed25519, Schnorr over secp256k1, or ECDSA
+  over secp256k1. The first two are available from the `frost-*` crates
+  already chosen (7.6). ECDSA needs DKLs23 or CGGMP24, which this design
+  rules out for now (7.2). All are classical-only, so they would be named,
+  explicit choices like P-256 is today. To decide: which chains matter.
+- **Encrypting to an attested enclave.** Use case 5 has users encrypt to an
+  enclave's key after checking its evidence. That is attested computation
+  (5.9) applied to a KEM public key, and is small. Proposed: bring it
+  forward to ship with the minimal verifier instead of waiting for attested
+  channels.
+- **Identity protocols** (use case 2): blind signatures, OPRFs, anonymous
+  credentials, accumulators. Each is its own protocol family, and none has
+  a deployable post-quantum form. Proposed: out of scope until the rest
+  exists; an application can already hold the issuer's and user's keys in
+  enclaves and run these protocols itself.
+- **Left to the application:** transparency logs, passkey and KYC checks,
+  alerts, the policies themselves.
 
 ## 3. Prior art
 
@@ -422,6 +492,18 @@ to software.
 2. Key enclave: TPM device, Secure Enclave availability, CNG platform
    provider.
 
+*Implemented so far (Linux):* a confidential VM is recognised by its guest
+device (`/dev/sev-guest`, `/dev/tdx_guest`); otherwise the TPM is tried.
+Azure markers, Nitro and `detect_all()` are not built yet.
+
+**Keys inside a confidential VM (OPEN, section 15).** There, `detect()`
+holds keys in the VM's memory (TeeMemory) and does not store them, so they
+last as long as the process. The VM's TPM is deliberately not used: on most
+clouds it is run by the host, which would then see every seed, lowering the
+keys below the protection the VM itself gives. Persistent keys there need a
+root the host cannot see: SNP's measurement-bound derived key, or key
+release against attestation (2.1).
+
 A process can have both (a confidential VM with a vTPM); the returned
 `Enclave` holds `compute: Option<_>` and a key provider, and
 `enclaveme::detect_all()` exposes everything found for callers who want to
@@ -681,7 +763,7 @@ Rules that go with it (decisions):
 
 ```rust
 pub struct Attestation {
-    pub evidence: AttestationEvidence,   // 5.6: hardware report + collateral, device evidence
+    pub evidence: Option<AttestationEvidence>, // 5.6: hardware report + collateral; None from an ordinary process
     pub label: Vec<u8>,                  // which computation, chosen by the application
     pub input_digest: [u8; 64],          // SHA-512
     pub output_digest: [u8; 64],
@@ -691,7 +773,8 @@ pub struct Attestation {
 
 The hardware report's caller-data field (64 bytes on SNP and TDX) is set to
 `SHA-512("enclaveme/v1/computation" || label || input_digest ||
-output_digest || nonce)`, each field length-prefixed. So the evidence says:
+output_digest || nonce)`, each field prefixed with its length as 8 bytes,
+big-endian. So the evidence says:
 *code with this measurement, in a place of this kind, vouches that this
 output came from this label and input, after this nonce was issued.*
 
@@ -744,6 +827,11 @@ let attested = host
   on a laptop and in production; the level tells the two apart.
 - In (a) the proof is only as good as the check done by whoever receives the
   attestation. In (b) the host is that checker.
+
+*Implemented:* form (a) in the facade (`at_least`, `confidentiality`,
+`integrity`, `nonce`, `run`), `Attestation` with a byte encoding for
+sending, and SEV-SNP and TDX evidence through `enclaveme-cvm`. *Not yet:*
+Nitro evidence, the verifier, form (b).
 
 **Schedule (decision).** Form (a) needs only the guest crates, so it ships
 in v0.1 with `enclaveme-cvm` and `enclaveme-nitro`. Form (b) needs the SDK
@@ -1354,9 +1442,11 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    `enclaveme-nitro` guest side.
    *Done so far:* `enclaveme-core`, the facade, the key store and the
    software backend, with ML-DSA-87/65, ML-KEM-1024/768 and the three hybrid
-   KEMs; `enclaveme-tpm` on Linux (8.1), which `detect()` finds.
-   *Still to do:* `enclaveme-cvm` and `enclaveme-nitro`, with attested
-   computation (5.9).
+   KEMs; `enclaveme-tpm` on Linux (8.1); attested computation in place
+   (5.9) and `enclaveme-cvm` evidence for SNP and TDX through the kernel's
+   report interface, not yet run on real hardware. `detect()` finds both.
+   *Still to do:* SNP derived keys, Azure SNP through the vTPM, and
+   `enclaveme-nitro`.
 2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
    level derivation (5.9) for SNP, TDX and Nitro evidence.
 3. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
@@ -1432,6 +1522,23 @@ PQ Threshold mode.
 1. **Two axes for compute levels (5.9).** Confidentiality (where secrets
    were held) and integrity (of the result presented) are written up as
    separate axes sharing one ladder. Proposed; to be confirmed.
+2. **Bring attested secret release forward (2.1).** Build the secret-release
+   part of the virtual enclave right after the minimal verifier, ahead of
+   the Apple, Windows and mobile backends? Proposed: yes.
+3. **Policy hook and share roles (2.1).** Parties run an application check
+   before taking part; roles such as "reshare only" are enforced by the
+   other parties' policy. Proposed: yes.
+4. **Rollback-proof state (2.1).** Quorum-kept versioned state, with TPM
+   counters where available. Needs design.
+5. **Chain signature schemes (2.1).** Which of Ed25519, secp256k1 Schnorr
+   and secp256k1 ECDSA are needed, and whether threshold ECDSA is worth
+   building or depending on.
+6. **Encrypting to an attested enclave (2.1).** Ship with the minimal
+   verifier? Proposed: yes.
+7. **Identity protocols (2.1).** Out of scope for now? Proposed: yes.
+8. **Keys inside a confidential VM (5.5).** Held in VM memory and not
+   stored, rather than derived through the VM's TPM, until a root the host
+   cannot see is available. Proposed: yes.
 
 Items still to be confirmed during implementation are marked where they
 occur (platform details for Android, TPM and NVIDIA; the threshold ML-DSA

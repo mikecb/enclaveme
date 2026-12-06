@@ -180,6 +180,10 @@ impl KeyStore for MemoryStore {
     fn list(&self) -> Result<Vec<KeyName>> {
         Ok(self.records().keys().cloned().collect())
     }
+
+    fn persistent(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -26,4 +26,10 @@ pub trait KeyStore: Send + Sync {
 
     /// Names of all records, including the library's own.
     fn list(&self) -> Result<Vec<KeyName>>;
+
+    /// Whether records outlive this process. Keys kept in a store that
+    /// forgets are reported as not persistent.
+    fn persistent(&self) -> bool {
+        true
+    }
 }

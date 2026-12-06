@@ -17,7 +17,8 @@ let blob = enclave.seal(b"api token")?;        // only this enclave can open it
 
 ## Status
 
-Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
+Early development towards v0.1. See [USE_CASES.md](USE_CASES.md) for what it is
+meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 
 | Piece | State |
 | --- | --- |
@@ -26,10 +27,21 @@ Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
 | ML-DSA-87/65, ML-KEM-1024/768 | working |
 | Hybrid KEMs: ML-KEM-1024 + P-384 (default), ML-KEM-768 + P-256, ML-KEM-768 + X25519 | working |
 | TPM 2.0 on Linux | working, tested against a software TPM only |
-| TPM 2.0 on Windows, SEV-SNP / TDX guests, Nitro Enclaves | not started |
+| Asking for a security level and getting an attestation back | working; no verifier yet |
+| SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
+| SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
 | Everything after v0.1 | not started |
 
-`detect()` finds a TPM 2.0 on Linux and returns `NoEnclave` everywhere else.
+On Linux, `detect()` finds a confidential VM (SEV-SNP or TDX) or a TPM 2.0. It
+returns `NoEnclave` everywhere else.
+
+```rust
+let attested = enclave
+    .at_least(Level::Hardware)?                // fails here if this is not such a place
+    .nonce(&challenge)                         // from whoever will check the result
+    .run(b"resize/v1", &input, resize)?;
+attested.attestation.to_bytes();               // send to whoever needs convincing
+```
 The crates on crates.io are placeholders that reserve the names.
 
 ## Development
