@@ -288,8 +288,18 @@ What the papers prove, and what they leave:
   property a random oracle has, and which SHA-512 is assumed to have) and
   hiding against a quantum attacker, with a random value of λ bits and an
   output of 2λ bits; the 32-byte salt and 64-byte commitment here are that
-  shape for λ = 256. It rests on two lemmas from a further paper that has
-  not been read.
+  shape for λ = 256.
+- That proof takes its method from Beullens, Disson, Pedersen and
+  Vercauteren, *CSI-RAShi: Distributed Key Generation for CSIDH* (PQCrypto
+  2021, ePrint 2020/1323), appendix A, which has also been read. The
+  method is to show three things about the underlying three-move protocol
+  and then apply a general theorem about deriving challenges by hashing
+  (Don, Fehr, Majenz and Schaffner, CRYPTO 2019): the challenge space is
+  large; two accepting answers to different challenges give either the
+  polynomial or a collision; and, because the commitment is collapsing and
+  enough evaluations fix a polynomial, an accepting answer is in effect
+  unique. Hiding is argued separately, from a result of Unruh (Asiacrypt
+  2017). Those general results are used as cited and have not been read.
 - Its soundness statement is for any set of more than (its) *t* parties
   whose checks pass, whatever *n* is. Honest majority enters only so that
   such a set of honest parties is sure to exist. That is the same split as
@@ -298,9 +308,13 @@ What the papers prove, and what they leave:
 
 So the gap that remains is narrow and specific: **nobody has written out
 the quantum random-oracle proof for the one-commitment form used here**; the
-Π paper asserts it follows from the two-commitment proof. That, the
-additions listed above, and the argument in 1.8 are in scope for the
-external review.
+Π paper asserts it follows from the two-commitment proof. Our reading is
+that it does: each of the three properties above holds for the
+one-commitment form by the same argument (the second is the Π paper's own
+uniqueness argument, and the third uses only that the commitment is
+collapsing and that *t* evaluations fix the response). That is an
+assessment, not a proof. It, the additions listed above, and the argument
+in 1.8 are in scope for the external review.
 
 `reference/sharing_v1.py` is a second implementation of this section,
 written from this text and independent of the Rust code. The test vector in

@@ -1800,5 +1800,6 @@ candidate's cost at ML-DSA-87; audit status of the FROST crates; the draft
 status of the hybrid KEM constructions; the cloud key-release services).
 For the secret sharing of 7.8, the proof of security against a quantum
 attacker exists for a close relative of the scheme (two commitments per
-party where ours has one) and is asserted, not written out, for ours (SPEC
-1.10); this is for the external review.
+party where ours has one) and is asserted, not written out, for ours. Having
+read the proofs it derives from, we expect it to carry over (SPEC 1.10);
+confirming that is for the external review.
