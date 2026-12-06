@@ -743,13 +743,27 @@ preferred to any hybrid there (6.4). X25519 + ML-KEM-768 remains available
 for interoperability, never as a default.
 
 Decision: **combiners follow published constructions; none is designed
-here.** X25519 + ML-KEM-768 is X-Wing (an IETF individual draft, revision 11
-as of September 2026; the RustCrypto `x-wing` crate tracks an earlier
-revision, so the version must be pinned and checked). P-256 + ML-KEM-768
-and P-384 + ML-KEM-1024 follow the `MLKEM768-P256` and `MLKEM1024-P384`
-definitions in the IETF HPKE post-quantum draft (a working-group document,
-not yet an RFC). All are drafts and can still change; ciphertexts carry a
-construction/version tag so a later revision is not a silent break.
+here.** All three hybrids are the instances defined in the CFRG draft
+*Concrete Hybrid PQ/T KEMs* (`draft-irtf-cfrg-concrete-hybrid-kems-04`, July
+2026): `MLKEM1024-P384`, `MLKEM768-P256` and `MLKEM768-X25519`. They share
+one construction, the "CG" framework of `draft-irtf-cfrg-hybrid-kems-12`:
+SHAKE256 expands a 32-byte seed into both private keys, and the shared
+secret is SHA3-256 over the two component secrets, the elliptic-curve
+ciphertext and public key, and a per-instance label. `MLKEM768-X25519` is
+byte-for-byte X-Wing, and the IETF HPKE post-quantum draft uses the same
+three definitions.
+
+Because they share a construction they share an implementation
+(`enclaveme-core`, on the RustCrypto `ml-kem`, `p256`, `p384`, `sha3` and
+`shake` crates plus `x25519-dalek`), and it is checked against all thirty
+test vectors in the draft. The RustCrypto `x-wing` crate is not used: it
+would be a second implementation of one of the three.
+
+All of these are drafts and can still change. Public keys and ciphertexts
+are exactly the drafts' bytes, so they interoperate with other
+implementations of the same revision. A stored key's algorithm id names the
+construction; if a later revision changes the bytes it gets a new id, so the
+change is never a silent break.
 
 ### 6.2 Algorithm types
 
@@ -1298,9 +1312,8 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
    `enclaveme-nitro` guest side.
    *Done so far:* `enclaveme-core`, the facade, the key store and the
-   software backend, with ML-DSA-87/65 and ML-KEM-1024/768. *Still to do:*
-   the hybrid KEMs (until then new KEM keys are ML-KEM-1024), then the three
-   hardware crates.
+   software backend, with ML-DSA-87/65, ML-KEM-1024/768 and the three hybrid
+   KEMs. *Still to do:* the three hardware crates.
 2. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 3. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin

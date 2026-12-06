@@ -12,7 +12,7 @@ let signature = key.sign(b"message")?;
 key.public_key().verify(b"message", &signature)?;
 println!("{:?}", key.protection());            // how the private key is protected
 
-let inbox = enclave.kem_key("inbox")?;         // ML-KEM-1024
+let inbox = enclave.kem_key("inbox")?;         // P-384 + ML-KEM-1024 hybrid
 let (ciphertext, sent) = inbox.public_key().encapsulate()?;
 let received = inbox.decapsulate(&ciphertext)?;
 

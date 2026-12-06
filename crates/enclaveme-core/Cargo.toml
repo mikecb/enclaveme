@@ -9,6 +9,8 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+# Test vectors are only read by this crate's own tests.
+exclude = ["src/testdata"]
 
 [features]
 default = ["soft"]
@@ -21,6 +23,11 @@ soft = [
     "dep:hkdf",
     "dep:getrandom",
     "dep:rand_core",
+    "dep:p256",
+    "dep:p384",
+    "dep:sha3",
+    "dep:shake",
+    "dep:x25519-dalek",
 ]
 
 [dependencies]
@@ -30,5 +37,10 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
 hkdf = { version = "0.13.0", optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
-ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"], optional = true }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"], optional = true }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh"], optional = true }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdh"], optional = true }
 rand_core = { version = "0.10", optional = true }
+sha3 = { version = "0.12.0", default-features = false, optional = true }
+shake = { version = "0.1.0", default-features = false, optional = true }
+x25519-dalek = { version = "3.0.0", default-features = false, optional = true }

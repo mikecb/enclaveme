@@ -24,7 +24,7 @@ Early development towards v0.1. See [DESIGN.md](DESIGN.md) for the whole plan.
 | Core types, simple API, key store | working |
 | Software backend (opt-in, no hardware protection) | working |
 | ML-DSA-87/65, ML-KEM-1024/768 | working |
-| Hybrid KEMs | not started |
+| Hybrid KEMs: ML-KEM-1024 + P-384 (default), ML-KEM-768 + P-256, ML-KEM-768 + X25519 | working |
 | TPM 2.0, SEV-SNP / TDX guests, Nitro Enclaves | not started |
 | Everything after v0.1 | not started |
 

@@ -47,7 +47,8 @@ impl Enclave {
     }
 
     /// The key-encapsulation key called `name`, created if it does not exist
-    /// yet. New keys are ML-KEM-1024.
+    /// yet. New keys are the hybrid of P-384 and ML-KEM-1024 where the
+    /// enclave can hold one, otherwise ML-KEM-1024.
     pub fn kem_key(&self, name: &str) -> Result<KemKey> {
         self.build_kem_key(name).open()
     }

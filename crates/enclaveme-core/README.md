@@ -4,7 +4,7 @@
 
 Core traits, algorithm and error types for EnclaveMe, the stored-key and
 sealed-blob formats, and (behind the default `soft` feature) pure-Rust
-ML-DSA, ML-KEM and sealing built on the RustCrypto crates.
+ML-DSA, ML-KEM, the hybrid KEMs and sealing built on the RustCrypto crates.
 
 Most users want the [`enclaveme`](https://crates.io/crates/enclaveme) crate
 instead; this one is for writing backends.

@@ -21,6 +21,8 @@ mod algorithm;
 pub mod blob;
 mod compute;
 mod error;
+#[cfg(feature = "soft")]
+mod hybrid;
 mod key;
 mod name;
 mod protection;

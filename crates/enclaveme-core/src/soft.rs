@@ -20,13 +20,13 @@ use getrandom::SysRng;
 use hkdf::Hkdf;
 use ml_dsa::signature::{Keypair as _, Verifier as _};
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, MlDsa87, MlDsaParams};
-use ml_kem::kem::{Decapsulate as _, Encapsulate as _, KeyExport as _};
+use ml_kem::kem::{Decapsulate as _, KeyExport as _};
 use ml_kem::{MlKem768, MlKem1024};
-use rand_core::UnwrapErr;
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
 use crate::blob::{self, Aead, SALT_LEN, SealedBlob};
+use crate::hybrid::{self, MlKem768P256, MlKem768X25519, MlKem1024P384};
 use crate::{Algorithm, Error, KemAlgorithm, Provider, Result, SharedSecret, SigAlgorithm};
 
 /// Length of a root seed.
@@ -46,14 +46,18 @@ impl fmt::Display for Failure {
 
 impl core::error::Error for Failure {}
 
-fn failure(what: &'static str) -> Error {
+pub(crate) fn failure(what: &'static str) -> Error {
     Error::Backend(Box::new(Failure(what)))
+}
+
+pub(crate) fn fill_random(out: &mut [u8]) -> Result<()> {
+    getrandom::fill(out).map_err(|_| failure("the system random source failed"))
 }
 
 /// Fills a fixed-size array from the operating system's random source.
 pub fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     let mut out = Zeroizing::new([0u8; N]);
-    getrandom::fill(out.as_mut_slice()).map_err(|_| failure("the system random source failed"))?;
+    fill_random(out.as_mut_slice())?;
     Ok(out)
 }
 
@@ -86,9 +90,6 @@ fn keygen_material<const N: usize>(
     out
 }
 
-const NOT_YET: Error = Error::Unsupported {
-    capability: "hybrid KEMs are not implemented yet",
-};
 const HARDWARE_ONLY: Error = Error::Unsupported {
     capability: "legacy P-256 keys exist only in hardware",
 };
@@ -129,55 +130,105 @@ fn mldsa_verify<P: MlDsaParams>(public_key: &[u8], message: &[u8], signature: &[
 
 // ---------------------------------------------------------------- ML-KEM --
 
+/// One ML-KEM parameter set, with the private key held as its 64-byte seed
+/// (`d || z` in FIPS 203).
+pub(crate) trait MlKem {
+    /// Length of an encapsulation key.
+    const NEK: usize;
+    /// Length of a ciphertext.
+    const NCT: usize;
+
+    /// The encapsulation key for a seed.
+    fn public(dz: &[u8; 64]) -> Vec<u8>;
+
+    /// `Encaps_internal`: encapsulates to `public_key` using the 32 uniformly
+    /// random bytes `m`.
+    fn encapsulate(public_key: &[u8], m: &[u8; 32]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)>;
+
+    /// Recovers the shared secret. Only the ciphertext's length can be wrong.
+    fn decapsulate(dz: &[u8; 64], ciphertext: &[u8]) -> Result<Zeroizing<[u8; 32]>>;
+}
+
 macro_rules! mlkem {
-    ($module:ident, $params:ty, $alg:expr) => {
-        mod $module {
-            use super::*;
+    ($params:ty, $nek:expr, $nct:expr) => {
+        impl MlKem for $params {
+            const NEK: usize = $nek;
+            const NCT: usize = $nct;
 
-            fn key(seed: &[u8; SEED_LEN]) -> ml_kem::DecapsulationKey<$params> {
-                let dz = keygen_material::<64>($alg.into(), seed);
+            fn public(dz: &[u8; 64]) -> Vec<u8> {
                 ml_kem::DecapsulationKey::<$params>::from_seed(ml_kem::Seed::from(*dz))
+                    .encapsulation_key()
+                    .to_bytes()
+                    .to_vec()
             }
 
-            pub(super) fn public(seed: &[u8; SEED_LEN]) -> Vec<u8> {
-                key(seed).encapsulation_key().to_bytes().to_vec()
-            }
-
-            pub(super) fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, SharedSecret)> {
+            fn encapsulate(
+                public_key: &[u8],
+                m: &[u8; 32],
+            ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
                 let encoded = public_key
                     .try_into()
                     .map_err(|_| Error::InvalidInput("public key length"))?;
                 let key = ml_kem::EncapsulationKey::<$params>::new(encoded)
                     .map_err(|_| Error::InvalidInput("public key"))?;
-                let (ciphertext, shared) = key.encapsulate_with_rng(&mut UnwrapErr(SysRng));
-                Ok((ciphertext.to_vec(), SharedSecret::new(shared.into())))
+                let (ciphertext, shared) = key.encapsulate_deterministic(&ml_kem::B32::from(*m));
+                Ok((ciphertext.to_vec(), Zeroizing::new(shared.into())))
             }
 
-            pub(super) fn decapsulate(
-                seed: &[u8; SEED_LEN],
-                ciphertext: &[u8],
-            ) -> Result<SharedSecret> {
-                let shared = key(seed)
-                    .decapsulate_slice(ciphertext)
-                    .map_err(|_| Error::InvalidInput("ciphertext length"))?;
-                Ok(SharedSecret::new(shared.into()))
+            fn decapsulate(dz: &[u8; 64], ciphertext: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+                let shared =
+                    ml_kem::DecapsulationKey::<$params>::from_seed(ml_kem::Seed::from(*dz))
+                        .decapsulate_slice(ciphertext)
+                        .map_err(|_| Error::InvalidInput("ciphertext length"))?;
+                Ok(Zeroizing::new(shared.into()))
             }
         }
     };
 }
 
-mlkem!(mlkem1024, MlKem1024, KemAlgorithm::MlKem1024);
-mlkem!(mlkem768, MlKem768, KemAlgorithm::MlKem768);
+mlkem!(MlKem768, 1184, 1088);
+mlkem!(MlKem1024, 1568, 1568);
+
+fn mlkem_public<P: MlKem>(alg: KemAlgorithm, seed: &[u8; SEED_LEN]) -> Vec<u8> {
+    P::public(&keygen_material::<64>(alg.into(), seed))
+}
+
+fn mlkem_encapsulate<P: MlKem>(public_key: &[u8]) -> Result<(Vec<u8>, SharedSecret)> {
+    let m = random::<32>()?;
+    let (ciphertext, shared) = P::encapsulate(public_key, &m)?;
+    Ok((ciphertext, SharedSecret::new(*shared)))
+}
+
+fn mlkem_decapsulate<P: MlKem>(
+    alg: KemAlgorithm,
+    seed: &[u8; SEED_LEN],
+    ciphertext: &[u8],
+) -> Result<SharedSecret> {
+    let shared = P::decapsulate(&keygen_material::<64>(alg.into(), seed), ciphertext)?;
+    Ok(SharedSecret::new(*shared))
+}
+
+/// A hybrid KEM's own 32-byte seed, which the drafts call its decapsulation
+/// key.
+fn hybrid_seed(alg: KemAlgorithm, seed: &[u8; SEED_LEN]) -> Zeroizing<[u8; 32]> {
+    keygen_material::<32>(alg.into(), seed)
+}
 
 // ------------------------------------------------------------ public API --
 
 /// Whether this module implements `algorithm`.
 pub fn supports(algorithm: Algorithm) -> bool {
-    matches!(
-        algorithm,
-        Algorithm::Sig(SigAlgorithm::MlDsa87 | SigAlgorithm::MlDsa65)
-            | Algorithm::Kem(KemAlgorithm::MlKem1024 | KemAlgorithm::MlKem768)
-    )
+    match algorithm {
+        Algorithm::Sig(SigAlgorithm::MlDsa87 | SigAlgorithm::MlDsa65) => true,
+        Algorithm::Sig(SigAlgorithm::LegacyP256HardwareOnly) => false,
+        Algorithm::Kem(
+            KemAlgorithm::MlKem1024
+            | KemAlgorithm::MlKem768
+            | KemAlgorithm::HybridP384MlKem1024
+            | KemAlgorithm::HybridP256MlKem768
+            | KemAlgorithm::HybridX25519MlKem768,
+        ) => true,
+    }
 }
 
 /// The encoded public key for `seed` under `algorithm`.
@@ -186,9 +237,17 @@ pub fn public_key(algorithm: Algorithm, seed: &[u8; SEED_LEN]) -> Result<Vec<u8>
         Algorithm::Sig(a @ SigAlgorithm::MlDsa87) => mldsa_public::<MlDsa87>(a, seed),
         Algorithm::Sig(a @ SigAlgorithm::MlDsa65) => mldsa_public::<MlDsa65>(a, seed),
         Algorithm::Sig(SigAlgorithm::LegacyP256HardwareOnly) => return Err(HARDWARE_ONLY),
-        Algorithm::Kem(KemAlgorithm::MlKem1024) => mlkem1024::public(seed),
-        Algorithm::Kem(KemAlgorithm::MlKem768) => mlkem768::public(seed),
-        Algorithm::Kem(_) => return Err(NOT_YET),
+        Algorithm::Kem(a @ KemAlgorithm::MlKem1024) => mlkem_public::<MlKem1024>(a, seed),
+        Algorithm::Kem(a @ KemAlgorithm::MlKem768) => mlkem_public::<MlKem768>(a, seed),
+        Algorithm::Kem(a @ KemAlgorithm::HybridP384MlKem1024) => {
+            hybrid::public_key::<MlKem1024P384>(&hybrid_seed(a, seed))?
+        }
+        Algorithm::Kem(a @ KemAlgorithm::HybridP256MlKem768) => {
+            hybrid::public_key::<MlKem768P256>(&hybrid_seed(a, seed))?
+        }
+        Algorithm::Kem(a @ KemAlgorithm::HybridX25519MlKem768) => {
+            hybrid::public_key::<MlKem768X25519>(&hybrid_seed(a, seed))?
+        }
     })
 }
 
@@ -221,25 +280,37 @@ pub fn verify(
 /// and the secret.
 pub fn encapsulate(algorithm: KemAlgorithm, public_key: &[u8]) -> Result<(Vec<u8>, SharedSecret)> {
     match algorithm {
-        KemAlgorithm::MlKem1024 => mlkem1024::encapsulate(public_key),
-        KemAlgorithm::MlKem768 => mlkem768::encapsulate(public_key),
-        _ => Err(NOT_YET),
+        KemAlgorithm::MlKem1024 => mlkem_encapsulate::<MlKem1024>(public_key),
+        KemAlgorithm::MlKem768 => mlkem_encapsulate::<MlKem768>(public_key),
+        KemAlgorithm::HybridP384MlKem1024 => hybrid::encapsulate::<MlKem1024P384>(public_key),
+        KemAlgorithm::HybridP256MlKem768 => hybrid::encapsulate::<MlKem768P256>(public_key),
+        KemAlgorithm::HybridX25519MlKem768 => hybrid::encapsulate::<MlKem768X25519>(public_key),
     }
 }
 
 /// Recovers the shared secret from `ciphertext` with the key for `seed`.
 ///
 /// As ML-KEM specifies, a ciphertext of the right length that was not made
-/// for this key does not fail: it yields an unrelated secret.
+/// for this key does not fail: it yields an unrelated secret. A hybrid
+/// ciphertext whose elliptic-curve part is not a point on the curve is
+/// rejected.
 pub fn decapsulate(
     algorithm: KemAlgorithm,
     seed: &[u8; SEED_LEN],
     ciphertext: &[u8],
 ) -> Result<SharedSecret> {
     match algorithm {
-        KemAlgorithm::MlKem1024 => mlkem1024::decapsulate(seed, ciphertext),
-        KemAlgorithm::MlKem768 => mlkem768::decapsulate(seed, ciphertext),
-        _ => Err(NOT_YET),
+        a @ KemAlgorithm::MlKem1024 => mlkem_decapsulate::<MlKem1024>(a, seed, ciphertext),
+        a @ KemAlgorithm::MlKem768 => mlkem_decapsulate::<MlKem768>(a, seed, ciphertext),
+        a @ KemAlgorithm::HybridP384MlKem1024 => {
+            hybrid::decapsulate::<MlKem1024P384>(&hybrid_seed(a, seed), ciphertext)
+        }
+        a @ KemAlgorithm::HybridP256MlKem768 => {
+            hybrid::decapsulate::<MlKem768P256>(&hybrid_seed(a, seed), ciphertext)
+        }
+        a @ KemAlgorithm::HybridX25519MlKem768 => {
+            hybrid::decapsulate::<MlKem768X25519>(&hybrid_seed(a, seed), ciphertext)
+        }
     }
 }
 
@@ -344,6 +415,9 @@ mod tests {
         assert_eq!(size(SigAlgorithm::MlDsa65.into()), 1952);
         assert_eq!(size(KemAlgorithm::MlKem1024.into()), 1568);
         assert_eq!(size(KemAlgorithm::MlKem768.into()), 1184);
+        assert_eq!(size(KemAlgorithm::HybridP384MlKem1024.into()), 1665);
+        assert_eq!(size(KemAlgorithm::HybridP256MlKem768.into()), 1249);
+        assert_eq!(size(KemAlgorithm::HybridX25519MlKem768.into()), 1216);
         assert_eq!(
             sign(SigAlgorithm::MlDsa87, &SEED_A, b"m").unwrap().len(),
             4627
@@ -383,6 +457,9 @@ mod tests {
         for (alg, ct_len) in [
             (KemAlgorithm::MlKem1024, 1568),
             (KemAlgorithm::MlKem768, 1088),
+            (KemAlgorithm::HybridP384MlKem1024, 1665),
+            (KemAlgorithm::HybridP256MlKem768, 1153),
+            (KemAlgorithm::HybridX25519MlKem768, 1120),
         ] {
             let public = public_key(alg.into(), &SEED_A).unwrap();
             let (ciphertext, sent) = encapsulate(alg, &public).unwrap();
@@ -405,19 +482,23 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_algorithms_say_so() {
-        for alg in [
-            KemAlgorithm::HybridP384MlKem1024,
-            KemAlgorithm::HybridP256MlKem768,
-            KemAlgorithm::HybridX25519MlKem768,
-        ] {
-            assert!(!supports(alg.into()));
-            assert!(matches!(
-                public_key(alg.into(), &SEED_A),
-                Err(Error::Unsupported { .. })
-            ));
+    fn two_encapsulations_differ() {
+        for alg in [KemAlgorithm::MlKem1024, KemAlgorithm::HybridP384MlKem1024] {
+            let public = public_key(alg.into(), &SEED_A).unwrap();
+            let (ct_one, ss_one) = encapsulate(alg, &public).unwrap();
+            let (ct_two, ss_two) = encapsulate(alg, &public).unwrap();
+            assert_ne!(ct_one, ct_two);
+            assert_ne!(ss_one.as_bytes(), ss_two.as_bytes());
         }
+    }
+
+    #[test]
+    fn hardware_only_algorithms_say_so() {
         assert!(!supports(SigAlgorithm::LegacyP256HardwareOnly.into()));
+        assert!(matches!(
+            public_key(SigAlgorithm::LegacyP256HardwareOnly.into(), &SEED_A),
+            Err(Error::Unsupported { .. })
+        ));
         assert!(sign(SigAlgorithm::LegacyP256HardwareOnly, &SEED_A, b"m").is_err());
     }
 

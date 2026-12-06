@@ -49,7 +49,7 @@ fn signing_key_is_created_on_first_use_and_reused() {
 fn kem_key_round_trip() {
     let enclave = in_memory();
     let key = enclave.kem_key("inbox").unwrap();
-    assert_eq!(key.algorithm(), KemAlgorithm::MlKem1024);
+    assert_eq!(key.algorithm(), KemAlgorithm::HybridP384MlKem1024);
     assert_eq!(key.protection(), Protection::Software);
 
     let public = key.public_key();
@@ -93,16 +93,32 @@ fn non_default_algorithms() {
         })
     ));
 
-    let kem = enclave
-        .build_kem_key("small-kem")
-        .algorithm(KemAlgorithm::MlKem768)
-        .open()
-        .unwrap();
-    let (ciphertext, sent) = kem.public_key().encapsulate().unwrap();
-    assert_eq!(
-        kem.decapsulate(&ciphertext).unwrap().as_bytes(),
-        sent.as_bytes()
-    );
+    for (name, algorithm) in [
+        ("kem-a", KemAlgorithm::MlKem1024),
+        ("kem-b", KemAlgorithm::MlKem768),
+        ("kem-c", KemAlgorithm::HybridP384MlKem1024),
+        ("kem-d", KemAlgorithm::HybridP256MlKem768),
+        ("kem-e", KemAlgorithm::HybridX25519MlKem768),
+    ] {
+        let kem = enclave
+            .build_kem_key(name)
+            .algorithm(algorithm)
+            .open()
+            .unwrap();
+        assert_eq!(kem.algorithm(), algorithm);
+        let (ciphertext, sent) = kem.public_key().encapsulate().unwrap();
+        assert_eq!(
+            kem.decapsulate(&ciphertext).unwrap().as_bytes(),
+            sent.as_bytes()
+        );
+        // A ciphertext for one algorithm is not one for another.
+        let other = enclave.kem_key("default").unwrap();
+        if other.algorithm() != algorithm {
+            let (foreign, _) = other.public_key().encapsulate().unwrap();
+            let outcome = kem.decapsulate(&foreign);
+            assert!(outcome.is_err() || outcome.unwrap().as_bytes() != sent.as_bytes());
+        }
+    }
 }
 
 #[test]
@@ -163,14 +179,7 @@ fn unavailable_things_are_errors() {
             .open(),
         Err(Error::Unsupported { .. })
     ));
-    assert!(matches!(
-        enclave
-            .build_kem_key("hybrid")
-            .algorithm(KemAlgorithm::HybridP384MlKem1024)
-            .open(),
-        Err(Error::Unsupported { .. })
-    ));
-    for name in ["touch", "legacy", "hybrid"] {
+    for name in ["touch", "legacy"] {
         assert!(matches!(enclave.delete_key(name), Err(Error::KeyNotFound)));
     }
 
@@ -307,6 +316,10 @@ fn reports_what_it_is() {
     );
     assert_eq!(
         enclave.protection_for(KemAlgorithm::HybridX25519MlKem768),
+        Some(Protection::Software)
+    );
+    assert_eq!(
+        enclave.protection_for(SigAlgorithm::LegacyP256HardwareOnly),
         None
     );
 }
