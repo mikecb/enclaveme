@@ -128,7 +128,7 @@ fn certificates(item: &[u8]) -> Vec<Cert> {
 /// offsets point at DER certificates further on in the same buffer.
 fn certificate_table(table: &[u8]) -> Vec<Cert> {
     let mut certs = Vec::new();
-    for entry in table.chunks_exact(24) {
+    for entry in table.as_chunks::<24>().0 {
         if entry[..16].iter().all(|&byte| byte == 0) {
             break;
         }
