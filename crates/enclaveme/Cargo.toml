@@ -27,6 +27,7 @@ enclaveme-cvm = { workspace = true }
 enclaveme-tpm = { workspace = true }
 
 [dev-dependencies]
+enclaveme-mpc = { workspace = true }
 enclaveme-verify = { workspace = true }
 tempfile = "3"
 

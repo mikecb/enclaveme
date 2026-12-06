@@ -4,7 +4,9 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there is one.
+implemented. So far there are two: splitting a secret into shares that can
+be checked (section 1), and a party releasing its share to an enclave that
+proves what it is (section 2).
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -308,3 +310,156 @@ Dealing id:
 0a1202198ef1de334330e54de714ac902ae9ce28e5b2ba35ff295df8abd24ef7
 beae4d7e3a73f387193080d9bd0861559ef0b028536558822389c332140e5c8a
 ```
+
+## 2. Releasing a share to an attested enclave, version 1
+
+### 2.1 What it does
+
+A **party** holds one share of a dealing (section 1). An **enclave** wants
+the secret. The party gives up its share only if the enclave shows, with
+evidence from its hardware, that it is the kind of place and is running the
+code that the party's policy accepts, and only if the application's own
+check approves the request. The share travels encrypted to a key that the
+same evidence vouches for, so only that enclave can read it.
+
+When the enclave has shares from *t* parties it combines them (1.5).
+
+The messages need no secure channel. They can cross any transport, and
+whoever carries them can read the request but cannot change it, cannot
+read the share, and cannot use what it saw to ask again.
+
+### 2.2 Notation
+
+- H, ‖ and labels are as in 1.2. Lengths written as "2 bytes" are
+  big-endian.
+- An **attestation** is `enclaveme-core`'s `Attestation`, in its own
+  encoding. An attestation **of a KEM key** is the one `enclaveme` makes
+  for a public key the enclave holds the private half of: its label is
+  `enclaveme/v1/kem-key`, its input the key's algorithm, its output the
+  public key, and it carries a nonce that the caller chooses. In a TEE it
+  carries the hardware's evidence over all four.
+- A **sealed blob** is `enclaveme-core`'s envelope: AES-256-GCM under a key
+  derived from a 32-byte key and a fresh salt with HKDF-SHA-512.
+- The KEMs are those of `enclaveme-core`, named by their 2-byte ids. All
+  are post-quantum or hybrid.
+
+### 2.3 The exchange
+
+**1. Challenge.** The enclave asks the party for a challenge. The party
+answers with 32 random bytes and remembers them.
+
+**2. Request.** The enclave decides on a `payload`: 0 to 65535 bytes that
+say, in the application's own terms, what is being asked and on what
+authority. It computes the **binding**
+
+binding = H("enclaveme/v1/release/request" ‖ challenge ‖ dealing id ‖ `payload`)
+
+and makes an attestation of a KEM key of its own with the binding as the
+nonce. The request is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| challenge | 32 |
+| dealing id (1.6) | 64 |
+| KEM algorithm id | 2 |
+| length of the public key | 2 |
+| public key | as given |
+| length of `payload` | 2 |
+| `payload` | as given |
+| attestation | the rest |
+
+**3. The party decides.** It refuses unless every one of these holds, in
+this order:
+
+1. The request is well formed and of this version.
+2. The challenge is one this party gave out, has not been named in a
+   request before, and is not too old. From here on it counts as used,
+   whatever happens next.
+3. The dealing id is the id of the dealing the party holds a share of.
+4. The attestation passes verification (`enclaveme-verify`) against the
+   party's policy, with the policy's nonce set to the binding that the
+   party computes for itself from the request's fields. The policy says how
+   well protected the enclave must be and which code measurements are
+   accepted.
+5. The verified attestation is of exactly the KEM key in the request.
+6. The application's check, if the party has one, approves. It is given
+   what the evidence showed and the `payload`.
+
+**4. Response.** The party encapsulates to the public key, giving a KEM
+ciphertext and a 32-byte shared secret, and seals its encoded share (1.6)
+into a sealed blob under the shared secret, with the binding as associated
+data. The response is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| length of the KEM ciphertext | 2 |
+| KEM ciphertext | as given |
+| sealed blob | the rest |
+
+**5. The enclave opens it.** It decapsulates, opens the blob with the
+binding it computed in step 2, reads the share, and checks it against the
+dealing (1.4). A share that fails is discarded.
+
+### 2.4 Rules for using it
+
+- **The enclave must have the right dealing from somewhere it trusts**:
+  built into its measured image, or given by whoever it already trusts. A
+  party's share is accepted because it passes the check against that
+  dealing, not because of who sent it. An enclave that is handed a false
+  dealing can be handed false shares to match, and would then hold a secret
+  its attacker chose.
+- **The party's policy must name the code it accepts** and a level above
+  none. A policy that accepts any measurement, or no evidence, releases the
+  share to anyone.
+- **A challenge is good for one request.** The party keeps a bounded number
+  of challenges for a bounded time, and forgets the oldest first.
+- **The `payload` is not secret.** It is authenticated, not encrypted. An
+  application with a secret to put in it encrypts that itself.
+
+### 2.5 Why it holds
+
+**Only the attested enclave can read the share.** The share is sealed under
+a secret encapsulated to a public key. The party verified evidence, signed
+by the hardware, that an enclave of an accepted measurement holds that key
+(step 3, checks 4 and 5). Reading the share needs the private key, which is
+in that enclave's memory.
+
+**What the party approved is what was asked.** The binding covers the
+challenge, the dealing and the payload, and the binding is the nonce inside
+the hardware's evidence. Someone carrying the request who changes the
+payload, the dealing id or the key changes what the evidence must say, and
+cannot make the hardware say it. So the application's check sees the
+payload the enclave's own code chose.
+
+**A request cannot be replayed.** The challenge is the party's, is fresh,
+and is accepted once. An old request names a challenge that is gone. The
+evidence was made after the party chose the challenge, so it describes an
+enclave that existed then.
+
+**A response cannot be moved to another request.** The blob's associated
+data is the binding, so it opens only for the request it answers.
+
+**A wrong share is caught.** The enclave checks every share against the
+dealing, so a party, or someone in between, that sends anything but the
+party's real share is found out, and the result of combining does not
+depend on which parties answered (1.8).
+
+### 2.6 What it does not give
+
+- **It is only as strong as attestation.** Today the hardware makers sign
+  evidence with classical signatures. An attacker with a quantum computer
+  who can forge a maker's signature can pose as an enclave *while the
+  attack runs*. Recording messages now and breaking them later gains
+  nothing, because the share is encrypted with a post-quantum KEM.
+- **It does not hide who asks for what.** Requests and their payloads are
+  readable in transit.
+- **It does not authenticate the party to the enclave**, because it does
+  not need to (2.4). An enclave that wants to know *which* parties
+  answered, for a record say, needs more than this.
+- **It does not deliver shares to parties in the first place**, collect
+  their acceptances (1.7), or carry messages. Those come with the party
+  channel (DESIGN.md, 7.5).
+- **It evaluates no policy beyond the evidence.** Everything about who may
+  ask for what is the application's check.

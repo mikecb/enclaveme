@@ -1399,6 +1399,37 @@ tell, the scheme Π_LA of Baghery's Π framework (IACR ePrint 2023/1669). The
 specification was written without access to the paper's full text and has
 not yet been compared with it line by line (section 15).
 
+### 7.9 Releasing a share to an attested enclave
+
+Specified in `crates/enclaveme-mpc/SPEC.md`, section 2, and built as
+`enclaveme_mpc::release`. In short:
+
+1. The enclave asks the party for a challenge.
+2. The enclave attests one of its KEM keys (5.9), with a nonce that is a
+   digest of the challenge, the dealing asked for and the request's
+   payload. The hardware's evidence therefore covers the whole request.
+3. The party checks the challenge is its own and unused, verifies the
+   evidence against its policy with `enclaveme-verify`, checks the key is
+   the attested one, and runs the application's check (the policy hook of
+   7.4) on what the evidence showed and the payload.
+4. The party encapsulates to the attested key and seals its share under
+   the result. Only that enclave can open it.
+5. The enclave checks the share against the dealing (7.8) and, with
+   enough of them, combines.
+
+This step turned out not to need the channel of 7.5. The request cannot be
+altered, because the evidence covers it. The share cannot be read, because
+it is encrypted to the attested key with a post-quantum KEM. And the party
+does not have to prove who it is, because its share either checks against
+the dealing or is thrown away. What the enclave does need is the right
+dealing, from somewhere it trusts, such as its own measured image. The
+channel is still needed for what comes next: getting shares to the parties
+in the first place, their acceptances, and everything in milestone 4.
+
+The request's payload is authenticated but readable in transit. Roles
+(2.1) are not built yet: with one operation, there is nothing for a role to
+distinguish, and the application's check already sees every request.
+
 ## 8. Sealed blob format
 
 - `SealedBlob` is a versioned, self-describing envelope:
@@ -1657,7 +1688,12 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    (7.5), parties that release a share only to an enclave whose evidence
    matches, the policy hook and party roles.
    *Done so far:* verifiable secret sharing (7.8), specified and checked
-   against a second, independent implementation.
+   against a second, independent implementation; a party releasing its
+   share to an attested enclave, with the application's check (7.9),
+   tested end to end but only with a process that has no hardware
+   evidence. *Still to do:* getting shares to the parties and collecting
+   their acceptances, the party channel and a party that serves requests
+   over it, and roles.
 4. **Virtual enclave, engineering track** — the rest of `enclaveme-mpc`
    Track A (7.6): SharedAtRest keys behind the `KeyEnclave` API with an
    attested combiner, refresh, reshare, backup, and rollback-proof state
