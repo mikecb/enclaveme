@@ -1,6 +1,6 @@
 [package]
 name = "enclaveme-core"
-description = "Core traits, algorithm and error types for EnclaveMe (placeholder; under development)"
+description = "Core traits, algorithm and error types for EnclaveMe (experimental)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,26 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+
+[features]
+default = ["soft"]
+# Software implementations of the supported algorithms (pure Rust, RustCrypto).
+# Backends that keep key material in memory while in use build on this.
+soft = [
+    "dep:ml-kem",
+    "dep:ml-dsa",
+    "dep:aes-gcm",
+    "dep:hkdf",
+    "dep:getrandom",
+    "dep:rand_core",
+]
+
+[dependencies]
+sha2 = { version = "0.11.3", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
+getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
+hkdf = { version = "0.13.0", optional = true }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"], optional = true }
+rand_core = { version = "0.10", optional = true }

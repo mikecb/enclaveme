@@ -1,4 +1,40 @@
 //! Core traits, algorithm and error types for EnclaveMe.
 //!
-//! Placeholder release: no functionality yet. See
-//! <https://github.com/mikecb/enclaveme> for the design.
+//! **EXPERIMENT.** This project is an experiment. It has not been audited or
+//! reviewed. Do not use it to protect anything that matters.
+//!
+//! This crate is `no_std` (with `alloc`). It defines what a key provider and a
+//! compute enclave are ([`KeyEnclave`], [`ComputeEnclave`]), the algorithms and
+//! protection modes they report, the sealed-blob and key-record formats, and,
+//! behind the default `soft` feature, pure-Rust implementations of the
+//! algorithms for backends that hold key material in memory.
+//!
+//! Most users want the `enclaveme` facade crate instead.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+mod algorithm;
+pub mod blob;
+mod compute;
+mod error;
+mod key;
+mod name;
+mod protection;
+pub mod record;
+#[cfg(feature = "soft")]
+pub mod soft;
+mod store;
+
+pub use algorithm::{Algorithm, KemAlgorithm, SigAlgorithm};
+pub use compute::{
+    AttestationEvidence, ComputeEnclave, Endorsements, EvidenceKind, ReferenceValues, TeeKind,
+};
+pub use error::{Error, Result};
+pub use key::{KeyCapabilities, KeyEnclave, KeyInfo, KeyPolicy, Provider, SharedSecret};
+pub use name::KeyName;
+pub use protection::Protection;
+pub use store::KeyStore;
