@@ -4,6 +4,29 @@
 
 Detect and use whatever hardware enclave or TEE is available, with post-quantum defaults.
 
-Part of [EnclaveMe](https://github.com/mikecb/enclaveme). This release is a
-placeholder that reserves the crate name; there is no functionality yet. See
-the project's DESIGN.md for what is planned.
+```rust
+let enclave = enclaveme::detect()?;            // best available, or Error::NoEnclave
+
+let key = enclave.signing_key("release")?;     // ML-DSA-87; created if absent
+let signature = key.sign(b"message")?;
+key.public_key().verify(b"message", &signature)?;
+println!("{:?}", key.protection());            // how the private key is protected
+
+let inbox = enclave.kem_key("inbox")?;         // ML-KEM-1024
+let (ciphertext, sent) = inbox.public_key().encapsulate()?;
+let received = inbox.decapsulate(&ciphertext)?;
+
+let blob = enclave.seal(b"api token")?;        // only this enclave can open it
+let plain = enclave.unseal(&blob)?;
+```
+
+No hardware backend exists yet, so `detect()` always returns `NoEnclave`. The
+`software` cargo feature adds a backend with no hardware protection, for
+development and tests. It is never chosen automatically:
+
+```rust
+let enclave = enclaveme::detect().or_else(|_| enclaveme::software())?;
+```
+
+Part of [EnclaveMe](https://github.com/mikecb/enclaveme); see the project's
+DESIGN.md for what is planned.
