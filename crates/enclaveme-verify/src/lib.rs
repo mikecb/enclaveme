@@ -37,17 +37,23 @@
 //!
 //! # Limits of this version
 //!
-//! - **AMD SEV-SNP only.** TDX and Nitro evidence is refused as unsupported.
+//! - **AMD SEV-SNP and Intel TDX only.** Nitro evidence is refused as
+//!   unsupported.
 //! - No firmware-version (TCB) policy and no certificate revocation checks:
 //!   evidence from a platform with out-of-date firmware is accepted.
-//! - The evidence must come with the certificate of the key that signed it
-//!   (hosts normally supply it); nothing is fetched from the network.
+//! - The measurement is the one taken when the VM was started (for TDX,
+//!   MRTD). Depending on how the VM boots, that may cover only its
+//!   firmware. Later measurements (TDX's RTMRs) are not checked.
+//! - SEV-SNP evidence must come with the certificate of the key that
+//!   signed it (hosts normally supply it); nothing is fetched from the
+//!   network. A TDX quote carries its certificates itself.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod chain;
 mod snp;
+mod tdx;
 
 use std::fmt;
 use std::time::SystemTime;
@@ -229,21 +235,61 @@ impl Verified {
     }
 }
 
+/// What verified evidence says, whichever hardware made it.
+pub(crate) struct Claims {
+    /// The 64 bytes the place asked the hardware to sign.
+    report_data: [u8; 64],
+    /// The measurement of the code.
+    measurement: Vec<u8>,
+    /// Whether the place was launched with debugging enabled.
+    debug: bool,
+}
+
+impl Claims {
+    fn levels(&self) -> Levels {
+        // A place launched with debugging on can be read and changed by
+        // its host, so the hardware's protection counts for nothing.
+        if self.debug {
+            Levels::both(Level::None)
+        } else {
+            Levels::both(Level::Hardware)
+        }
+    }
+}
+
+/// The certificates everything is checked against.
+#[derive(Default)]
+struct Trust {
+    amd_roots: Vec<Cert>,
+    amd_intermediates: Vec<Cert>,
+    intel_roots: Vec<Cert>,
+}
+
+impl Trust {
+    /// The hardware makers' own certificates, built into this crate.
+    fn built_in() -> Self {
+        let (amd_roots, amd_intermediates) = snp::amd();
+        Trust {
+            amd_roots,
+            amd_intermediates,
+            intel_roots: tdx::intel(),
+        }
+    }
+}
+
 /// Checks an attestation against a policy.
 ///
 /// On success the evidence is genuine, is about this attestation, and
 /// shows a place and code the policy accepts. What the attestation is
 /// *about* still has to be checked with [`Verified::matches`].
 pub fn verify(attestation: &Attestation, policy: &Policy) -> Result<Verified, Rejection> {
-    let (roots, intermediates) = snp::amd();
-    verify_with(attestation, policy, &roots, &intermediates)
+    verify_with(attestation, policy, &Trust::built_in())
 }
 
 fn verify_with(
     attestation: &Attestation,
     policy: &Policy,
-    roots: &[Cert],
-    intermediates: &[Cert],
+    trust: &Trust,
 ) -> Result<Verified, Rejection> {
     let time = policy.time.unwrap_or_else(SystemTime::now);
     let (tee, levels, measurement) = match &attestation.evidence {
@@ -257,8 +303,10 @@ fn verify_with(
                 ));
             }
             let claims = match evidence.tee {
-                TeeKind::SevSnp => snp::verify(evidence, roots, intermediates, time)?,
-                TeeKind::Tdx => return Err(Rejection::Unsupported("TDX evidence")),
+                TeeKind::SevSnp => {
+                    snp::verify(evidence, &trust.amd_roots, &trust.amd_intermediates, time)?
+                }
+                TeeKind::Tdx => tdx::verify(evidence, &trust.intel_roots, time)?,
                 TeeKind::Nitro => return Err(Rejection::Unsupported("Nitro evidence")),
                 _ => return Err(Rejection::Unsupported("this kind of TEE")),
             };
@@ -343,7 +391,7 @@ mod tests {
         evidence
     }
 
-    fn real(evidence: &AttestationEvidence, time: SystemTime) -> Result<snp::Claims, Rejection> {
+    fn real(evidence: &AttestationEvidence, time: SystemTime) -> Result<Claims, Rejection> {
         let (roots, intermediates) = snp::amd();
         snp::verify(evidence, &roots, &intermediates, time)
     }
@@ -479,7 +527,11 @@ mod tests {
     }
 
     fn check(attestation: &Attestation, policy: &Policy) -> Result<Verified, Rejection> {
-        verify_with(attestation, policy, &Cert::from_pem(TEST_ROOT), &[])
+        let trust = Trust {
+            amd_roots: Cert::from_pem(TEST_ROOT),
+            ..Trust::default()
+        };
+        verify_with(attestation, policy, &trust)
     }
 
     fn hardware() -> Policy {
@@ -607,15 +659,12 @@ mod tests {
             Err(Rejection::Untrusted(_))
         ));
         // Unless the verifier already knows it.
-        assert!(
-            verify_with(
-                &attestation,
-                &hardware(),
-                &Cert::from_pem(TEST_ROOT),
-                &Cert::from_pem(TEST_INTERMEDIATE),
-            )
-            .is_ok()
-        );
+        let knowing = Trust {
+            amd_roots: Cert::from_pem(TEST_ROOT),
+            amd_intermediates: Cert::from_pem(TEST_INTERMEDIATE),
+            ..Trust::default()
+        };
+        assert!(verify_with(&attestation, &hardware(), &knowing).is_ok());
 
         // Before the stand-in certificates existed.
         let early = hardware().at_time(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
@@ -688,7 +737,7 @@ mod tests {
 
     #[test]
     fn other_evidence_is_refused_for_now() {
-        for tee in [TeeKind::Tdx, TeeKind::Nitro, TeeKind::Sgx] {
+        for tee in [TeeKind::Nitro, TeeKind::Sgx] {
             let mut attestation = Attestation::new(b"l", digest(b"i"), digest(b"o"), b"n");
             attestation.evidence = Some(AttestationEvidence::environment(tee, vec![0; 16]));
             assert!(matches!(

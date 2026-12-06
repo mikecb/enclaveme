@@ -30,11 +30,17 @@ as no protection at all.
 
 Limits of this version:
 
-- **AMD SEV-SNP only.** TDX and Nitro evidence is refused as unsupported.
+- **AMD SEV-SNP and Intel TDX only.** Nitro evidence is refused as unsupported.
 - No firmware-version (TCB) policy and no certificate revocation checks, so
   evidence from a platform with out-of-date firmware is accepted.
-- The evidence must come with the certificate of the key that signed it, which
-  hosts normally supply. Nothing is fetched from the network.
+- The measurement is the one taken when the VM was started (for TDX, MRTD).
+  Depending on how the VM boots, that may cover only its firmware. Later
+  measurements (TDX's RTMRs) are not checked.
+- SEV-SNP evidence must come with the certificate of the key that signed it,
+  which hosts normally supply. Nothing is fetched from the network. A TDX quote
+  carries its certificates itself.
 
-AMD's root and intermediate certificates for Milan, Genoa and Turin are
-included, as served by AMD's key distribution service.
+Built in: AMD's root and intermediate certificates for Milan, Genoa and Turin,
+as served by AMD's key distribution service, and Intel's root certificate for
+platform keys, as served by Intel. A TDX quote is accepted only if Intel's own
+quoting enclave vouches for it and Intel's own TDX module made the report.

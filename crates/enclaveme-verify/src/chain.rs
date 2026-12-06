@@ -8,10 +8,13 @@ use sha2::Sha384;
 use x509_cert::Certificate;
 use x509_cert::der::asn1::ObjectIdentifier;
 use x509_cert::der::{Decode, Encode};
+use x509_cert::ext::pkix::BasicConstraints;
 
 use crate::Rejection;
 
 const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 
 /// A parsed certificate, with the bytes its issuer signed.
 pub(crate) struct Cert {
@@ -57,31 +60,82 @@ impl Cert {
             .raw_bytes()
     }
 
-    /// Checks that `issuer` issued this certificate: the names match and
-    /// the signature verifies under the issuer's key.
+    /// Whether this certificate may sign other certificates.
+    fn is_authority(&self) -> bool {
+        self.inner
+            .tbs_certificate()
+            .get_extension::<BasicConstraints>()
+            .is_ok_and(|found| found.is_some_and(|(_, constraints)| constraints.ca))
+    }
+
+    /// Checks that `issuer` issued this certificate: the names match, the
+    /// issuer is a certificate authority, and the signature verifies
+    /// under the issuer's key.
     ///
-    /// Only the one scheme AMD uses is accepted so far: RSASSA-PSS with
-    /// SHA-384 and a 48-byte salt.
+    /// Only the schemes the hardware makers use are accepted: RSASSA-PSS
+    /// with SHA-384 and a 48-byte salt (AMD), ECDSA P-256 with SHA-256
+    /// (Intel) and ECDSA P-384 with SHA-384.
     pub fn issued_by(&self, issuer: &Cert) -> Result<(), Rejection> {
         const BAD: Rejection = Rejection::Untrusted("certificate chain");
         let tbs = self.inner.tbs_certificate();
-        if tbs.issuer() != issuer.inner.tbs_certificate().subject() {
+        if tbs.issuer() != issuer.inner.tbs_certificate().subject() || !issuer.is_authority() {
             return Err(BAD);
         }
-        if self.inner.signature_algorithm().oid != RSASSA_PSS {
-            return Err(BAD);
-        }
-        let key = issuer
-            .inner
-            .tbs_certificate()
-            .subject_public_key_info()
-            .to_der()
-            .ok()
-            .and_then(|der| rsa::PublicKey::from_public_key_der(&der).ok())
-            .ok_or(BAD)?;
-        let key = rsa::pss::VerifyingKey::<Sha384>::new_with_salt_len(key, 48);
-        let signature =
-            rsa::pss::Signature::try_from(self.inner.signature().raw_bytes()).map_err(|_| BAD)?;
-        key.verify(&self.signed, &signature).map_err(|_| BAD)
+        let signature = self.inner.signature().raw_bytes();
+        let scheme = self.inner.signature_algorithm().oid;
+        let good = if scheme == RSASSA_PSS {
+            let key = issuer
+                .inner
+                .tbs_certificate()
+                .subject_public_key_info()
+                .to_der()
+                .ok()
+                .and_then(|der| rsa::PublicKey::from_public_key_der(&der).ok())
+                .ok_or(BAD)?;
+            let key = rsa::pss::VerifyingKey::<Sha384>::new_with_salt_len(key, 48);
+            rsa::pss::Signature::try_from(signature)
+                .is_ok_and(|signature| key.verify(&self.signed, &signature).is_ok())
+        } else if scheme == ECDSA_SHA256 {
+            p256::ecdsa::Signature::from_der(signature)
+                .is_ok_and(|signature| issuer.signed_p256(&self.signed, &signature))
+        } else if scheme == ECDSA_SHA384 {
+            p384::ecdsa::Signature::from_der(signature)
+                .is_ok_and(|signature| issuer.signed_p384(&self.signed, &signature))
+        } else {
+            false
+        };
+        if good { Ok(()) } else { Err(BAD) }
+    }
+
+    /// Whether this certificate's key, a P-256 key, made `signature` over
+    /// `message` (ECDSA with SHA-256).
+    pub fn signed_p256(&self, message: &[u8], signature: &p256::ecdsa::Signature) -> bool {
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(self.public_key_bytes())
+            .is_ok_and(|key| key.verify(message, signature).is_ok())
+    }
+
+    /// Whether this certificate's key, a P-384 key, made `signature` over
+    /// `message` (ECDSA with SHA-384).
+    pub fn signed_p384(&self, message: &[u8], signature: &p384::ecdsa::Signature) -> bool {
+        p384::ecdsa::VerifyingKey::from_sec1_bytes(self.public_key_bytes())
+            .is_ok_and(|key| key.verify(message, signature).is_ok())
+    }
+
+    /// Whether this certificate chains to one of `roots` through one of
+    /// `intermediates`, with all three valid at `time`.
+    pub fn chains_to<'a>(
+        &self,
+        intermediates: impl IntoIterator<Item = &'a Cert>,
+        roots: &[Cert],
+        time: SystemTime,
+    ) -> bool {
+        self.valid_at(time)
+            && intermediates.into_iter().any(|middle| {
+                self.issued_by(middle).is_ok()
+                    && middle.valid_at(time)
+                    && roots
+                        .iter()
+                        .any(|root| middle.issued_by(root).is_ok() && root.valid_at(time))
+            })
     }
 }

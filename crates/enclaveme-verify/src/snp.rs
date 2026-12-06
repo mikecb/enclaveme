@@ -4,12 +4,11 @@
 
 use std::time::SystemTime;
 
-use enclaveme_core::{AttestationEvidence, Level, Levels};
-use p384::ecdsa::signature::Verifier;
-use p384::ecdsa::{Signature, VerifyingKey};
+use enclaveme_core::AttestationEvidence;
+use p384::ecdsa::Signature;
 
-use crate::Rejection;
 use crate::chain::Cert;
+use crate::{Claims, Rejection};
 
 const REPORT_LEN: usize = 0x4A0;
 /// The signature covers everything before it.
@@ -27,25 +26,6 @@ const AMD_CHAINS: [&str; 6] = [
     include_str!("roots/amd/amd-Turin-vcek-chain.pem"),
     include_str!("roots/amd/amd-Turin-vlek-chain.pem"),
 ];
-
-/// What a verified report says.
-pub(crate) struct Claims {
-    pub report_data: [u8; 64],
-    pub measurement: Vec<u8>,
-    pub debug: bool,
-}
-
-impl Claims {
-    pub fn levels(&self) -> Levels {
-        // A VM launched with debugging on can be read and changed by its
-        // host, so the hardware's protection counts for nothing.
-        if self.debug {
-            Levels::both(Level::None)
-        } else {
-            Levels::both(Level::Hardware)
-        }
-    }
-}
 
 /// AMD's own certificates: (roots, intermediates).
 pub(crate) fn amd() -> (Vec<Cert>, Vec<Cert>) {
@@ -83,8 +63,6 @@ pub(crate) fn verify(
     if u32_at(0x34) != 1 {
         return Err(Rejection::Unsupported("SEV-SNP signature algorithm"));
     }
-    let signature = signature(&report[SIGNED_LEN..])?;
-
     // The signing key's certificate comes with the evidence; AMD's
     // intermediates are built in but may be supplied too.
     let supplied: Vec<Cert> = evidence
@@ -93,31 +71,16 @@ pub(crate) fn verify(
         .flat_map(|item| certificates(item))
         .collect();
     let signed = &report[..SIGNED_LEN];
+    let signature = signature(&report[SIGNED_LEN..])?;
     let signer = supplied
         .iter()
-        .find(|cert| {
-            VerifyingKey::from_sec1_bytes(cert.public_key_bytes())
-                .is_ok_and(|key| key.verify(signed, &signature).is_ok())
-        })
+        .find(|cert| cert.signed_p384(signed, &signature))
         .ok_or(Rejection::Untrusted(
             "SEV-SNP report signature: no supplied certificate's key made it",
         ))?;
-
-    let chained = supplied.iter().chain(known_intermediates).any(|middle| {
-        signer.issued_by(middle).is_ok()
-            && middle.valid_at(time)
-            && roots
-                .iter()
-                .any(|root| middle.issued_by(root).is_ok() && root.valid_at(time))
-    });
-    if !chained {
+    if !signer.chains_to(supplied.iter().chain(known_intermediates), roots, time) {
         return Err(Rejection::Untrusted(
-            "the SEV-SNP signing key does not chain to an AMD root",
-        ));
-    }
-    if !signer.valid_at(time) {
-        return Err(Rejection::Untrusted(
-            "the SEV-SNP signing key's certificate is not valid at this time",
+            "the SEV-SNP signing key does not chain to an AMD root in date",
         ));
     }
 

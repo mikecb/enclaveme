@@ -13,6 +13,7 @@ exclude = ["tests/data"]
 
 [dependencies]
 enclaveme-core = { workspace = true }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding"] }
 sha2 = { version = "0.11.3", default-features = false }
