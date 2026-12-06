@@ -21,6 +21,15 @@ let verified = verify(&attestation, &policy)?;   // fails below the policy
 verified.matches(b"resize/v1", &input, &output)?;
 ```
 
+To encrypt to an enclave, have it attest one of its keys (`Place::kem_key` in
+the `enclaveme` crate) and check that instead:
+
+```rust
+let verified = verify(&attestation, &policy)?;
+verified.kem_key(algorithm, &public_key)?;       // the key is held in that place
+let (ciphertext, secret) = EncapsulationKey::new(algorithm, public_key).encapsulate()?;
+```
+
 What is checked: the evidence is signed by the hardware through a certificate
 chain ending at the maker's root (built in); it is about this attestation's
 label, input, output and nonce; the nonce and the code's measurement are what

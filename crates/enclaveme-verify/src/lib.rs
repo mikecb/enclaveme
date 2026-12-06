@@ -64,7 +64,7 @@ mod tdx;
 use std::fmt;
 use std::time::SystemTime;
 
-use enclaveme_core::{Attestation, Axis, EvidenceKind, Level, Levels, TeeKind};
+use enclaveme_core::{Attestation, Axis, EvidenceKind, KemAlgorithm, Level, Levels, TeeKind};
 
 use chain::Cert;
 
@@ -234,6 +234,20 @@ impl Verified {
     /// giving `output`.
     pub fn matches(&self, label: &[u8], input: &[u8], output: &[u8]) -> Result<(), Rejection> {
         if self.attestation.matches(label, input, output) {
+            Ok(())
+        } else {
+            Err(Rejection::Mismatch)
+        }
+    }
+
+    /// Checks that this is the attestation of a key-encapsulation key held
+    /// in the place: what `Place::kem_key` in the `enclaveme` crate makes.
+    ///
+    /// After this, a secret encapsulated to `public_key` can be opened
+    /// only in a place and by code the policy accepted. That is how to
+    /// encrypt to an attested enclave.
+    pub fn kem_key(&self, algorithm: KemAlgorithm, public_key: &[u8]) -> Result<(), Rejection> {
+        if self.attestation.matches_kem_key(algorithm, public_key) {
             Ok(())
         } else {
             Err(Rejection::Mismatch)
@@ -740,6 +754,30 @@ mod tests {
         assert_eq!(
             verify(&attestation, &Policy::new().nonce(b"other")).unwrap_err(),
             Rejection::Nonce
+        );
+    }
+
+    #[test]
+    fn a_key_attestation_is_about_one_key() {
+        let key = [0x4B; 1568];
+        let attestation = Attestation::of_kem_key(KemAlgorithm::MlKem1024, &key, b"n");
+        let verified = verify(&attestation, &Policy::new().nonce(b"n")).unwrap();
+        verified.kem_key(KemAlgorithm::MlKem1024, &key).unwrap();
+        // Not another key, not the same bytes under another algorithm, and
+        // not a computation that happened to output the key.
+        assert_eq!(
+            verified.kem_key(KemAlgorithm::MlKem1024, &[0x4C; 1568]),
+            Err(Rejection::Mismatch)
+        );
+        assert_eq!(
+            verified.kem_key(KemAlgorithm::HybridP384MlKem1024, &key),
+            Err(Rejection::Mismatch)
+        );
+        let computed = Attestation::new(b"echo/v1", digest(&[0, 2]), digest(&key), b"n");
+        let verified = verify(&computed, &Policy::new()).unwrap();
+        assert_eq!(
+            verified.kem_key(KemAlgorithm::MlKem1024, &key),
+            Err(Rejection::Mismatch)
         );
     }
 

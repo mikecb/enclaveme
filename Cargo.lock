@@ -279,6 +279,7 @@ dependencies = [
  "enclaveme-core",
  "enclaveme-cvm",
  "enclaveme-tpm",
+ "enclaveme-verify",
  "sha2",
  "tempfile",
  "zeroize",

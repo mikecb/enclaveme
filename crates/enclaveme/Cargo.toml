@@ -27,6 +27,7 @@ enclaveme-cvm = { workspace = true }
 enclaveme-tpm = { workspace = true }
 
 [dev-dependencies]
+enclaveme-verify = { workspace = true }
 tempfile = "3"
 
 [package.metadata.docs.rs]

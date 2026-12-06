@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 23** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 24** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -124,6 +124,10 @@ What follows from this (decisions):
   enclave's key after checking its evidence. That is attested computation
   (5.9) applied to a KEM public key, and is small. Decision: it ships with
   the minimal verifier instead of waiting for attested channels.
+  *Implemented:* the enclave attests a named key with `.kem_key(name)` on
+  the place it asked for; the attestation's label is fixed, its input is
+  the key's algorithm and its output is the public key. The verifier
+  checks it with `Verified::kem_key` and encapsulates to the key.
 - **Identity protocols** (use case 2): blind signatures, OPRFs, anonymous
   credentials, accumulators. Each is its own protocol family, and none has
   a deployable post-quantum form. Decision: out of scope until the rest
@@ -1468,9 +1472,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
 2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
    level derivation (5.9) for SNP, TDX and Nitro evidence, and encrypting
    to an attested enclave's key (2.1).
-   *Done so far:* the policy and level derivation, SEV-SNP, TDX and
-   Nitro, each checked against genuine evidence. *Still to do:* encrypting
-   to an attested enclave's key.
+   *Done:* the policy and level derivation; SEV-SNP, TDX and Nitro, each
+   checked against genuine evidence; encrypting to an attested enclave's
+   key. Firmware-version and revocation checks are part of milestone 8.
 3. **Attested secret release** — the first part of `enclaveme-mpc` (2.1,
    7.3): verifiable secret sharing, the post-quantum party channel (7.5),
    parties that release a share only to an enclave whose evidence matches,
@@ -1486,7 +1490,8 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    release from cloud key services: AWS KMS for Nitro first, then the Azure
    and Google Cloud equivalents (which also cover TDX VMs).
 8. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
-   evidence, stale-firmware policy) and attested channels.
+   evidence, stale-firmware and revocation policy, measurements taken
+   after launch) and attested channels.
 9. **Virtual enclave, the rest (last)** — `enclaveme-mpc` Track A:
    SharedAtRest keys behind the `KeyEnclave` API, Composite signatures,
    refresh, reshare and backup, rollback-proof state kept by a quorum (2.1),
