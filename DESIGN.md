@@ -565,7 +565,7 @@ written survey before any implementation:
 | Area | Question to answer | Starting points |
 |---|---|---|
 | Threshold ML-DSA | Which scheme gives signatures that verify with an *unmodified* FIPS 204 verifier, with dishonest-majority security for *n* ≤ 5, at what round and abort cost? | 2026 literature: Celi et al. (USENIX Security '26, small groups), Quorus 2.0 (honest majority, any *n*), masked-Lagrange reconstruction |
-| Threshold ML-KEM decapsulation | Is decapsulation under generic MPC practical, including the re-encryption check? Or is a hybrid with a threshold-friendly KEM the better answer? | Generic secret-sharing MPC over the decapsulation circuit |
+| Threshold ML-KEM decapsulation | Is decapsulation under dishonest-majority MPC practical for *n* ≤ 5, including the re-encryption check? Or is a hybrid with a threshold-friendly KEM the better answer? | Generic secret-sharing MPC over the decapsulation circuit |
 | Lattice DKG | Dealerless generation of ML-DSA / ML-KEM keys whose public key is standard-format | Follows from the scheme chosen above |
 | PQ building blocks | PQ replacements for what cb-mpc gets from classical assumptions: base oblivious transfer, commitments, zero-knowledge proofs. Paillier-based techniques do not carry over. | Hash-based commitments; OT extension is symmetric-key and needs only PQ base OTs; lattice or hash-based proofs |
 | Verifiable backup | A PVE equivalent whose encryption is ML-KEM and whose proof is PQ-sound | Cut-and-choose over hash commitments as a baseline |
@@ -585,14 +585,16 @@ Rules for Track B code:
 - Nothing from Track B is described as production-ready before an external
   cryptographic review. Budget and reviewer are **OPEN**.
 
-**Requirements for threshold ML-DSA (decision):** secure against a
-**dishonest majority** (up to *t − 1* of *t* signers malicious, any *t ≤ n*),
+**Requirements for threshold ML-DSA and ML-KEM (decision):** secure against a
+**dishonest majority** (up to *t − 1* of *t* participants malicious, any *t ≤ n*),
 for **up to 5 parties**. This rules out honest-majority schemes such as
 Quorus 2.0 and makes the small-group line of work (Celi et al., reported to
 support up to six parties) the first candidate to evaluate; whether it meets
 the dishonest-majority requirement as stated is the first thing the survey
-must confirm. The 5-party cap applies to PQ Threshold mode only; SharedAtRest
-has no such limit.
+must confirm. Threshold ML-KEM decapsulation has the same two requirements,
+which constrains the choice of generic MPC framework to one with
+dishonest-majority (malicious) security. The 5-party cap applies to PQ
+Threshold mode only; SharedAtRest has no such limit.
 
 **Classical threshold signing (decision):** the classical half of Composite
 mode reuses the existing pure-Rust `frost-*` crates for now (Ed25519 and
@@ -727,7 +729,7 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 | 17 | Virtual enclave | `enclaveme-mpc`, exposed as a `KeyEnclave` |
 | 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
 | 19 | Classical threshold signing | Reuse `frost-*` crates for now; no threshold ECDSA |
-| 20 | Threshold ML-DSA requirements | Dishonest majority, up to 5 parties |
+| 20 | Threshold ML-DSA and ML-KEM requirements | Dishonest majority, up to 5 parties |
 
 ## 15. Open questions
 
@@ -741,7 +743,5 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 5. Hybrid KEM combiners (6.1).
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
-7. Do the dishonest-majority and 5-party requirements also apply to
-   threshold ML-KEM decapsulation?
-8. External cryptographic review for Track B: who, and what budget?
-9. Claims in 6.4 still need primary sources.
+7. External cryptographic review for Track B: who, and what budget?
+8. Claims in 6.4 still need primary sources.
