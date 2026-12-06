@@ -1,7 +1,7 @@
 # EnclaveMe Design
 
-Status: **draft 2** — derived from the "EnclaveMe Architecture & Post-Quantum
-Design Plan" doc, with two rounds of decisions recorded in
+Status: **draft 3** — derived from the "EnclaveMe Architecture & Post-Quantum
+Design Plan" doc, with three rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
 
@@ -49,8 +49,9 @@ Goals
 Non-goals
 
 - Being a TLS stack, a KMS, or a key-broker service.
-- Implementing cryptographic primitives or MPC protocols. They come from
-  existing crates (section 6.5, 7.6).
+- Implementing standard cryptographic primitives (ML-KEM, ML-DSA, AEAD,
+  hashes, curves). Those come from RustCrypto (6.5). MPC protocols are the
+  exception: they are implemented in this project (7.6).
 - Writing a LibOS, kernel or firmware. Enclave packaging wraps existing tools.
 - Attestation *verification* in the main crates. It lands later as a separate
   `enclaveme-verify` crate.
@@ -112,8 +113,10 @@ by Cure53 (December 2024).
   encrypting to an ML-KEM key (7.4).
 - Constraints: everything it implements is classical (no ML-KEM/ML-DSA in the
   pages read); it needs a custom-patched static OpenSSL 3.6.4; Linux and macOS
-  only; not thread-safe. → It cannot be the default engine for a pure-Rust,
-  Windows-capable, PQC-first library. It is an optional backend (7.6).
+  only; not thread-safe. → It cannot be the engine for a pure-Rust,
+  Windows-capable, PQC-first library. It is used as a reference for scope
+  and API shape, not as a dependency: `enclaveme-mpc` is our own
+  implementation (7.6).
 
 ## 4. Platform support
 
@@ -436,11 +439,12 @@ This is the main constraint on the design, and it conflicts with
 | Threshold Schnorr / EdDSA | Mature (FROST) | Yes — **Threshold** mode |
 | Threshold ECDSA (P-256, secp256k1) | Mature (CGGMP-family, 2PC) | Yes — **Threshold** mode |
 | Threshold classical decryption (e.g. TDH2) | Mature | Later, if needed |
-| Threshold ML-DSA | Research: papers in 2026 (up to ~6 parties, or honest-majority at scale); no production library or NIST profile found | Not yet; `#[non_exhaustive]` leaves room |
-| Threshold ML-KEM decapsulation | Possible with generic MPC; no practical library found | Not planned |
+| Threshold ML-DSA | Research: papers in 2026 (up to ~6 parties, or honest-majority at scale); no production library or NIST profile found | Research track (7.6) |
+| Threshold ML-KEM decapsulation | Possible with generic MPC; no practical library found | Research track (7.6) |
 
-So a key that is *never reassembled* can only be classical today. For PQC
-keys the virtual enclave offers a weaker but still useful mode, and a
+So a key that is *never reassembled* can only be classical today. Closing
+that gap is the purpose of the research track in 7.6. Until it delivers, the
+virtual enclave offers a weaker but still useful mode for PQC keys, and a
 combination of the two:
 
 - **Threshold** (classical). DKG with no dealer; signing is an interactive
@@ -538,21 +542,55 @@ classical.
   step needs `enclaveme-verify` and arrives with it; before that, parties are
   authenticated by identity key only.
 
-### 7.6 Protocol engines
+### 7.6 Implementation: our own MPC library
 
-Decision pending (**OPEN**), with a recommendation:
+Decision: **`enclaveme-mpc` is our own pure-Rust implementation**, in the
+role cb-mpc plays for classical cryptography but aimed at post-quantum keys.
+cb-mpc is not linked or wrapped. This is the long pole of the project: it
+needs research into PQ MPC primitives before it needs code, and it is the one
+place where `enclaveme` implements cryptographic protocols itself.
 
-| Engine | Provides | Trade-off |
+Two tracks run in parallel so that a usable virtual enclave does not wait
+for the research.
+
+**Track A — engineering, no new cryptography.** Everything in 7.4 and 7.5
+that rests on well-understood building blocks: verifiable secret sharing,
+the SharedAtRest and Composite modes, party channels, refresh, reshare and
+backup. Built on RustCrypto primitives. This ships first (v0.3).
+
+**Track B — research into PQ MPC primitives.** The goal is Threshold-mode
+(never reassembled) ML-DSA and ML-KEM. Work items, each starting with a
+written survey before any implementation:
+
+| Area | Question to answer | Starting points |
 |---|---|---|
-| `frost-*` crates (recommended default) | Threshold Schnorr/EdDSA incl. Ed25519 and P-256; DKG; refresh | Pure Rust, MIT/Apache-2.0 |
-| `cggmp21` (recommended for ECDSA) | Threshold ECDSA | Pure Rust, MIT/Apache-2.0; heavier protocol |
-| `vsss-rs` | Verifiable secret sharing for SharedAtRest | Pure Rust, MIT/Apache-2.0 |
-| `cb-mpc` via its C ABI (optional feature) | ECDSA-2PC, multi-party ECDSA/Schnorr, PVE backup, TDH2 | Audited and broad, but C++17 with a custom-patched static OpenSSL, Linux/macOS only, not thread-safe |
+| Threshold ML-DSA | Which scheme gives signatures that verify with an *unmodified* FIPS 204 verifier, for which *t*, *n* and corruption model, at what round and abort cost? | 2026 literature: Celi et al. (USENIX Security '26, small groups), Quorus 2.0 (honest majority, any *n*), masked-Lagrange reconstruction |
+| Threshold ML-KEM decapsulation | Is decapsulation under generic MPC practical, including the re-encryption check? Or is a hybrid with a threshold-friendly KEM the better answer? | Generic secret-sharing MPC over the decapsulation circuit |
+| Lattice DKG | Dealerless generation of ML-DSA / ML-KEM keys whose public key is standard-format | Follows from the scheme chosen above |
+| PQ building blocks | PQ replacements for what cb-mpc gets from classical assumptions: base oblivious transfer, commitments, zero-knowledge proofs. Paillier-based techniques do not carry over. | Hash-based commitments; OT extension is symmetric-key and needs only PQ base OTs; lattice or hash-based proofs |
+| Verifiable backup | A PVE equivalent whose encryption is ML-KEM and whose proof is PQ-sound | Cut-and-choose over hash commitments as a baseline |
+| Side channels | Constant-time behaviour of rejection sampling and share arithmetic under MPC | `dudect`-style testing, as cb-mpc does |
 
-The default build stays pure Rust. `cb-mpc` is offered behind a feature for
-users who want its two-party ECDSA or need to interoperate with an existing
-cb-mpc deployment. Audit status of the Rust crates must be checked before
-any of them is called production-ready.
+Entries in the "starting points" column are leads to evaluate, not chosen
+designs.
+
+Rules for Track B code:
+
+- Lives behind an `experimental` feature and a distinct protection mode
+  (`ThresholdExperimental`) until reviewed. Never selected by default.
+- Outputs must interoperate with standard verifiers and decapsulators; no
+  custom signature or ciphertext formats.
+- Each protocol has a written specification in the repo (as cb-mpc does)
+  before it is implemented, and known-answer plus adversarial tests.
+- Nothing from Track B is described as production-ready before an external
+  cryptographic review. Budget and reviewer are **OPEN**.
+
+Classical threshold signing (Schnorr/EdDSA, ECDSA) is needed for the
+Composite mode. Whether that is also written in-house or taken from existing
+audited pure-Rust crates (`frost-*`, `cggmp21`) in the interim is **OPEN**;
+the recommendation is to reuse them, since re-implementing protocols that
+already have audited implementations adds risk without advancing the PQ
+goal.
 
 ### 7.7 Security assumptions
 
@@ -608,7 +646,9 @@ in a vendor attestation chain, and denial of service.
   cloud instances (manual or a self-hosted runner).
 - MPC: all parties in one process over an in-memory transport in CI;
   multi-process over TCP as an integration test; fault injection (dropped,
-  reordered, malicious messages).
+  reordered, malicious messages); known-answer tests; threshold outputs
+  checked against unmodified `ml-dsa` / `ml-kem` verifiers; constant-time
+  tests on secret-dependent code.
 - Apple: macOS runners for build; Secure Enclave tests need real hardware and
   a signed binary with entitlements.
 - SGX / VBS host side: real hardware or nested-virtualisation runners; plan
@@ -642,13 +682,18 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
    native-else-sealed); `enclaveme-cvm` (SNP, TDX, Azure SNP) and
    `enclaveme-nitro` guest side.
 2. **v0.2** — `enclaveme-apple`, `enclaveme-win` key side; Azure TDX.
-3. **v0.3** — `enclaveme-mpc`: Threshold (FROST), SharedAtRest, Composite
-   signatures, PQ party channels, refresh and backup. No hardware dependency,
-   so it can be pulled earlier if wanted.
+3. **v0.3** — `enclaveme-mpc` Track A: SharedAtRest, Composite signatures,
+   PQ party channels, refresh and backup. No hardware dependency, so it can
+   be pulled earlier if wanted.
 4. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine.
 5. **Later** — `enclaveme-verify`, attested channels, attested MPC parties
-   and combiner, threshold ECDSA, threshold ML-DSA when it matures.
+   and combiner.
+
+In parallel, not tied to a release: **MPC Track B** (7.6) — survey and scheme
+selection, written specifications, experimental threshold ML-DSA, then
+threshold ML-KEM, then external review. This is open-ended research and sets
+the overall project timeline; no date is promised for PQ Threshold mode.
 
 ## 14. Decisions
 
@@ -671,12 +716,14 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
 | 15 | Azure CVMs | SNP via vTPM in v0.1; TDX in v0.2 |
 | 16 | Hybrid KEM | Both; P-256 pairing default on key hardware, X25519 elsewhere |
 | 17 | Virtual enclave | `enclaveme-mpc`, exposed as a `KeyEnclave` |
+| 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
 
 ## 15. Open questions
 
 1. MSRV 1.95 — acceptable? (section 12)
-2. MPC engines: pure-Rust default (`frost`, `cggmp21`, `vsss-rs`) with
-   `cb-mpc` as an optional feature, as recommended in 7.6?
+2. Classical threshold signing for Composite mode: write in-house, or reuse
+   audited pure-Rust crates (`frost-*`, `cggmp21`) in the interim, as
+   recommended in 7.6?
 3. Is Composite (threshold classical + shared-at-rest ML-DSA) acceptable as
    the default for virtual-enclave signing keys, given a verifier must check
    two signatures?
@@ -686,4 +733,8 @@ Crate names to reserve on crates.io (all unclaimed as of 2026-12-06):
 6. Hybrid KEM combiners (6.1).
 7. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
-8. Claims in 6.4 still need primary sources.
+8. Track B requirements: must threshold ML-DSA tolerate a dishonest
+   majority, and how many parties must it support? These two answers narrow
+   the candidate schemes more than anything else.
+9. External cryptographic review for Track B: who, and what budget?
+10. Claims in 6.4 still need primary sources.
