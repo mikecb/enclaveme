@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 7** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 8** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with four rounds of decisions recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -142,6 +142,48 @@ an extra call to the instance metadata service to turn a report into a quote)
 follows in v0.2. In both cases v0.1 *detects* Azure and returns a precise
 error rather than a confusing device failure. Exact NV indices and report
 layout to be confirmed against Azure documentation during implementation.
+
+### 4.1 Mobile (proposed, not yet scheduled)
+
+Phones fit the key tier well and the compute tier not at all. Platform facts
+below are from general knowledge and need confirming before implementation.
+
+| | iOS | Android |
+|---|---|---|
+| Hardware | Secure Enclave, same as the Mac | Keystore backed by a TrustZone TEE, or StrongBox (a separate secure element) on devices that have one |
+| Backend | `enclaveme-apple`, built for the iOS targets | New `enclaveme-android` crate |
+| Access from Rust | Same frameworks as macOS; a small Swift shim if CryptoKit-only APIs are needed | Keystore is a Java API: reached through JNI, and the app must hand the library its Java VM at start-up |
+| Hardware-held symmetric keys | No (Keychain data protection instead, section 8) | Yes: non-exportable AES and HMAC keys |
+| PQC key default | Native Secure Enclave PQC key where the OS has one, else seed in a device-only Keychain item | Seed derived from a Keystore HMAC key, as on TPM (8.1) |
+| User-presence gating | Face ID / Touch ID / passcode | Biometric / lock screen |
+| Attestation | App Attest (classical signatures) | Key attestation certificate chain (classical signatures) |
+| Running our code in a TEE | Not available to third-party apps | Not available to ordinary apps (TrustZone apps need the device maker's signature; protected VMs are limited to some devices and privileged apps) |
+
+Consequences for the design:
+
+- **`ComputeEnclave` is always absent on phones.** `detect()` returns a key
+  provider only.
+- **Attestation means something different.** Phone attestation proves "this
+  key lives in genuine hardware, in this app", not "this code is running in
+  an isolated environment". TPMs offer the same kind of statement. This
+  argues for a separate `KeyEnclave::attest_key()` and a distinct evidence
+  kind rather than overloading `ComputeEnclave::attest()`.
+- **Language bindings become necessary.** Most mobile apps are written in
+  Swift or Kotlin, not Rust. A bindings crate (generated Swift and Kotlin
+  APIs over the simple API, packaged as an XCFramework and an AAR) is a real
+  deliverable, not an afterthought.
+- **Blocking calls.** The sync API is fine, but anything that may show a
+  biometric prompt must be called off the main thread; the bindings should
+  expose those calls as `async` in Swift and `suspend` in Kotlin.
+- **Phones are the natural 2-of-2 party.** A phone plus a co-signing server
+  is the main mobile use for the virtual enclave (7.3). A phone cannot be a
+  listening party: it initiates every protocol run, may be offline, and
+  cannot run `Party::serve()` in the background. `enclaveme-mpc` needs a
+  client-party role for this, and protocols with few rounds matter more on
+  mobile networks.
+- **Key store location** is the app's private storage (plus Keychain on iOS).
+  Keys do not survive an app reinstall or move to a new phone unless the
+  virtual enclave's backup (7.4) is used.
 
 ## 5. Architecture
 
@@ -838,4 +880,6 @@ the overall project timeline; no date is promised for PQ Threshold mode.
 6. Hosted co-signer: is running a public co-signing service for the 2-of-2
    topology in scope for the project, or do users always run every party?
 7. External cryptographic review for Track B: who, and what budget?
-8. Claims in 6.4 still need primary sources.
+8. Mobile (4.1): is it in scope, and at which milestone? If yes, are Swift
+   and Kotlin bindings part of the project?
+9. Claims in 6.4 still need primary sources.
