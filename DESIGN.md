@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 11** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 12** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -169,7 +169,7 @@ Consequences for the design:
 - **Language bindings.** Most mobile apps are written in Swift or Kotlin,
   not Rust. `enclaveme-ffi` exposes the simple API (5.2) through generated
   Swift and Kotlin bindings, packaged as an XCFramework / Swift package and
-  an AAR. The generator is to be chosen (UniFFI is the obvious candidate).
+  an AAR. Decision: the generator is UniFFI (MPL-2.0).
   Only the simple API is bound; traits and builders stay Rust-only at first.
 - **Blocking calls.** The sync API is fine, but anything that may show a
   biometric prompt must be called off the main thread; the bindings should
@@ -449,25 +449,29 @@ unless they ask to.
 |---|---|---|
 | Signature | ML-DSA-87 | ML-DSA-65 |
 | KEM | ML-KEM-1024 | ML-KEM-768 |
-| Hybrid KEM on key hardware (TPM, Secure Enclave, CNG) | P-256 + ML-KEM-768 | X25519 + ML-KEM-768 |
-| Hybrid KEM in compute TEEs, software and MPC transport | X25519 + ML-KEM-768 | P-256 + ML-KEM-768 |
+| Hybrid KEM wherever P-384 is available (software, compute TEEs, MPC transport, TPMs and Windows hardware that support it) | P-384 + ML-KEM-1024 | X25519 + ML-KEM-768, P-256 + ML-KEM-768 |
+| Hybrid KEM on hardware limited to P-256 (Secure Enclave, some TPMs) | P-256 + ML-KEM-768 | — |
 | Sealing AEAD | AES-256-GCM | ChaCha20-Poly1305 |
 
-Decision: **both hybrids are supported**, with the default chosen by where
-the key lives. On key hardware the P-256 half can stay hardware-native
-(non-exportable ECDH) while the ML-KEM half is sealed; most such hardware
-cannot do X25519. Everywhere else X25519 + ML-KEM-768 is the more widely
-deployed pairing.
+Decision: **three hybrids are supported, and P-384 + ML-KEM-1024 is the
+default wherever P-384 is available.** The December 2026 NSA advisory may be
+pointing at 256-bit curves (6.4, 10.1), so the default classical half is the
+larger curve, paired with the larger ML-KEM parameter set. On key hardware
+the classical half stays hardware-native (non-exportable ECDH) while the
+ML-KEM half is sealed; hardware that only offers P-256 uses the P-256
+pairing, and `capabilities()` says so. The Secure Enclave is the main such
+case; on current Apple OS versions a native Secure Enclave ML-KEM key is
+preferred to any hybrid there (6.4). X25519 + ML-KEM-768 remains available
+for interoperability, never as a default.
 
 Decision: **combiners follow published constructions; none is designed
 here.** X25519 + ML-KEM-768 is X-Wing (an IETF individual draft, revision 11
 as of September 2026; the RustCrypto `x-wing` crate tracks an earlier
 revision, so the version must be pinned and checked). P-256 + ML-KEM-768
-follows the `MLKEM768-P256` definition in the IETF HPKE post-quantum draft
-(a working-group document, not yet an RFC). Both are drafts and can still
-change; ciphertexts carry a construction/version tag so a later revision is
-not a silent break. The same HPKE draft defines `MLKEM1024-P384`, see open
-question 2.
+and P-384 + ML-KEM-1024 follow the `MLKEM768-P256` and `MLKEM1024-P384`
+definitions in the IETF HPKE post-quantum draft (a working-group document,
+not yet an RFC). All are drafts and can still change; ciphertexts carry a
+construction/version tag so a later revision is not a silent break.
 
 ### 6.2 Algorithm types
 
@@ -475,7 +479,7 @@ The plan doc has a single `EnclaveAlgorithm` enum mixing KEMs and signatures.
 Here they are separate, so `sign()` cannot be called with a KEM algorithm.
 
 ```rust
-#[non_exhaustive] pub enum KemAlgorithm { MlKem1024, MlKem768, HybridP256MlKem768, HybridX25519MlKem768 }
+#[non_exhaustive] pub enum KemAlgorithm { MlKem1024, MlKem768, HybridP384MlKem1024, HybridP256MlKem768, HybridX25519MlKem768 }
 #[non_exhaustive] pub enum SigAlgorithm { MlDsa87, MlDsa65, LegacyP256HardwareOnly /* + threshold, section 7 */ }
 ```
 
@@ -561,7 +565,7 @@ the primary document was not read, that is said.
 ### 6.5 Dependencies
 
 - Primitives: RustCrypto — `ml-kem`, `ml-dsa`, `aes-gcm`,
-  `chacha20poly1305`, `hkdf`, `sha2`/`sha3`, `p256`, `x25519-dalek`,
+  `chacha20poly1305`, `hkdf`, `sha2`/`sha3`, `p384`, `p256`, `x25519-dalek`,
   `zeroize`. Pure Rust, `no_std`. Not FIPS-validated modules; a user who
   needs a validated module cannot get one from v0.x.
 - **Licence policy:** dependencies must be permissively licensed. No GPL or
@@ -572,9 +576,10 @@ the primary document was not read, that is said.
   The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
   the Azure path.
 - Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
-- Virtual enclave: `frost-ed25519` for the classical threshold half (7.6).
-- Bindings: UniFFI is the candidate generator; it is MPL-2.0 (file-level
-  copyleft), which needs a yes/no before adoption (open question 3).
+- Virtual enclave: `frost-ed448` for the classical threshold half (7.6).
+- Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
+  own files must be shared, our code is unaffected), accepted as the one
+  exception to the permissive-only rule.
 - NVIDIA: `libloading` to load the driver library at run time.
 - **TPM (decision): pure Rust**, no `tpm2-tss`. Command marshalling from the
   `tpm2-protocol` crate; `enclaveme-tpm` supplies the transport (read/write
@@ -645,8 +650,8 @@ combination of the two:
   still needs the ML-DSA seed. This mirrors the hybrid-KEM argument in 6.1.
   Encoding should follow the IETF composite-signature work rather than an
   ad-hoc format (to be checked). This holds only while the classical curve
-  itself is sound; see 10.1 for what the December 2026 NSA advisory may mean
-  for 256-bit curves.
+  itself is sound, which is why the FROST half uses Ed448 rather than a
+  256-bit curve (7.6, 10.1).
 
 For KEM keys the equivalent is the hybrid KEM with the ML-KEM half
 SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
@@ -715,7 +720,7 @@ so the channel must be post-quantum even when the key being protected is
 classical.
 
 - Each party has a long-term ML-DSA identity key, listed in `group.toml`.
-- Sessions use X25519 + ML-KEM-768 key exchange, mutual identity signatures
+- Sessions use P-384 + ML-KEM-1024 key exchange, mutual identity signatures
   over the handshake transcript, and AEAD with ordered nonces.
 - When a party runs in a TEE, its attestation evidence carries its identity
   key and the peer verifies evidence before the handshake, binding the
@@ -781,10 +786,10 @@ Threshold mode only; SharedAtRest has no such limit.
 
 **Classical threshold signing (decision):** the classical half of Composite
 mode reuses the existing pure-Rust `frost-*` crates for now rather than an
-in-house implementation. Decision: the default curve is **Ed25519**
-(`frost-ed25519`). Ed25519 is one of the 256-bit curves the NSA advisory may
-be pointing at (6.4, 10.1); `frost-ed448` exists as a larger-curve
-alternative, and whether to switch is open question 1. Their audit
+in-house implementation. Decision: the curve is **Ed448** (`frost-ed448`),
+chosen over Ed25519 because the NSA advisory may be pointing at 256-bit
+curves (6.4, 10.1). The Ed448 crate is much less widely used than its
+Ed25519 sibling, which raises the bar for checking it before release. Their audit
 status is to be checked before release. Threshold ECDSA is not planned for
 now. FROST may be replaced by in-house code later if there is a reason to;
 nothing in the `Scheme` trait depends on it.
@@ -908,7 +913,7 @@ What is left after a quantum break:
 |---|---|---|
 | ML-DSA and ML-KEM keys, AEAD sealing | Secure | No dependence on elliptic curves |
 | Hybrid KEM (either pairing) | Secure, at the strength of the ML-KEM half alone | That is what the hybrid is for |
-| Party channels (X25519 + ML-KEM-768, ML-DSA identities) | Secure, including traffic recorded earlier | Same |
+| Party channels (P-384 + ML-KEM-1024, ML-DSA identities) | Secure, including traffic recorded earlier | Same |
 | TPM and SNP sealing | Expected secure | Wrapping is symmetric (to be confirmed per backend) |
 | Sealing under a P-256 key (Secure Enclave ECIES) | **Broken at rest** | Private key recoverable from the public key; see section 8 |
 | `LegacyP256HardwareOnly` signatures | **Broken** | Forgeable from the public key |
@@ -934,17 +939,17 @@ every protection that today exists *only* for classical keys:
   are therefore always authenticated by pre-provisioned ML-DSA identity keys
   as well, never by attestation alone.
 
-**If only 256-bit curves are weak.** Everything marked broken above that
-uses P-256, X25519 or Ed25519 is still broken, including both hybrid KEMs'
-classical halves, Secure Enclave P-256 keys, the Ed25519 FROST half of a
-Composite signature, and attestation that is signed with P-256 (understood to
+**If only 256-bit curves are weak.** The defaults are chosen to survive this
+case: the default hybrid KEM and the party channels use P-384, and the FROST
+half of a Composite signature uses Ed448. What would still be broken is
+anything on P-256, X25519 or Ed25519: the P-256 and X25519 hybrid pairings'
+classical halves (the ML-KEM half still holds), Secure Enclave P-256 keys,
+`LegacyP256HardwareOnly`, and attestation signed with P-256 (understood to
 include Intel TDX/SGX quotes, most TPM attestation keys, and phone key
 attestation). Attestation signed with P-384 (understood to include AMD
-SEV-SNP and AWS Nitro) would survive. The important difference is timing:
-the classical halves could not be assumed safe *today*, so nothing in this
-design may rely on a 256-bit curve alone for anything, even in the short
-term. That is already the rule for KEMs and sealing; for Composite
-signatures it is the argument for a larger FROST curve (open question 1).
+SEV-SNP and AWS Nitro) would survive. The important difference from the
+quantum case is timing: this could apply *today*, so nothing in this design
+relies on a 256-bit curve alone for anything, even in the short term.
 
 In short: after the break the system is as secure as its PQC keys in their
 weakest location (one machine's memory during use), and no longer benefits
@@ -1043,7 +1048,7 @@ PQ Threshold mode.
 | 13 | Key storage | Library-managed, named keys; `KeyStore` trait as escape hatch |
 | 14 | TPM stack | Pure Rust (`tpm2-protocol` + own transport and sessions) |
 | 15 | Azure CVMs | SNP via vTPM in v0.1; TDX in v0.2 |
-| 16 | Hybrid KEM | Both; P-256 pairing default on key hardware, X25519 elsewhere |
+| 16 | Hybrid KEM | Three pairings; P-384 + ML-KEM-1024 default wherever P-384 is available, P-256 pairing on P-256-only hardware |
 | 17 | Virtual enclave | `enclaveme-mpc`, exposed as a `KeyEnclave` |
 | 18 | MPC implementation | Our own pure-Rust library with a PQ research track; cb-mpc is a reference, not a dependency |
 | 19 | Classical threshold signing | Reuse `frost-*` crates for now; no threshold ECDSA |
@@ -1054,17 +1059,16 @@ PQ Threshold mode.
 | 24 | NVIDIA GPUs | In scope, as attached devices of an SNP/TDX VM; driver library loaded directly at run time |
 | 25 | MSRV | Rust 1.95, edition 2024 |
 | 26 | Virtual-enclave signing default | Composite (FROST + shared-at-rest ML-DSA) |
-| 27 | FROST curve | Ed25519 (to reconfirm, open question 1) |
+| 27 | FROST curve | Ed448 |
 | 28 | Ordering | Virtual enclave is the last milestone |
-| 29 | Hybrid KEM combiners | Published constructions only: X-Wing and the HPKE-PQ `MLKEM768-P256` |
+| 29 | Hybrid KEM combiners | Published constructions only: X-Wing and the HPKE-PQ `MLKEM768-P256` / `MLKEM1024-P384` |
 | 30 | Co-signing service | None; users run all of their own parties |
 | 31 | Status and review | An experiment, labelled in bold at the top of every README; external review to be commissioned |
-| 32 | Dependency licences | Permissive only; no GPL/AGPL |
+| 32 | Dependency licences | Permissive only; no GPL/AGPL; UniFFI (MPL-2.0) accepted for bindings |
 
 ## 15. Open questions
 
-1. FROST curve: keep Ed25519, or move to Ed448 (`frost-ed448`) given that
-   the NSA advisory may be pointing at 256-bit curves? (6.4, 10.1)
-2. Add a P-384 + ML-KEM-1024 hybrid (`MLKEM1024-P384`) for the same reason,
-   and make it the default where the hardware supports P-384?
-3. Is UniFFI's MPL-2.0 licence acceptable for the Swift and Kotlin bindings?
+None at present. Items still to be confirmed during implementation are
+marked where they occur (platform details for Android, TPM and NVIDIA; the
+threshold ML-DSA candidate's cost at ML-DSA-87; audit status of the FROST
+crates; the draft status of the hybrid KEM constructions).
