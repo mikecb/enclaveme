@@ -531,6 +531,10 @@ pub fn ask<S: Read + Write>(
     open(&response, &challenge, dealing, payload, decapsulate)
 }
 
+/// What a party's refusal to record a version of a state reads as
+/// (`SPEC.md`, 11.8, status `09`).
+pub(crate) const HOLDS_NEWER: &str = "it holds a newer version of that state";
+
 /// Sends one request and returns the body of the answer, or the party's
 /// refusal.
 pub(crate) fn exchange<S: Read + Write>(
@@ -551,6 +555,7 @@ pub(crate) fn exchange<S: Read + Write>(
         Some((6, [])) => "it could not complete the release",
         Some((7, [])) => "it does not answer this sender",
         Some((8, [])) => "it does not give its share for this purpose",
+        Some((9, [])) => HOLDS_NEWER,
         _ => "for a reason this version does not know",
     };
     Err(Error::Refused { reason })

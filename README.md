@@ -35,6 +35,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Post-quantum channel between machines (TLS 1.3); delivering shares to parties and collecting their signed acceptances | working; [specified](crates/enclaveme-mpc/SPEC.md); the TLS library needs a C compiler to build |
 | Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; each member is told what every use is for and can refuse it; shares can be refreshed, the group changed, and the keys backed up to a second group and brought back from it |
 | Setting a group up from one file, `group.toml` (`enclaveme::mpc`, cargo feature `mpc`) | working; tested without hardware evidence only |
+| State that cannot be put back: a counter or budget whose latest version the group's members remember, so an older copy of its file is refused (`enclaveme::mpc::State`) | working; [specified](crates/enclaveme-mpc/SPEC.md); notices and does not repair; fails if more than half of the members' own files are put back too |
 | A combiner in an enclave proving its identity key to the group with hardware evidence | written; tested without hardware evidence only |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |

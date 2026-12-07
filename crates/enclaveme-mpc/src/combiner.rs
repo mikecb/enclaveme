@@ -1,5 +1,5 @@
 //! Keys held by a group, behind the ordinary key API: `SPEC.md`,
-//! sections 6 and 8 to 10.
+//! sections 6 and 8 to 11.
 //!
 //! A [`VirtualEnclave`] is a [`KeyEnclave`] whose keys no one machine holds.
 //! Each key's secret is split across the [`Member`]s of a [`Group`]. The
@@ -57,6 +57,9 @@
 //! - Each request for a share tells the member what the share is for
 //!   (section 9). [`Combiner::noting`] adds what the application has to
 //!   show for it, such as who approved.
+//! - The members also remember the latest version of a state the
+//!   combiner keeps ([`Combiner::record_state`], section 11), so that an
+//!   older copy of it is refused ([`Combiner::check_state`]).
 //!
 //! [`Member`]: crate::member::Member
 //! [`Protection::SharedAtRest`]: enclaveme_core::Protection::SharedAtRest
@@ -77,10 +80,11 @@ use zeroize::Zeroizing;
 
 use crate::channel::{Channel, Identity};
 use crate::group::Group;
-use crate::member::{KIND_FORGET, KIND_TAKE, KIND_VOUCH};
+use crate::member::{KIND_FORGET, KIND_HELD, KIND_RECORD, KIND_TAKE, KIND_VOUCH};
 use crate::purpose::{Purpose, Role};
 use crate::release;
 use crate::sharing::{Dealing, ID_LEN, Share, deal};
+use crate::state::Version;
 use crate::vouch;
 
 /// A key enclave whose keys are held by a group: a [`Combiner`] and
@@ -827,6 +831,92 @@ impl Combiner {
             record.retired.push(id);
         }
         save(&record.to_bytes()?)
+    }
+}
+
+/// State that cannot be put back (`SPEC.md`, section 11): the members of
+/// this combiner's group remember which version of a state is the
+/// latest.
+impl Combiner {
+    /// More than half of the members: how many must hold a version for
+    /// it to be recorded, and how many must answer at a start.
+    fn majority(&self) -> u8 {
+        self.now.group.parties() / 2 + 1
+    }
+
+    /// Records a version of the state with this [id](crate::state::id)
+    /// with the members (11.3, steps 2 and 3). Store the state before
+    /// calling this, and act on it only if this returns `Ok`.
+    ///
+    /// Every member is asked. Recording the same version again does no
+    /// harm.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RolledBack`] if a member holds a newer version, or
+    /// another with this number: the state is not the latest, and must
+    /// not be used. [`Error::QuorumUnavailable`] if no more than half of
+    /// the members took the version; it can be tried again.
+    pub fn record_state(&self, state: &[u8; ID_LEN], version: &Version) -> Result<()> {
+        let request = [&[KIND_RECORD][..], state, &version.to_bytes()].concat();
+        let mut have = 0;
+        let mut overtaken = false;
+        for member in 1..=self.now.group.parties() {
+            let Ok(mut channel) = self.channel(&self.now, member) else {
+                continue;
+            };
+            match release::exchange(&mut channel, &request) {
+                Ok(_) => have += 1,
+                Err(Error::Refused { reason }) if reason == release::HOLDS_NEWER => {
+                    overtaken = true;
+                }
+                Err(_) => {}
+            }
+        }
+        let need = self.majority();
+        match () {
+            () if overtaken => Err(Error::RolledBack),
+            () if have < need => Err(Error::QuorumUnavailable { have, need }),
+            () => Ok(()),
+        }
+    }
+
+    /// Checks that a state read from storage is the latest the members
+    /// know of (11.4, steps 2 and 3). `stored` is the version of what was
+    /// found, or `None` if there was no state.
+    ///
+    /// A state that passes is then recorded
+    /// ([`record_state`](Self::record_state)) before it is acted on,
+    /// which finishes a change that was cut short.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RolledBack`] if a member holds a newer version, or
+    /// another with the same number: the storage was put back, or
+    /// changed from somewhere else, and the state must not be used.
+    /// [`Error::QuorumUnavailable`] if no more than half of the members
+    /// answered.
+    pub fn check_state(&self, state: &[u8; ID_LEN], stored: Option<&Version>) -> Result<()> {
+        let request = [&[KIND_HELD][..], state].concat();
+        let mut have = 0;
+        for member in 1..=self.now.group.parties() {
+            let Ok(mut channel) = self.channel(&self.now, member) else {
+                continue;
+            };
+            let Ok(answer) = release::exchange(&mut channel, &request) else {
+                continue;
+            };
+            match Version::from_bytes(&answer) {
+                Some(Some(held)) if held.overtakes(stored) => return Err(Error::RolledBack),
+                Some(_) => have += 1,
+                None => {}
+            }
+        }
+        let need = self.majority();
+        if have < need {
+            return Err(Error::QuorumUnavailable { have, need });
+        }
+        Ok(())
     }
 }
 
@@ -2764,5 +2854,126 @@ mod tests {
             &signature,
         )
         .unwrap();
+    }
+
+    fn version(number: u64, stored: &[u8]) -> Version {
+        Version::of(number, stored).unwrap()
+    }
+
+    #[test]
+    fn a_state_is_recorded_and_an_older_one_is_refused() {
+        let setup = setup();
+        let combiner = setup.combiner_as(&setup.combiner);
+        let state = crate::state::id(b"attempts");
+        let (first, second) = (version(1, b"one used"), version(2, b"two used"));
+
+        // A state that was never recorded: nothing stored passes, and
+        // then so does the first version, before any member has it.
+        combiner.check_state(&state, None).unwrap();
+        combiner.check_state(&state, Some(&first)).unwrap();
+        combiner.record_state(&state, &first).unwrap();
+        combiner.check_state(&state, Some(&first)).unwrap();
+        // Recording it again does no harm.
+        combiner.record_state(&state, &first).unwrap();
+
+        combiner.record_state(&state, &second).unwrap();
+        combiner.check_state(&state, Some(&second)).unwrap();
+        // The storage is put back to the first version, or emptied.
+        for stored in [Some(&first), None] {
+            assert!(matches!(
+                combiner.check_state(&state, stored),
+                Err(Error::RolledBack)
+            ));
+        }
+        // And an old state cannot be recorded over the new one.
+        assert!(matches!(
+            combiner.record_state(&state, &first),
+            Err(Error::RolledBack)
+        ));
+        // Nor can another state take the number of the one recorded:
+        // the storage was put back and then written again.
+        let other = version(2, b"one used, differently");
+        for refused in [
+            combiner.check_state(&state, Some(&other)),
+            combiner.record_state(&state, &other),
+        ] {
+            assert!(matches!(refused, Err(Error::RolledBack)));
+        }
+        combiner.check_state(&state, Some(&second)).unwrap();
+
+        // Each state has versions of its own.
+        let budget = crate::state::id(b"budget");
+        combiner.check_state(&budget, None).unwrap();
+        combiner.record_state(&budget, &first).unwrap();
+        combiner.check_state(&state, Some(&second)).unwrap();
+    }
+
+    #[test]
+    fn a_state_needs_more_than_half_of_the_members() {
+        let setup = setup();
+        let combiner = setup.combiner_as(&setup.combiner);
+        let state = crate::state::id(b"attempts");
+        let (first, second) = (version(1, b"one used"), version(2, b"two used"));
+        combiner.record_state(&state, &first).unwrap();
+
+        // With one of three it is neither recorded nor checked.
+        setup.set_down(&[2, 3]);
+        for unavailable in [
+            combiner.record_state(&state, &second),
+            combiner.check_state(&state, Some(&second)),
+        ] {
+            assert!(matches!(
+                unavailable,
+                Err(Error::QuorumUnavailable { have: 1, need: 2 })
+            ));
+        }
+
+        // The combiner stopped there, with the second version stored and
+        // one member told of it. When it starts again, what it stored is
+        // at least as new as what any member holds, and it finishes.
+        setup.set_down(&[]);
+        combiner.check_state(&state, Some(&second)).unwrap();
+        combiner.record_state(&state, &second).unwrap();
+
+        // Two of three are enough for both.
+        let third = version(3, b"three used");
+        setup.set_down(&[3]);
+        combiner.record_state(&state, &third).unwrap();
+        combiner.check_state(&state, Some(&third)).unwrap();
+
+        // Whichever two answer at a start, one of them was among the two
+        // that took the third version. The member that missed it cannot
+        // vouch for the second.
+        setup.set_down(&[1]);
+        assert!(matches!(
+            combiner.check_state(&state, Some(&second)),
+            Err(Error::RolledBack)
+        ));
+        combiner.check_state(&state, Some(&third)).unwrap();
+        setup.set_down(&[2]);
+        assert!(matches!(
+            combiner.check_state(&state, Some(&second)),
+            Err(Error::RolledBack)
+        ));
+    }
+
+    #[test]
+    fn only_the_groups_combiner_records_a_state() {
+        let setup = setup();
+        let state = crate::state::id(b"attempts");
+        let first = version(1, b"one used");
+        let stranger = machine();
+        let combiner = setup.combiner_as(&stranger);
+        assert!(matches!(
+            combiner.record_state(&state, &first),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        assert!(matches!(
+            combiner.check_state(&state, None),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        // Nothing was recorded.
+        let combiner = setup.combiner_as(&setup.combiner);
+        combiner.check_state(&state, None).unwrap();
     }
 }

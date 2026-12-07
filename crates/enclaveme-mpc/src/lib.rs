@@ -25,6 +25,9 @@
 //!   collecting enough shares for each use. It also deals the keys again:
 //!   to the same group to refresh the shares, to another to change who
 //!   holds them, or to a second one as a backup.
+//! - [`state`] has the members remember which version of an enclave's
+//!   state is the latest, so that an old copy put back in its storage is
+//!   noticed.
 //!
 //! Every protocol here is written down in the crate's `SPEC.md` before it is
 //! implemented.
@@ -39,4 +42,5 @@ pub mod member;
 pub mod purpose;
 pub mod release;
 pub mod sharing;
+pub mod state;
 pub mod vouch;

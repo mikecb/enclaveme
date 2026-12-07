@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 34** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 35** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -79,10 +79,10 @@ approves the request.** What each needs from the library:
 |---|---|---|
 | 1. Policy-gated decryption | Shares released to an attested enclave; policy checks signed tokens and warrants | 7.2 SharedAtRest with attested combiner; 7.3 secret release; 7.11 approving each use |
 | 2. KYC-backed identity | Enclave-held keys; blind signatures, OPRF, unlinkable presentations, revocation | Keys: 5.2. **The identity protocols: gap** |
-| 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare; 7.11 the recovery role. **Chain signature schemes, rollback-proof state: gaps** |
-| 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare. **Rollback-proof state: gap** |
+| 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare; 7.11 the recovery role; 7.12 state that cannot be put back, for a delay the application keeps. **Chain signature schemes: gap** |
+| 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare, 7.12 state that cannot be put back |
 | 5. Confidential AI inference | Key release to an attested CPU and GPU; encrypting to an attested enclave's key | 4.2, 7.3 secret release. **Encrypt-to-enclave: planned late (attested channels)** |
-| 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release. **Rollback-proof state: gap** |
+| 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release, 7.12 state that cannot be put back |
 | 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.11 backup and approving each use. **Chain signature schemes, agreed state across parties: gaps** |
 | 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest, 7.11 approving each use |
 | 9. Heterogeneous-TEE KMS | Threshold root keys across TDX, SEV-SNP and Nitro; refresh; verifying every vendor's evidence | 7.3 *t*-of-*n* across TEEs, 7.4 refresh, `enclaveme-verify` |
@@ -122,8 +122,8 @@ What follows from this (decisions):
   old disk image. SNP, TDX and Nitro offer no monotonic counter. Decision:
   a separate, minimal primitive in `enclaveme-mpc`, not part of
   `KeyEnclave`: a monotonic counter with a state digest, kept by a quorum
-  of parties who each sign what they have seen and refuse anything older
-  (7.4). TPM counters are not relied on: a TPM's non-volatile memory wears
+  of parties who each remember the latest they were told of and refuse
+  anything older (7.4; built as 7.12). TPM counters are not relied on: a TPM's non-volatile memory wears
   out and is throttled, which rules it out for anything updated per
   request, such as a privacy budget or a rate limit.
 - **Signature schemes blockchains accept.** Use cases 3 and 7 need
@@ -1324,15 +1324,15 @@ do not show evidence yet (7.11).
   cannot be reused for a different request (2.1).
 - **Rollback-proof state** is a separate small primitive, not part of
   `KeyEnclave` (2.1). An enclave that keeps a counter or a budget stores
-  its state wherever it likes and registers each change with the parties:
-  a name, a version one higher than the last, and a digest of the state.
-  A party accepts a version only if it is newer than what it holds, and
-  signs what it accepted. A change counts once a quorum has signed it;
-  after a restart the enclave asks a quorum for the latest version and
-  refuses to run on anything older. Quorums must overlap (more than half
-  the parties), or two halves could each be shown a different history.
-  The parties see versions and digests, never the state. Detailed design
-  to follow with the milestone.
+  its state itself and registers each change with the parties: an id, a
+  number higher than the last, and a digest of what it stored. A party
+  accepts a version only if it is newer than what it holds. A change
+  counts once more than half of the parties have accepted it; after a
+  restart the enclave asks them for the latest version and refuses to run
+  on anything else. Quorums must overlap (more than half the parties), or
+  two halves could each be shown a different history. The parties see
+  numbers and digests, never the state. Built as `enclaveme::mpc::State`
+  (7.12).
 
 What exists so far is narrower than the rest of this sketch. The
 long-running party is `enclaveme_mpc::member::Member`: it holds a share
@@ -1831,8 +1831,8 @@ does not give":
   approves one signature gives the combiner its share of the signing key.
   Only Threshold keys (6.3), which are never put together, change that.
 - **Each member decides alone.** It does not learn who else was asked,
-  and nothing counts uses, limits their rate or delays them. Those need
-  the rollback-proof state of 7.4.
+  and nothing counts uses, limits their rate or delays them. The state
+  for that is there now (7.12), and nothing is built on it yet.
 - **A member does not check an approval itself.** It hands the note to
   the application's check. A ready-made check for signatures by named
   approvers over the purpose would fit here, and is not written.
@@ -1853,11 +1853,93 @@ does not give":
   backup.** After a refresh, a copy from before it names shares the
   members have forgotten. With a backup, restoring from an old copy
   brings back the keys as that copy knew them, and shares dealt since
-  are not cleared up. State that cannot be put back (7.4) is what will
-  catch both.
+  are not cleared up. State that cannot be put back (7.12) could catch
+  both, and the records are not kept that way yet.
 - **Refreshing is not scheduled.** It happens when the application asks.
 - **One connection per member per use.** Nothing is kept open or done in
   parallel.
+
+### 7.12 State that cannot be put back
+
+Sealing shows that an enclave wrote a state, and not that it is the
+latest one it wrote: whoever runs the machine can put back last week's
+file, and the attempts are unused again. The members of a group therefore
+remember which version of each of their combiner's states is the latest
+(specification, section 11).
+
+```rust
+let local = enclaveme::detect()?;
+let mut attempts = enclaveme::mpc::State::open(&local, "group.toml", "attempts")?;
+let used = attempts.get().map_or(0, |value| value[0]);
+attempts.set(&[used + 1])?;                    // count the attempt, then make it
+```
+
+`open` fails with `Error::RolledBack` if the copy on this machine is not
+the latest the members were told of. The members are asked nothing more
+than that: they see an id, a number and a digest, never the value.
+
+Decision: **more than half of the members, and stored before told.** A
+version is a number that only goes up and a digest. The combiner stores a
+new state, tells every member, and acts on it only once more than half
+have taken it. When it starts it asks every member what they hold, needs
+more than half to answer, and refuses its stored state if any answer is
+newer, or has the same number and another digest. Two sets of more than
+half share a member, and a member's number never goes down, so a recorded
+version is always found.
+
+- **Stored first.** Whatever a member was told of is already on the
+  combiner's disk. A combiner that stops between storing and recording
+  finds the new state when it starts and records it then; it is never
+  locked out by its own crash.
+- **Any one newer answer refuses.** The combiner does not weigh answers
+  or wait for a majority to disagree with it. A member is trusted not to
+  invent versions, as it is trusted to keep its share.
+- **The threshold is not used.** How many members must be reached to
+  record a state is about overlap, not about secrecy, so it is more than
+  half whatever *t* is. Recovery members count: they remember versions
+  like any other.
+- **The digest is of the sealed bytes.** A digest of a counter can be
+  guessed by a member; a digest of a sealed blob cannot, and it ties the
+  version to that one blob.
+
+Decision: **answers are not signed.** The earlier plan had each party
+sign what it accepted. The only one who has to believe an answer is the
+combiner, which hears it over a channel that already says which member is
+speaking (7.5). A signature would be for showing somebody else that a
+version was recorded, which nothing needs yet, and costs an ML-DSA
+signature per member per change.
+
+Decision: **the value is sealed by the group.** `State` keeps the value in
+the combiner's store, sealed with the group's sealing key and with the
+state's id and number under the seal. A combiner in a confidential VM,
+whose own keys do not outlast the process, can therefore keep state. A
+record that does not unseal is nobody's writing, and the members are not
+told of it; otherwise whoever holds the disk could write a version no
+member has heard of and have it recorded over the real one.
+
+What this step leaves open, each written into the specification's "what it
+does not give":
+
+- **Enough members put back too.** A member's versions are a file on its
+  machine. If every member took the latest version, more than half of
+  them have to be put back as well. If only just over half took it, one
+  is enough (two, when the group is even).
+- **It notices and does not repair.** A state that fails stays refused,
+  and the members hold no copy. What a fresh start means is for the
+  application, under a new name.
+- **Versions do not move with the keys.** After a reshare the new group
+  knows of no states. Opening each state with the new file records it
+  there; until then an old copy would pass.
+- **One writer.** Of two processes that change the same state, the one
+  that finds the other's writing stops. If both write at the same moment
+  the state is refused for both from then on.
+- **A second combiner can stop the first.** Whoever passes for the
+  combiner can record a higher number for a state.
+- **Nothing is built on it yet.** Counting uses of a key, rate limits
+  and delays are the application's to build from a `State`. The
+  combiner's own records of its keys are not kept this way either.
+- **Not for every message.** A change is a request to every member and a
+  use of the sealing key.
 
 ## 8. Sealed blob format
 
@@ -1965,7 +2047,7 @@ act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
 `LevelUnavailable { axis, required, available }` (5.9), `InvalidName`,
 `InvalidInput`, `VerificationFailed`, `UnsealFailed`,
 `QuorumUnavailable { have, need }`, `ShareRejected { party }`,
-`Refused { reason }`, `ToolMissing { tool, hint }`, `Store`,
+`RolledBack` (7.12), `Refused { reason }`, `ToolMissing { tool, hint }`, `Store`,
 `Backend { source }`. No backend error types
 leak into the public API.
 
@@ -2152,7 +2234,11 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    Backup (7.11): a second set of shares of every key, held by a second
    group whose machines can be switched off, and a restore from it to a
    new group when the first is lost.
-   *Next:* rollback-proof state kept by a quorum (7.4).
+   State that cannot be put back (7.12): the members remember the latest
+   version of a value the combiner keeps, and a copy that is not the
+   latest is refused.
+   *Next:* the combiner's own records kept that way, and limits on the
+   use of a key built on it (7.12).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2231,7 +2317,7 @@ PQ Threshold mode.
 | 42 | Compute level axes | Confidentiality and integrity are separate axes sharing one ladder (5.9) |
 | 43 | Use cases | The nine in USE_CASES.md are the target; attested secret release is built right after the minimal verifier (2.1) |
 | 44 | Party policy | Parties run an application check before taking part, through a hook on `Party`, with the request bound into the session transcript; for roles see 69. `enclaveme-mpc` is not a policy engine (2.1, 7.4) |
-| 45 | Rollback-proof state | A separate minimal primitive, not part of `KeyEnclave`: a versioned counter and state digest signed by a quorum of parties. TPM counters are not relied on (wear and throttling) (2.1, 7.4) |
+| 45 | Rollback-proof state | A separate minimal primitive, not part of `KeyEnclave`: a versioned counter and state digest kept by a quorum of parties; for signing see 74. TPM counters are not relied on (wear and throttling) (2.1, 7.4) |
 | 46 | Blockchain signatures | None for now; added when chains move to post-quantum signatures |
 | 47 | Encrypting to an attested enclave | Ships with the minimal verifier |
 | 48 | Identity protocols | Blind signatures, OPRFs and credentials are out of scope for now |
@@ -2259,6 +2345,9 @@ PQ Threshold mode.
 | 70 | Where a key may move | A member gives its share for a reshare only to its own group or one it was told of, so a combiner cannot move a key to members of its choosing (7.11) |
 | 71 | Backup | A second dealing of the secret to a second group, made by the combiner and checked by each holder; restoring is a reshare from it. No new messages. Shares encrypted to a backup key (PVE) are left for Threshold keys, where they wait for a post-quantum-sound proof (7.4, 7.11) |
 | 72 | A backup and the life of a key | A backup stays good through refreshes and moves and is replaced only by making it again; any copy of the combiner's records taken since it was made is enough to restore; a key with a backup is not deleted until the backup is forgotten (7.11) |
+| 73 | Recording a state | A version is a number that only goes up and a digest of the stored bytes. The combiner stores a change, tells every member, and acts once more than half have taken it; at a start it refuses a stored state if any member holds a newer version or another with the same number (7.12) |
+| 74 | Answers about a state | Not signed: the channel says which member answered, and nobody but the combiner has to believe it (7.12) |
+| 75 | `mpc::State` | A value in the combiner's store, sealed by the group with its id and number under the seal; `Error::RolledBack` when the copy is not the latest. A record that does not unseal is never recorded with the members (7.12) |
 
 ## 15. Open questions
 

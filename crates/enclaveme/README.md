@@ -75,6 +75,12 @@ enclaveme::mpc::reshare(&local, "old-group.toml", "group.toml")?;
 enclaveme::mpc::backup(&local, "group.toml", "backup.toml")?;
 // If the group is lost: the same keys, from the backup, to a new group.
 enclaveme::mpc::reshare(&local, "backup.toml", "new-group.toml")?;
+
+// A value that cannot be put back to an older one: the members remember
+// which version is the latest, and an older copy of the file does not open.
+let mut attempts = enclaveme::mpc::State::open(&local, "group.toml", "attempts")?;
+let used = attempts.get().map_or(0, |value| value[0]);
+attempts.set(&[used + 1])?;                             // count the attempt, then make it
 ```
 
 Each time a member is asked for its share it is told what for, and its own
@@ -137,6 +143,16 @@ What to know:
   loses the keys.
 - **A key with a backup cannot be deleted** until the backup has been
   forgotten (`enclaveme::mpc::forget_backup`), which needs its members.
+- **A `State` is changed before the change is acted on**, and acted on
+  only if `set` succeeded. Opening and changing one each need more than
+  half of the members. The members see that it changed, never its value.
+- **A `State` that was put back stays refused**, and nobody holds another
+  copy: this notices, and does not repair. Its file is `key-_s-….bin` in
+  the store directory. One process changes it at a time.
+- **The members' memory of a `State` is a file on each of them**, and does
+  not move with a reshare. Open each `State` with the new file straight
+  after one. Someone who can put back the files of more than half of the
+  members as well as the combiner's can put a `State` back.
 - A setting the file does not know is an error.
 - Tested with processes that have no hardware evidence only. The feature's TLS
   library needs a C compiler to build.

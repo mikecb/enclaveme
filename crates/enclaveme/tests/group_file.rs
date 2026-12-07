@@ -333,6 +333,71 @@ fn keys_are_backed_up_and_brought_back_from_files() {
 }
 
 #[test]
+fn a_state_that_was_put_back_is_refused() {
+    let machines = Machines::new();
+    let file = machines.dirs[4].path().join("group.toml");
+    let locals: Vec<&Enclave> = machines.members.iter().collect();
+    start_group(&file, &locals, "", &machines.plain_combiner(), |local| {
+        mpc::Member::open(local, &file).unwrap()
+    });
+    let local = &machines.combiner;
+    let open = |name: &str| mpc::State::open(local, &file, name);
+
+    // A value that was never set is empty. It is kept across restarts
+    // once it is.
+    let mut attempts = open("attempts").unwrap();
+    assert_eq!(attempts.get(), None);
+    attempts.set(b"1").unwrap();
+    attempts.set(b"2").unwrap();
+    assert_eq!(attempts.get(), Some(&b"2"[..]));
+    drop(attempts);
+
+    // Whoever runs the machine keeps a copy of the file, to put back
+    // once more attempts have been used.
+    let stored = machines.dirs[3].path().join("key-_s-attempts.bin");
+    let old = std::fs::read(&stored).unwrap();
+    let mut attempts = open("attempts").unwrap();
+    assert_eq!(attempts.get(), Some(&b"2"[..]));
+    attempts.set(b"3").unwrap();
+    drop(attempts);
+    let latest = std::fs::read(&stored).unwrap();
+
+    // The old copy is the combiner's own writing, and is refused: the
+    // members know of a later one. So is no copy at all.
+    std::fs::write(&stored, &old).unwrap();
+    assert!(matches!(open("attempts"), Err(Error::RolledBack)));
+    assert!(matches!(open("attempts"), Err(Error::RolledBack)));
+    std::fs::remove_file(&stored).unwrap();
+    assert!(matches!(open("attempts"), Err(Error::RolledBack)));
+
+    // A copy that was changed is nobody's writing, and the members are
+    // not told of it: the latest still opens afterwards.
+    let mut changed = latest.clone();
+    changed[1..9].copy_from_slice(&9u64.to_be_bytes());
+    std::fs::write(&stored, &changed).unwrap();
+    assert!(matches!(open("attempts"), Err(Error::UnsealFailed)));
+    std::fs::write(&stored, &latest).unwrap();
+    let mut attempts = open("attempts").unwrap();
+    assert_eq!(attempts.get(), Some(&b"3"[..]));
+
+    attempts.set(b"4").unwrap();
+    drop(attempts);
+
+    // Of two that change the same value, the one that is behind is
+    // refused, and the value is as the other left it.
+    let (mut first, mut second) = (open("budget").unwrap(), open("budget").unwrap());
+    first.set(b"10").unwrap();
+    assert!(matches!(second.set(b"99"), Err(Error::RolledBack)));
+    let mut second = open("budget").unwrap();
+    first.set(b"9").unwrap();
+    assert!(matches!(second.set(b"99"), Err(Error::RolledBack)));
+    assert_eq!(open("budget").unwrap().get(), Some(&b"9"[..]));
+
+    // A name is checked like a key's.
+    assert!(matches!(open("no/such"), Err(Error::InvalidName)));
+}
+
+#[test]
 fn members_keep_to_their_roles_and_approve_each_use() {
     // Any two of three. The third member's share is for recovery only,
     // and the other two sign nothing they have not been shown a ticket
