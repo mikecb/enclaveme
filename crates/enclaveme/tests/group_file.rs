@@ -1,7 +1,7 @@
 //! A group set up from one file: `enclaveme::mpc`.
 #![cfg(all(feature = "software", feature = "mpc"))]
 
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use enclaveme::{Config, Enclave, Error, MemoryStore, Protection, mpc};
@@ -18,6 +18,8 @@ struct Machines {
     dirs: Vec<TempDir>,
     members: Vec<Enclave>,
     listeners: Vec<TcpListener>,
+    /// Where each member listens.
+    addresses: Vec<SocketAddr>,
     combiner: Enclave,
 }
 
@@ -25,11 +27,16 @@ impl Machines {
     /// Three machines to hold shares and one to use the keys.
     fn new() -> Self {
         let dirs: Vec<TempDir> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
         Machines {
             members: dirs[..3].iter().map(|dir| machine(dir.path())).collect(),
-            listeners: (0..3)
-                .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            addresses: listeners
+                .iter()
+                .map(|listener| listener.local_addr().unwrap())
                 .collect(),
+            listeners,
             combiner: machine(dirs[3].path()),
             dirs,
         }
@@ -37,7 +44,12 @@ impl Machines {
 
     /// Writes the group's file with this `[combiner]` section.
     fn file(&self, combiner: &str) -> PathBuf {
-        let members: Vec<_> = self.members.iter().zip(&self.listeners).collect();
+        let members: Vec<_> = self
+            .members
+            .iter()
+            .zip(&self.addresses)
+            .map(|(local, address)| (local, *address, ""))
+            .collect();
         let path = self.dirs[4].path().join("group.toml");
         write_file(&path, 2, &members, combiner);
         path
@@ -64,14 +76,18 @@ impl Machines {
     }
 }
 
-/// Writes a group's file: these members, each where its listener is, and
-/// this `[combiner]` section.
-fn write_file(path: &Path, threshold: u8, members: &[(&Enclave, &TcpListener)], combiner: &str) {
+/// Writes a group's file: these members, each with its address and any
+/// further settings, and this `[combiner]` section.
+fn write_file(
+    path: &Path,
+    threshold: u8,
+    members: &[(&Enclave, SocketAddr, &str)],
+    combiner: &str,
+) {
     let mut text = format!("# Any {threshold} of these.\nthreshold = {threshold}\n\n");
-    for (local, listener) in members {
-        let address = listener.local_addr().unwrap();
+    for (local, address, settings) in members {
         let key = mpc::identity(local).unwrap();
-        text += &format!("[[member]]\naddress = \"{address}\"\nkey = \"{key}\"\n\n");
+        text += &format!("[[member]]\naddress = \"{address}\"\nkey = \"{key}\"\n{settings}\n\n");
     }
     text += &format!("[combiner]\n{combiner}");
     std::fs::write(path, text).unwrap();
@@ -117,7 +133,15 @@ fn a_group_is_refreshed_and_changed_from_its_files() {
     let listeners: Vec<TcpListener> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
-    let members: Vec<_> = locals.into_iter().zip(&listeners).collect();
+    let addresses: Vec<SocketAddr> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap())
+        .collect();
+    let members: Vec<_> = locals
+        .into_iter()
+        .zip(&addresses)
+        .map(|(local, address)| (local, *address, ""))
+        .collect();
     let new_file = machines.dirs[4].path().join("new-group.toml");
     write_file(&new_file, 3, &members, &machines.plain_combiner());
     for (local, listener) in locals.into_iter().zip(listeners) {
@@ -130,6 +154,22 @@ fn a_group_is_refreshed_and_changed_from_its_files() {
         mpc::refresh(&machines.combiner, &new_file),
         Err(Error::Store(_))
     ));
+
+    // The members still running with the old file do not know the new
+    // group, and give nothing for a move to it.
+    assert!(matches!(
+        mpc::reshare(&machines.combiner, &file, &new_file),
+        Err(Error::QuorumUnavailable { have: 0, need: 2 })
+    ));
+    // The old group where it is reached now: the members that stayed at
+    // their new addresses. An address is not part of who the group is.
+    let old_members = [
+        (&machines.members[0], addresses[1], ""),
+        (&machines.members[1], addresses[2], ""),
+        (&machines.members[2], machines.addresses[2], ""),
+    ];
+    let file = machines.dirs[4].path().join("old-group.toml");
+    write_file(&file, 2, &old_members, &machines.plain_combiner());
 
     mpc::reshare(&machines.combiner, &file, &new_file).unwrap();
     assert_eq!(shares(&machines.dirs[..3]), [2, 2, 0]);
@@ -151,6 +191,70 @@ fn a_group_is_refreshed_and_changed_from_its_files() {
     again.sign(b"message").unwrap();
     assert_eq!(shares(&machines.dirs[..3]), [2, 2, 0]);
     assert_eq!(shares_in(dir.path()), 2);
+}
+
+#[test]
+fn members_keep_to_their_roles_and_approve_each_use() {
+    // Any two of three. The third member's share is for recovery only,
+    // and the other two sign nothing they have not been shown a ticket
+    // for.
+    let machines = Machines::new();
+    let members: Vec<_> = machines
+        .members
+        .iter()
+        .zip(&machines.addresses)
+        .zip(["", "", "role = \"recovery\""])
+        .map(|((local, address), settings)| (local, *address, settings))
+        .collect();
+    let file = machines.dirs[4].path().join("group.toml");
+    write_file(&file, 2, &members, &machines.plain_combiner());
+    let mut listeners = machines.listeners;
+    for (local, listener) in machines.members.iter().zip(listeners.drain(..)) {
+        let member = mpc::Member::open(local, &file).unwrap().approve(|asking| {
+            let Some(purpose) = asking.purpose() else {
+                return false;
+            };
+            match purpose.operation() {
+                mpc::Operation::Sign => purpose.note() == b"ticket 4711",
+                mpc::Operation::DealAgain => true,
+                _ => false,
+            }
+        });
+        std::thread::spawn(move || member.listen(&listener));
+    }
+
+    // Without a ticket the key can be made and not used.
+    let bare = mpc::connect(&machines.combiner, &file).unwrap();
+    let key = bare.signing_key("release").unwrap();
+    assert!(matches!(
+        key.sign(b"message"),
+        Err(Error::QuorumUnavailable { have: 0, need: 2 })
+    ));
+
+    // With it, the two full members give their shares for a signature.
+    let message: &[u8] = b"message";
+    let enclave = mpc::connect_with(&machines.combiner, &file, move |purpose| {
+        match purpose.is_about(message) {
+            true => b"ticket 4711".to_vec(),
+            false => b"no ticket".to_vec(),
+        }
+    })
+    .unwrap();
+    let ticketed = enclave.signing_key("release").unwrap();
+    let signature = ticketed.sign(message).unwrap();
+    key.public_key().verify(message, &signature).unwrap();
+    assert!(matches!(
+        ticketed.sign(b"another message"),
+        Err(Error::QuorumUnavailable { have: 0, need: 2 })
+    ));
+
+    // The recovery member holds a share like the others, and gives it
+    // for a refresh.
+    assert_eq!(shares_in(machines.dirs[2].path()), 1);
+    mpc::refresh(&machines.combiner, &file).unwrap();
+    assert_eq!(shares_in(machines.dirs[2].path()), 1);
+    let signature = ticketed.sign(message).unwrap();
+    key.public_key().verify(message, &signature).unwrap();
 }
 
 #[test]

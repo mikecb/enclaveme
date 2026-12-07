@@ -33,7 +33,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Splitting a secret among parties, with shares each party can check (`enclaveme-mpc`) | working; [specified](crates/enclaveme-mpc/SPEC.md) and compared with the paper it follows |
 | A party releasing its share only to an attested enclave | working; tested without hardware evidence only |
 | Post-quantum channel between machines (TLS 1.3); delivering shares to parties and collecting their signed acceptances | working; [specified](crates/enclaveme-mpc/SPEC.md); the TLS library needs a C compiler to build |
-| Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; shares can be refreshed and the group changed; no backup yet |
+| Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; each member is told what every use is for and can refuse it; shares can be refreshed and the group changed; no backup yet |
 | Setting a group up from one file, `group.toml` (`enclaveme::mpc`, cargo feature `mpc`) | working; tested without hardware evidence only |
 | A combiner in an enclave proving its identity key to the group with hardware evidence | written; tested without hardware evidence only |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |

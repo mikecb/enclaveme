@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use enclaveme_core::Error;
-use enclaveme_core::seeded::SeedSource;
+use enclaveme_core::seeded::{SeedSource, Use};
 use enclaveme_tpm::{TpmSeeds, Transport};
 
 /// A running software TPM. Its state lives in a directory, so it can be
@@ -120,10 +120,10 @@ fn seeds_come_back_and_differ() {
     let (stored, seed) = seeds.create(b"key/one").unwrap();
     assert_eq!(stored.len(), 33);
     assert_ne!(*seed, [0u8; 32]);
-    assert_eq!(seeds.recover(b"key/one", &stored).unwrap(), seed);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
 
     // Bound to the context, and new every time.
-    assert_ne!(seeds.recover(b"key/two", &stored).unwrap(), seed);
+    assert_ne!(seeds.recover(b"key/two", &stored, Use::Seal).unwrap(), seed);
     let (stored_again, seed_again) = seeds.create(b"key/one").unwrap();
     assert_ne!(stored_again, stored);
     assert_ne!(seed_again, seed);
@@ -132,11 +132,11 @@ fn seeds_come_back_and_differ() {
     // the TPM has been powered off and on.
     drop(seeds);
     let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
-    assert_eq!(seeds.recover(b"key/one", &stored).unwrap(), seed);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
     drop(seeds);
     swtpm.restart();
     let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
-    assert_eq!(seeds.recover(b"key/one", &stored).unwrap(), seed);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
 }
 
 #[test]
@@ -147,7 +147,10 @@ fn another_tpm_gives_other_seeds() {
     let seeds = TpmSeeds::socket(first.socket()).unwrap();
     let (stored, seed) = seeds.create(b"key/one").unwrap();
     let elsewhere = TpmSeeds::socket(second.socket()).unwrap();
-    assert_ne!(elsewhere.recover(b"key/one", &stored).unwrap(), seed);
+    assert_ne!(
+        elsewhere.recover(b"key/one", &stored, Use::Seal).unwrap(),
+        seed
+    );
 }
 
 #[test]
@@ -162,7 +165,7 @@ fn connections_do_not_use_up_key_slots() {
     // A TPM has room for only a few loaded keys.
     for _ in 0..8 {
         let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
-        assert_eq!(seeds.recover(b"key/one", &stored).unwrap(), seed);
+        assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
     }
 }
 
@@ -209,7 +212,7 @@ fn a_key_the_tpm_forgot_is_loaded_again() {
     let (stored, seed) = seeds.create(b"key/one").unwrap();
 
     forget.store(true, Ordering::SeqCst);
-    assert_eq!(seeds.recover(b"key/one", &stored).unwrap(), seed);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
     assert!(!forget.load(Ordering::SeqCst));
 }
 
@@ -224,7 +227,7 @@ fn damaged_records_are_refused() {
     newer[0] = 2;
     for bad in [&[][..], &stored[..32], &newer] {
         assert!(matches!(
-            seeds.recover(b"key/one", bad),
+            seeds.recover(b"key/one", bad, Use::Seal),
             Err(Error::Store(_))
         ));
     }

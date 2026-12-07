@@ -51,7 +51,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use enclaveme_core::seeded::{SeedSource, SeededKeys};
+use enclaveme_core::seeded::{SeedSource, SeededKeys, Use};
 use enclaveme_core::soft::{self, Seed};
 use enclaveme_core::{Error, Protection, Provider, Result};
 use sha2::{Digest, Sha512};
@@ -168,7 +168,7 @@ impl SeedSource for TpmSeeds {
         Ok((stored, seed))
     }
 
-    fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed> {
+    fn recover(&self, context: &[u8], stored: &[u8], _wanted: Use<'_>) -> Result<Seed> {
         match stored.split_first() {
             Some((&VERSION, nonce)) if nonce.len() == NONCE_LEN => self.derive(context, nonce),
             _ => Err(Error::Store(

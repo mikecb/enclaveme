@@ -83,6 +83,7 @@ use enclaveme_verify::{Policy, Rejection, Verified, verify};
 use sha2::{Digest, Sha512};
 
 use crate::channel::{Caller, Channel};
+use crate::purpose::Purpose;
 use crate::sharing::{Dealing, ID_LEN, Share};
 
 /// Length of a challenge, in bytes.
@@ -215,6 +216,18 @@ impl Asking<'_> {
         self.payload
     }
 
+    /// What the share is wanted for, when the request is a combiner's to
+    /// a member of its group: the operation, what it is done on, and the
+    /// application's note (`SPEC.md`, section 9). It is the payload, read.
+    ///
+    /// A [`Member`](crate::member::Member) has already refused a request
+    /// whose payload is not a purpose or that its role does not allow, so
+    /// its check always finds one. `None` from a [`Party`] whose
+    /// application puts something else in the payload.
+    pub fn purpose(&self) -> Option<Purpose<'_>> {
+        Purpose::from_bytes(self.payload)
+    }
+
     /// The dealing whose share is asked for. Its
     /// [`context`](Dealing::context) says what the secret is.
     pub fn dealing(&self) -> &Dealing {
@@ -279,7 +292,7 @@ pub(crate) fn respond(
     dealing: &Dealing,
     share: &Share,
     policy: &Policy,
-    check: Option<&Check>,
+    judge: impl FnOnce(&Asking<'_>) -> core::result::Result<(), Refusal>,
     caller: Option<&Caller>,
 ) -> core::result::Result<Vec<u8>, Refusal> {
     let binding = binding_for(request.challenge, request.dealing_id, request.payload);
@@ -295,9 +308,7 @@ pub(crate) fn respond(
         dealing,
         caller,
     };
-    if check.is_some_and(|check| !check(&asking)) {
-        return Err(Refusal::NotApproved);
-    }
+    judge(&asking)?;
 
     let (ciphertext, secret) =
         soft::encapsulate(request.algorithm, request.public_key).map_err(|_| Refusal::Malformed)?;
@@ -409,9 +420,21 @@ impl Party {
             &self.dealing,
             &self.share,
             &self.policy,
-            self.check.as_ref(),
+            |asking| approved(self.check.as_ref(), asking),
             caller,
         )
+    }
+}
+
+/// The application's check, if there is one, on a request that has passed
+/// everything else.
+pub(crate) fn approved(
+    check: Option<&Check>,
+    asking: &Asking<'_>,
+) -> core::result::Result<(), Refusal> {
+    match check {
+        Some(check) if !check(asking) => Err(Refusal::NotApproved),
+        _ => Ok(()),
     }
 }
 
@@ -527,6 +550,7 @@ pub(crate) fn exchange<S: Read + Write>(
         Some((5, [])) => "its application did not approve the request",
         Some((6, [])) => "it could not complete the release",
         Some((7, [])) => "it does not answer this sender",
+        Some((8, [])) => "it does not give its share for this purpose",
         _ => "for a reason this version does not know",
     };
     Err(Error::Refused { reason })
@@ -558,6 +582,10 @@ pub enum Refusal {
     NotApproved,
     /// The party itself failed, for example its random source.
     Failed(Error),
+    /// The party does not give its share for what the request says it is
+    /// wanted for: its role rules it out, or the key would move to a group
+    /// the party does not know (`SPEC.md`, 9.4).
+    Purpose,
 }
 
 impl Refusal {
@@ -570,6 +598,7 @@ impl Refusal {
             Refusal::Evidence(_) => 4,
             Refusal::NotApproved => 5,
             Refusal::Failed(_) => 6,
+            Refusal::Purpose => 8,
         }
     }
 }
@@ -583,6 +612,7 @@ impl fmt::Display for Refusal {
             Refusal::Evidence(rejection) => write!(f, "the evidence was not accepted: {rejection}"),
             Refusal::NotApproved => f.write_str("the request was not approved"),
             Refusal::Failed(error) => write!(f, "the party failed: {error}"),
+            Refusal::Purpose => f.write_str("the share is not given for this purpose"),
         }
     }
 }

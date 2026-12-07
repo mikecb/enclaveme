@@ -10,8 +10,9 @@ crate is being built in steps. So far it does two things:
 
 - **Keys held by a group.** A signing or decryption key is split across
   machines and used through the ordinary EnclaveMe key API. The key is put
-  back together in one process, the combiner, for each use. The shares can
-  be refreshed, and the group changed, without changing the key.
+  back together in one process, the combiner, for each use, and each
+  member is told what the use is and can refuse it. The shares can be
+  refreshed, and the group changed, without changing the key.
 - **Attested secret release.** A secret is split among parties, and they
   give it back only to an enclave that proves what it is.
 
@@ -169,15 +170,37 @@ let member = member.admit(move |caller| {
 });
 ```
 
-The check on each release (`Member::approve`) sees the same caller, with the
-key that is asked for.
+Every request for a share says what it is for (section 9 of
+[SPEC.md](SPEC.md)): the operation, the SHA-512 digest of the message,
+ciphertext or blob, and a note from the application on the combiner. The
+check on each release (`Member::approve`) sees that, with the same caller
+and the key that is asked for:
+
+```rust
+use enclaveme_mpc::purpose::{Operation, Role};
+
+let member = member.approve(move |asking| {
+    let Some(purpose) = asking.purpose() else { return false };
+    match purpose.operation() {
+        // The note carries whatever the application's approvers signed.
+        Operation::Sign => signed_off(purpose.note(), purpose.subject()),
+        Operation::DealAgain => true,
+        _ => false,
+    }
+});
+
+// A member whose share is only for refreshing keys and moving them:
+let spare = spare.role(Role::Recovery);
+```
 
 The machine that uses the keys has a key enclave like any other:
 
 ```rust
 use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
 
-let combiner = Combiner::tcp(group, identity, keys, tee, &["a:7000", "b:7000", "c:7000"])?;
+let combiner = Combiner::tcp(group, identity, keys, tee, &["a:7000", "b:7000", "c:7000"])?
+    // What the members are shown with each request, beside its purpose.
+    .noting(move |purpose| approvals.for_digest(purpose.subject()));
 let held = Arc::new(VirtualEnclave::new(combiner, store));
 let enclave = Enclave::from_parts(held.clone(), None);
 
@@ -197,8 +220,15 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   place is as good as the enclave the combiner runs in, and no better than
   an ordinary process if it runs in none. Members whose policy asks for no
   level allow that.
-- **A member approves a key, not each signature.** It cannot see what is
-  being signed.
+- **A member is told what each use is, and takes the combiner's word for
+  it.** With *t* shares the combiner has the key. What it says it will do
+  is true if its code is what the members' policy names, and is worth no
+  more than that. A member sees a digest, never the message.
+- **A role is the member's own.** A recovery member gives its share only
+  for a key to be dealt again. Nothing but that member enforces it.
+- **A key moves only to a group its members know**: their own, or one they
+  were told of with `Member::moving_to`. A combiner alone can refresh a
+  key, and cannot move it to members of its choosing.
 - **Making a key needs every member; using it needs *t*.** A refresh needs
   every member too. It deals each key again, so old shares and new do not
   add up, and a share that was lost is replaced. A reshare deals the keys
@@ -218,8 +248,8 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Roles and per-use approval, backup, state that cannot be rolled back, and
-members that show their own evidence. See the project's DESIGN.md, section 7.
+Backup, state that cannot be rolled back, a ready-made check for signed
+approvals, and members that show their own evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.
