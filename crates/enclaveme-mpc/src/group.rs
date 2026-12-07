@@ -162,6 +162,19 @@ impl Group {
         dealing: &Dealing,
         share: &Share,
     ) -> Result<Acceptance> {
+        self.deliver_as(channel, dealing, share, &[])
+    }
+
+    /// [`deliver`](Self::deliver), with `kind` in front of the message: how
+    /// a party that answers several kinds of request is told which this is
+    /// (6.2).
+    pub(crate) fn deliver_as<S: Read + Write>(
+        &self,
+        channel: &mut Channel<S>,
+        dealing: &Dealing,
+        share: &Share,
+        kind: &[u8],
+    ) -> Result<Acceptance> {
         self.fits(dealing)?;
         dealing.check(share)?;
         let party = share.party();
@@ -172,7 +185,9 @@ impl Group {
             ));
         }
 
-        channel.send(&offer(&self.id(), share, dealing))?;
+        let mut message = zeroize::Zeroizing::new(kind.to_vec());
+        message.extend_from_slice(&offer(&self.id(), share, dealing));
+        channel.send(&message)?;
         let answer = channel.receive()?.ok_or(Error::InvalidInput(
             "the channel ended before the party answered",
         ))?;
@@ -182,6 +197,8 @@ impl Group {
             Some((2, [])) => return Err(refused("the sender is not its dealer")),
             Some((3, [])) => return Err(refused("the group is not its own")),
             Some((4, [])) => return Err(refused("the share is not its own or does not check")),
+            Some((6, [])) => return Err(refused("it could not keep the share")),
+            Some((7, [])) => return Err(refused("it does not answer this sender")),
             _ => return Err(refused("for a reason this version does not know")),
         };
         let acceptance = Acceptance {
@@ -215,8 +232,7 @@ impl Group {
         ))?;
         match self.consider(&message, channel.peer(), dealer, party) {
             Ok((dealing, share)) => {
-                let signature = identity
-                    .sign(&[ACCEPT_LABEL, &self.id()[..], &dealing.id(), &[party]].concat())?;
+                let signature = self.accept(identity, &dealing, party)?;
                 channel.send(&[&[0][..], &signature].concat())?;
                 Ok((dealing, share))
             }
@@ -227,9 +243,19 @@ impl Group {
         }
     }
 
+    /// Party `party`'s signature that it accepts `dealing` (5.3, step 4).
+    pub(crate) fn accept(
+        &self,
+        identity: &Identity,
+        dealing: &Dealing,
+        party: u8,
+    ) -> Result<Vec<u8>> {
+        identity.sign(&[ACCEPT_LABEL, &self.id()[..], &dealing.id(), &[party]].concat())
+    }
+
     /// The party's checks of 5.3, in order. On failure, the status to
     /// answer with and the error for the party's own caller.
-    fn consider(
+    pub(crate) fn consider(
         &self,
         message: &[u8],
         sender: Option<&[u8]>,
@@ -292,7 +318,7 @@ impl Group {
         Ok(())
     }
 
-    fn fits(&self, dealing: &Dealing) -> Result<()> {
+    pub(crate) fn fits(&self, dealing: &Dealing) -> Result<()> {
         if dealing.threshold() != self.threshold || dealing.parties() != self.parties() {
             return Err(Error::InvalidInput(
                 "the dealing's threshold and parties are not the group's",

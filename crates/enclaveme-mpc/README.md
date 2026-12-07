@@ -6,9 +6,13 @@ MPC virtual enclave backend for [EnclaveMe](https://github.com/mikecb/enclaveme)
 
 A virtual enclave protects a secret by never having it in one place: each of
 *n* parties holds a share, and any *t* of them can bring the secret back. This
-crate is being built in steps. So far it does attested secret release: a
-secret is split among parties, and they give it back only to an enclave that
-proves what it is.
+crate is being built in steps. So far it does two things:
+
+- **Keys held by a group.** A signing or decryption key is split across
+  machines and used through the ordinary EnclaveMe key API. The key is put
+  back together in one process, the combiner, for each use.
+- **Attested secret release.** A secret is split among parties, and they
+  give it back only to an enclave that proves what it is.
 
 Every protocol is written down in [SPEC.md](SPEC.md) before it is
 implemented: what is computed, why it holds and what it does not give.
@@ -132,8 +136,49 @@ let share = release::ask(&mut channel, &dealing, payload,
     |ciphertext| key.decapsulate(ciphertext))?;
 ```
 
+## Keys held by a group
+
+Each machine that holds shares runs a member. It takes shares from the
+group's combiner and nobody else, keeps them sealed by its own enclave, and
+releases one only when the combiner's evidence meets its policy.
+
+```rust
+use enclaveme_mpc::member::Member;
+
+let identity = Identity::from_key(keys.clone(), &KeyName::new("identity")?)?;
+let policy = Policy::at_least(Level::Hardware).measurement(&combiner_code);
+let member = Member::new(group, identity, &combiner_key, policy, keys, store)?;
+member.listen(&TcpListener::bind("0.0.0.0:7000")?);
+```
+
+The machine that uses the keys has a key enclave like any other:
+
+```rust
+use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
+
+let combiner = Combiner::tcp(group, identity, keys, tee, &["a:7000", "b:7000", "c:7000"])?;
+let enclave = Enclave::from_parts(Arc::new(VirtualEnclave::new(combiner, store)), None);
+
+let key = enclave.signing_key("release")?;   // dealt to the members
+let signature = key.sign(b"message")?;       // any t of them are asked
+key.protection();                            // Protection::SharedAtRest
+```
+
+What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
+
+- **The key is in one place while it is used.** The combiner sees it. That
+  place is as good as the enclave the combiner runs in, and no better than
+  an ordinary process if it runs in none. Members whose policy asks for no
+  level allow that.
+- **A member approves a key, not each signature.** It cannot see what is
+  being signed.
+- **Nothing repairs shares yet.** Making a key needs every member; using it
+  needs *t*; a member that loses its storage has lost its shares.
+- **The combiner's identity key is set up by hand** on every member.
+- Tested with processes that have no hardware evidence only.
+
 ## Not here yet
 
-Roles for parties, identity keys vouched for by hardware evidence, keys
-behind the ordinary `KeyEnclave` API, refresh, reshare and backup. See the
-project's DESIGN.md, section 7.
+Identity keys vouched for by hardware evidence, roles and per-use approval,
+refresh, reshare and backup, and a configuration file in place of the
+set-up code above. See the project's DESIGN.md, section 7.

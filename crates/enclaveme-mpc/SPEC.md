@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are five:
+implemented. So far there are six:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -12,6 +12,7 @@ implemented. So far there are five:
    profile of TLS 1.3.
 4. Release (2) carried over a channel (3).
 5. Groups of parties, getting each party its share, and their acceptances.
+6. A key held by a group: made, used and removed by a combiner.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -914,3 +915,196 @@ Group id:
 1a81f20862aef44a5d93be2404eaeb8d3e3ed49f463bcc3a96dc17649a610a6d
 ebf00ffed4f034f42bdc705bf43892d2c4b44fbc587a30b81db2628a655f2364
 ```
+
+## 6. Keys held by a group, version 1
+
+### 6.1 What it does
+
+A group (section 5) holds a 32-byte secret for a **combiner**. The secret
+is the seed of an ML-DSA or ML-KEM key, or a key for sealing data. Between
+uses it exists only as shares, one with each party.
+
+- To **make** a key, the combiner picks the secret, deals it to the group
+  and forgets it.
+- To **use** it, the combiner asks *t* parties for their shares, puts the
+  secret back together, does one operation with it and forgets it again.
+- To **remove** it, the combiner tells the parties to forget their shares.
+
+This is the *SharedAtRest* protection mode (DESIGN.md, 6.3). The secret is
+in one place, the combiner, while it is made and while it is used. Section
+6.8 says what follows from that.
+
+The parties know the combiner two ways, and require both: by its identity
+key (3.2), and by the evidence it shows when it asks for a share
+(section 2).
+
+### 6.2 What a party holds and answers
+
+A party holds:
+
+- the group, its own identity key, and its number *i* in the group;
+- the **combiner's identity key**;
+- a **policy** for the combiner's evidence (2.3), and optionally an
+  application check;
+- any number of shares, at most one for each dealing, each kept with its
+  dealing.
+
+The party is the responder of channels (section 3). On a channel it
+answers requests one after another, each one message, with one message.
+
+**The sender rule.** If the initiator of the channel did not prove the
+combiner's identity key, the party answers every request with the single
+byte `07` and does nothing else.
+
+Otherwise a request is `kind` ‖ body:
+
+| `kind` | Meaning | Body | Answer |
+|---|---|---|---|
+| `01` | Give me a challenge | empty | as 4.2 |
+| `02` | Release your share | the request of 2.3 | as 4.2 |
+| `03` | Take this share | the message of 5.3, step 2 | as 5.3, step 4 |
+| `04` | Forget your share | a dealing id (64 bytes) | below |
+
+Any other `kind` is answered with `01`.
+
+**Release (`02`).** The party decides as in 2.3, step 3, with one
+difference: "the dealing" is whichever of its dealings has the id in the
+request. If it holds none with that id the answer is `03`. The application
+check, if there is one, is given the verified evidence, the payload and
+that dealing.
+
+**Take (`03`).** The party decides as in 5.3, step 3, with the combiner as
+its dealer. Before it answers `00` it stores the share and the dealing. If
+it already holds a share of that dealing it keeps the one it has and
+answers `00` as before: a share that checks against a dealing is the same
+share. If it cannot store the share or sign, it answers `06`.
+
+**Forget (`04`).** The party removes its share of the dealing with that
+id, if it holds one, and answers:
+
+| `status` | Meaning |
+|---|---|
+| `00` | The party now holds no share of that dealing |
+| `01` | The request could not be read |
+| `06` | The party itself failed, for example its storage |
+
+### 6.3 Making a key
+
+**1.** The combiner chooses a **context** of at most 255 bytes that says
+which key this is, and 32 random bytes, the secret.
+
+**2.** It deals the secret (1.3) with the group's *t* and *n* and that
+context.
+
+**3.** It gives each party its share: a channel to party *i*, expecting the
+group's *i*-th key and proving its own identity key, and a `03` request.
+
+**4.** When every party has accepted (5.4) the key exists. The combiner
+works out whatever is public about it, such as the public key, and then
+erases the secret and the shares. What it keeps is the dealing, which is
+not secret. The acceptances need not be kept.
+
+**5.** If any party refuses or cannot be reached, there is no key. The
+combiner erases the secret and the shares, and sends a `04` request for
+that dealing to every party it can reach.
+
+### 6.4 Using a key
+
+**1.** The combiner takes the dealing it kept, and checks that its *t* and
+*n* are the group's and that its context is that of the key it means to
+use.
+
+**2.** It asks parties for their shares, in any order, until it has *t*:
+a channel to party *i* as in 6.3, a `01` request, then a `02` request made
+as section 2 says. The payload is empty in this version. A party that
+refuses or cannot be reached is passed over.
+
+**3.** With *t* shares it combines them (1.5), does the one operation, and
+erases the secret and the shares. With fewer, the use fails.
+
+### 6.5 Removing a key
+
+The combiner sends a `04` request for the key's dealing to every party.
+The key is **removed** once *n* − *t* + 1 parties have answered `00`: fewer
+than *t* shares are left. Only then does the combiner drop the dealing.
+Until then it keeps the dealing and may try again.
+
+### 6.6 Rules for using it
+
+- **Every party must hold the group and the combiner's identity key from
+  somewhere it trusts.**
+- **The policy is where a group says what the combiner must be.** It
+  should name the code and a level above none (2.4). A group that wants a
+  combiner with no TEE says so by giving a policy that asks for no level.
+  Then the combiner's identity key is all that keeps the shares in, and
+  the key is no better protected in use than the machine the combiner
+  runs on.
+- **The context must tell keys apart.** It names at least the key and its
+  algorithm, so that what the combiner kept for one key cannot be passed
+  off as another's.
+- **One secret, one dealing** (1.7). Each key has a dealing of its own. A
+  secret is never dealt a second time.
+- **A party keeps each share sealed by its own machine's enclave**, where
+  it has one, and never writes it down unprotected.
+- **The combiner erases** the secret and the shares after every step that
+  used them.
+
+### 6.7 Why it holds
+
+**Between uses, nobody has the secret.** The parties hold one share each,
+and fewer than *t* shares say nothing about it (1.8). The combiner holds
+the dealing, which is public.
+
+**Only the combiner can collect shares.** A party answers nobody else (the
+sender rule), so the initiator of the channel holds the combiner's identity
+key. The party then releases only on evidence that meets its policy, to a
+key that evidence vouches for (2.5). Someone who steals the identity key
+still has to show the evidence; someone running the right code elsewhere
+still lacks the identity key.
+
+**The combiner gets the right secret.** Each share it accepts checks
+against the dealing it kept, and *t* such shares give back the secret that
+dealing fixes (1.8). A party cannot make it use another.
+
+**Changing what the combiner kept does not get an attacker a key.**
+Swapping the dealings of two keys fails the context check (6.4, step 1).
+Putting in a dealing of the attacker's own gets no shares: parties hold
+shares only of dealings their combiner gave them.
+
+**Shares cannot be planted or wiped by others.** Taking and forgetting
+shares are behind the sender rule too.
+
+**A removed key is gone.** Once *n* − *t* + 1 honest parties have
+forgotten their shares, the ones that remain say nothing about the secret.
+
+### 6.8 What it does not give
+
+- **The secret is in one place while it is made and while it is used.**
+  The combiner sees it. If the combiner is an attested enclave, that place
+  is as good as the enclave. If it is not, it is an ordinary process.
+- **A party cannot tell one use from another.** The payload is empty, so a
+  party approves a key, not each signature or decryption. Per-use approval
+  comes with roles (DESIGN.md, 2.1).
+- **The combiner's identity key is long-lived and configured by hand.** An
+  enclave whose keys do not outlast a restart gets a new identity key each
+  time, and the parties have to be told. Identity keys vouched for by
+  evidence (DESIGN.md, 7.5) will remove this.
+- **Nothing repairs or renews shares yet.** A share that is lost stays
+  lost, and with *n* − *t* + 1 lost the key is lost. Shares stolen at
+  different times add up. Refresh, resharing and backup come later.
+- **Forgetting is a request.** An honest party follows it. *t* dishonest
+  parties could keep a removed key, as they could take any other.
+- **The combiner's record is not protected against being put back.** An
+  attacker who can write the combiner's storage can delete a dealing, or
+  restore one whose key was removed only in part. Neither gets them a
+  secret.
+- **It is not fast.** Every use opens a channel to each of *t* parties and
+  needs them reachable.
+
+### 6.9 Encodings
+
+This section adds one message, the `04` request; one status, `07`; and
+`06` as a possible answer to a `03` request.
+What the combiner and the parties store is their own business and is not
+part of the protocol. This implementation's combiner keeps the encoded
+dealing (1.6) and nothing else.
