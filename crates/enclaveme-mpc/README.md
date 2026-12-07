@@ -284,7 +284,9 @@ let next = Version::of(number + 1, &new_stored)?;
 combiner.record_state(&id, &next)?;
 ```
 
-The `enclaveme` crate's `mpc::State` does the storing and sealing as well.
+The `enclaveme` crate's `mpc::State` does the storing and sealing as
+well, and its `mpc::Budget` keeps an amount that is spent and cannot be
+unspent.
 What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
 
 - **Stored first, acted on last.** A change is on disk before any member
@@ -302,9 +304,10 @@ What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Limits on the use of a key built on that state, a ready-made check for
-signed approvals, backups that need nobody there when they are made, and members
-that show their own evidence. See the project's DESIGN.md, section 7.
+A record of a key made again from what the members hold, limits on rate
+and delays, a ready-made check for signed approvals, backups that need
+nobody there when they are made, and members that show their own
+evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.

@@ -207,6 +207,18 @@
 //! and enough of them to use the group's sealing key. The members see
 //! that a value changed, and never the value.
 //!
+//! A [`Budget`] is the common case ready made: an amount that is spent
+//! and cannot be unspent.
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! let mut queries = enclaveme::mpc::Budget::open(&local, "group.toml", "queries", 1000)?;
+//! queries.spend(1)?; // fails once a thousand have been spent
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Keys, measurements and machines are written in hexadecimal. Spaces and
 //! line breaks inside them are ignored. A setting the file does not know
 //! is an error, so a misspelt one cannot be silently left out.
@@ -622,6 +634,102 @@ impl State {
     /// and which version.
     fn aad(&self, number: u64) -> Vec<u8> {
         [STATE_LABEL, &self.id, &number.to_be_bytes()].concat()
+    }
+}
+
+/// An amount that can be spent and not unspent: attempts at a PIN, a
+/// privacy budget, a total that may be paid out. It is a [`State`] that
+/// holds how much has been spent, so putting an old file back does not
+/// bring any of it back.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// # let pin_is_right = true;
+/// let local = enclaveme::detect()?;
+/// // Ten attempts at the PIN.
+/// let mut attempts = enclaveme::mpc::Budget::open(&local, "group.toml", "pin-attempts", 10)?;
+/// attempts.spend(1)?; // counted before the PIN is looked at
+/// if pin_is_right {
+///     attempts.reset()?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Budget {
+    state: State,
+    limit: u64,
+    spent: u64,
+}
+
+impl Budget {
+    /// Opens the budget called `name`, of which `limit` may be spent in
+    /// all. The limit is the application's to give, each time; what has
+    /// been spent is kept. A budget shares its names with [`State`].
+    ///
+    /// # Errors
+    ///
+    /// As [`State::open`], and [`Error::InvalidInput`] if the state
+    /// with this name is not a budget.
+    pub fn open(local: &Enclave, group: impl AsRef<Path>, name: &str, limit: u64) -> Result<Self> {
+        let state = State::open(local, group, name)?;
+        let spent = Self::spent(&state)?;
+        Ok(Budget {
+            state,
+            limit,
+            spent,
+        })
+    }
+
+    /// How much is left to spend.
+    pub fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.spent)
+    }
+
+    /// Spends `amount`. Do what it is spent on only once this has
+    /// returned `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitReached`] if less than `amount` is left; nothing is
+    /// spent. Otherwise as [`State::set`]; an amount whose spending
+    /// failed there may count as spent all the same.
+    pub fn spend(&mut self, amount: u64) -> Result<()> {
+        let spent = self
+            .spent
+            .checked_add(amount)
+            .filter(|spent| *spent <= self.limit)
+            .ok_or(Error::LimitReached)?;
+        if amount == 0 {
+            return Ok(());
+        }
+        self.keep(spent)
+    }
+
+    /// Makes the whole budget available again: for a count of wrong
+    /// attempts, after a right one.
+    ///
+    /// # Errors
+    ///
+    /// As [`State::set`].
+    pub fn reset(&mut self) -> Result<()> {
+        self.keep(0)
+    }
+
+    fn keep(&mut self, spent: u64) -> Result<()> {
+        let kept = self.state.set(&spent.to_be_bytes());
+        // Whatever the state holds now counts, recorded or not.
+        self.spent = Self::spent(&self.state)?;
+        kept
+    }
+
+    fn spent(state: &State) -> Result<u64> {
+        match state.get() {
+            None => Ok(0),
+            Some(value) => value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::InvalidInput("the state with this name is not a budget")),
+        }
     }
 }
 

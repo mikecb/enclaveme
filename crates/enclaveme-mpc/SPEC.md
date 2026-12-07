@@ -2002,6 +2002,11 @@ combiner made after it has been recorded.
   not for something that changes with every message.
 - **The parties see when a state changes and how often**, and its id. Not
   its name, unless they can guess it, and never its contents.
+- **One party can stop a state.** A party that answers with a number it
+  was never told makes the stored state look old, and the combiner
+  refuses it for good. A party is trusted not to, as it is trusted to
+  keep its share; but where *n* − *t* parties may fail without a key
+  being lost, here one is enough.
 - **Whoever passes for the combiner can record versions.** A second copy
   of the combiner's code, known by evidence alone (6.8), can stop the
   first one's state by recording a higher number for it.

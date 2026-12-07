@@ -76,11 +76,14 @@ enclaveme::mpc::backup(&local, "group.toml", "backup.toml")?;
 // If the group is lost: the same keys, from the backup, to a new group.
 enclaveme::mpc::reshare(&local, "backup.toml", "new-group.toml")?;
 
-// A value that cannot be put back to an older one: the members remember
-// which version is the latest, and an older copy of the file does not open.
-let mut attempts = enclaveme::mpc::State::open(&local, "group.toml", "attempts")?;
-let used = attempts.get().map_or(0, |value| value[0]);
-attempts.set(&[used + 1])?;                             // count the attempt, then make it
+// A budget that cannot be put back: the members remember which version of
+// it is the latest, and an older copy of its file does not open.
+let mut attempts = enclaveme::mpc::Budget::open(&local, "group.toml", "pin-attempts", 10)?;
+attempts.spend(1)?;                                     // fails after ten; counted before it returns
+
+// The same for any value of the application's own.
+let mut state = enclaveme::mpc::State::open(&local, "group.toml", "not-before")?;
+state.set(b"2027-01-01")?;
 ```
 
 Each time a member is asked for its share it is told what for, and its own
@@ -143,8 +146,10 @@ What to know:
   loses the keys.
 - **A key with a backup cannot be deleted** until the backup has been
   forgotten (`enclaveme::mpc::forget_backup`), which needs its members.
-- **A `State` is changed before the change is acted on**, and acted on
-  only if `set` succeeded. Opening and changing one each need more than
+- **A `Budget` is spent before what it is spent on is done**, and a
+  `State` is changed before the change is acted on: act only if `spend`
+  or `set` succeeded. The limit of a budget is given by the application
+  each time; only what was spent is kept. Opening and changing one each need more than
   half of the members. The members see that it changed, never its value.
 - **A `State` that was put back stays refused**, and nobody holds another
   copy: this notices, and does not repair. Its file is `key-_s-….bin` in

@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 35** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 36** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -80,9 +80,9 @@ approves the request.** What each needs from the library:
 | 1. Policy-gated decryption | Shares released to an attested enclave; policy checks signed tokens and warrants | 7.2 SharedAtRest with attested combiner; 7.3 secret release; 7.11 approving each use |
 | 2. KYC-backed identity | Enclave-held keys; blind signatures, OPRF, unlinkable presentations, revocation | Keys: 5.2. **The identity protocols: gap** |
 | 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare; 7.11 the recovery role; 7.12 state that cannot be put back, for a delay the application keeps. **Chain signature schemes: gap** |
-| 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare, 7.12 state that cannot be put back |
+| 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare, 7.12 a budget of attempts that cannot be put back |
 | 5. Confidential AI inference | Key release to an attested CPU and GPU; encrypting to an attested enclave's key | 4.2, 7.3 secret release. **Encrypt-to-enclave: planned late (attested channels)** |
-| 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release, 7.12 state that cannot be put back |
+| 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release, 7.12 a budget that cannot be put back |
 | 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.11 backup and approving each use. **Chain signature schemes, agreed state across parties: gaps** |
 | 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest, 7.11 approving each use |
 | 9. Heterogeneous-TEE KMS | Threshold root keys across TDX, SEV-SNP and Nitro; refresh; verifying every vendor's evidence | 7.3 *t*-of-*n* across TEEs, 7.4 refresh, `enclaveme-verify` |
@@ -1878,6 +1878,15 @@ attempts.set(&[used + 1])?;                    // count the attempt, then make i
 the latest the members were told of. The members are asked nothing more
 than that: they see an id, a number and a digest, never the value.
 
+The common case is ready made. A `Budget` is a state that holds how much
+has been spent of a limit the application gives:
+
+```rust
+let mut attempts = enclaveme::mpc::Budget::open(&local, "group.toml", "pin-attempts", 10)?;
+attempts.spend(1)?;                            // fails with LimitReached after ten
+if pin_is_right { attempts.reset()?; }
+```
+
 Decision: **more than half of the members, and stored before told.** A
 version is a number that only goes up and a digest. The combiner stores a
 new state, tells every member, and acts on it only once more than half
@@ -1917,9 +1926,31 @@ record that does not unseal is nobody's writing, and the members are not
 told of it; otherwise whoever holds the disk could write a version no
 member has heard of and have it recorded over the real one.
 
+Decision: **a budget is the one limit the library makes.** Attempt
+counters, privacy budgets and totals paid out are all "spend, and never
+unspend", and the mistake to be made with them is to act before the
+spending is recorded; `spend` returns only once it is. The limit is not
+stored: the application's code gives it each time, and the members know
+that code by its measurements. Limits on rate and delays need a clock
+the enclave can trust, and are left to the application until there is
+one.
+
+Decision: **the combiner's records of its keys are not kept this way.**
+They are public and not sealed (7.11), so whoever can put an old record
+back can also write it with a newer number, and a version would catch
+only an honest mistake. Sealing them would put the group's sealing key
+into every use of every key, and into every restore before the keys it
+restores. What an old record does today is fail: it names shares the
+members have forgotten. What would help is for the members to tell a
+combiner which dealing they hold for a key, so that a record can be made
+again from them; that is left open.
+
 What this step leaves open, each written into the specification's "what it
 does not give":
 
+- **One member can stop a state.** A member that answers with a version
+  it was never told of makes the stored copy look old, for good. Losing
+  a key takes more members than that.
 - **Enough members put back too.** A member's versions are a file on its
   machine. If every member took the latest version, more than half of
   them have to be put back as well. If only just over half took it, one
@@ -1935,9 +1966,13 @@ does not give":
   the state is refused for both from then on.
 - **A second combiner can stop the first.** Whoever passes for the
   combiner can record a higher number for a state.
-- **Nothing is built on it yet.** Counting uses of a key, rate limits
-  and delays are the application's to build from a `State`. The
-  combiner's own records of its keys are not kept this way either.
+- **No limit is tied to a key.** A `Budget` is spent by the
+  application's code, before it uses a key or instead of using one. The
+  library does not count the uses of a key itself, and has no rate
+  limits or delays.
+- **A record of a key cannot be made again from the members.** A
+  combiner that lost its records, or has old ones, has lost the keys
+  unless there is a backup and a copy of the records from after it.
 - **Not for every message.** A change is a request to every member and a
   use of the sealing key.
 
@@ -2047,7 +2082,7 @@ act on: `NoEnclave`, `Unsupported { capability }`, `UserCancelled`,
 `LevelUnavailable { axis, required, available }` (5.9), `InvalidName`,
 `InvalidInput`, `VerificationFailed`, `UnsealFailed`,
 `QuorumUnavailable { have, need }`, `ShareRejected { party }`,
-`RolledBack` (7.12), `Refused { reason }`, `ToolMissing { tool, hint }`, `Store`,
+`RolledBack` and `LimitReached` (7.12), `Refused { reason }`, `ToolMissing { tool, hint }`, `Store`,
 `Backend { source }`. No backend error types
 leak into the public API.
 
@@ -2236,9 +2271,12 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    new group when the first is lost.
    State that cannot be put back (7.12): the members remember the latest
    version of a value the combiner keeps, and a copy that is not the
-   latest is refused.
-   *Next:* the combiner's own records kept that way, and limits on the
-   use of a key built on it (7.12).
+   latest is refused. A budget on top of it: an amount that is spent and
+   cannot be unspent.
+   That is all of Track A. *Left open*, in the order they would help
+   most: a record of a key made again from what the members hold; a
+   ready-made check for signed approvals; members that show their own
+   evidence (7.11, 7.12).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2348,6 +2386,8 @@ PQ Threshold mode.
 | 73 | Recording a state | A version is a number that only goes up and a digest of the stored bytes. The combiner stores a change, tells every member, and acts once more than half have taken it; at a start it refuses a stored state if any member holds a newer version or another with the same number (7.12) |
 | 74 | Answers about a state | Not signed: the channel says which member answered, and nobody but the combiner has to believe it (7.12) |
 | 75 | `mpc::State` | A value in the combiner's store, sealed by the group with its id and number under the seal; `Error::RolledBack` when the copy is not the latest. A record that does not unseal is never recorded with the members (7.12) |
+| 76 | `mpc::Budget` | The one ready-made limit: an amount spent through a `State`, recorded before `spend` returns. The limit is the application's code's to give. No rate limits or delays until there is a clock to trust (7.12) |
+| 77 | The combiner's key records | Not versioned by the members: unsealed records could be rewritten with any number, and sealing them would put the sealing key into every use and every restore. Making a record again from the members is left open (7.12) |
 
 ## 15. Open questions
 

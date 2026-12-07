@@ -76,6 +76,8 @@ pub enum Error {
     /// was put back to an older copy, or the state was changed from
     /// somewhere else.
     RolledBack,
+    /// A budget has less left than was asked for.
+    LimitReached,
     /// The other side of a protocol answered, and its answer was no.
     Refused {
         /// Which of its checks failed, in a few words.
@@ -134,6 +136,7 @@ impl fmt::Display for Error {
             Error::RolledBack => {
                 f.write_str("the stored state is not the latest that was recorded")
             }
+            Error::LimitReached => f.write_str("the budget has less left than was asked for"),
             Error::ShareRejected { party } => {
                 write!(f, "the share from party {party} does not match the dealing")
             }

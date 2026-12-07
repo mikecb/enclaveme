@@ -398,6 +398,63 @@ fn a_state_that_was_put_back_is_refused() {
 }
 
 #[test]
+fn a_budget_is_spent_and_not_unspent() {
+    let machines = Machines::new();
+    let file = machines.dirs[4].path().join("group.toml");
+    let locals: Vec<&Enclave> = machines.members.iter().collect();
+    start_group(&file, &locals, "", &machines.plain_combiner(), |local| {
+        mpc::Member::open(local, &file).unwrap()
+    });
+    let local = &machines.combiner;
+    let open = |limit: u64| mpc::Budget::open(local, &file, "attempts", limit);
+
+    let mut attempts = open(3).unwrap();
+    assert_eq!(attempts.left(), 3);
+    attempts.spend(1).unwrap();
+    let stored = machines.dirs[3].path().join("key-_s-attempts.bin");
+    let old = std::fs::read(&stored).unwrap();
+    attempts.spend(1).unwrap();
+    assert_eq!(attempts.left(), 1);
+    // More than is left is not spent at all, and nothing costs nothing.
+    assert!(matches!(attempts.spend(2), Err(Error::LimitReached)));
+    assert!(matches!(attempts.spend(u64::MAX), Err(Error::LimitReached)));
+    attempts.spend(0).unwrap();
+    assert_eq!(attempts.left(), 1);
+    attempts.spend(1).unwrap();
+    assert!(matches!(attempts.spend(1), Err(Error::LimitReached)));
+    drop(attempts);
+
+    // It is spent for good: across a restart, and whatever limit the
+    // application comes back with.
+    assert_eq!(open(3).unwrap().left(), 0);
+    assert_eq!(open(2).unwrap().left(), 0);
+    assert_eq!(open(5).unwrap().left(), 2);
+
+    // Putting back the file from when two were left brings none back.
+    let latest = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, &old).unwrap();
+    assert!(matches!(open(3), Err(Error::RolledBack)));
+    std::fs::write(&stored, &latest).unwrap();
+
+    // After a right attempt the count starts again.
+    let mut attempts = open(3).unwrap();
+    attempts.reset().unwrap();
+    assert_eq!(attempts.left(), 3);
+    drop(attempts);
+    assert_eq!(open(3).unwrap().left(), 3);
+
+    // A state that holds something else is not a budget.
+    mpc::State::open(local, &file, "notes")
+        .unwrap()
+        .set(b"not a number")
+        .unwrap();
+    assert!(matches!(
+        mpc::Budget::open(local, &file, "notes", 3),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn members_keep_to_their_roles_and_approve_each_use() {
     // Any two of three. The third member's share is for recovery only,
     // and the other two sign nothing they have not been shown a ticket
