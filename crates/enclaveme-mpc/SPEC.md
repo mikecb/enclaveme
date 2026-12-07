@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are nine:
+implemented. So far there are ten:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -18,6 +18,8 @@ implemented. So far there are nine:
 8. Dealing a key again: refresh, and reshare to another group.
 9. Saying what a share is wanted for, so that a party can approve each
    use and hold to its role.
+10. Backups: a second set of shares, held by parties that are needed only
+    when it is made and when it is used.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -1089,6 +1091,9 @@ The key is **removed** once *n* − *t* + 1 parties have answered `00`: fewer
 than *t* shares are left. Only then does the combiner drop its record.
 Until then it keeps the record and may try again.
 
+A key that has a backup (section 10) is not removed until the backup has
+been (10.5).
+
 ### 6.6 Rules for using it
 
 - **Every party must hold the group from somewhere it trusts**, and the
@@ -1165,8 +1170,8 @@ forgotten their shares, the ones that remain say nothing about the secret.
   the party's check on the sender narrows it (6.6).
 - **Nothing repairs or renews shares by itself.** A share that is lost
   stays lost until the key is dealt again (section 8), and with
-  *n* − *t* + 1 lost the key is lost. Shares of one dealing stolen at
-  different times add up. Backup comes later.
+  *n* − *t* + 1 lost the key is lost unless it has a backup (section 10).
+  Shares of one dealing stolen at different times add up.
 - **Forgetting is a request.** An honest party follows it. *t* dishonest
   parties could keep a removed key, as they could take any other.
 - **The combiner's record is not protected against being put back.** An
@@ -1183,7 +1188,7 @@ This section adds one message of its own, the `04` request; one status,
 section 7's, and status `08` is section 9's.
 What the combiner and the parties store is their own business and is not
 part of the protocol. This implementation's combiner keeps the record of
-8.8, which holds nothing secret.
+10.9, which holds nothing secret.
 
 ## 7. Identity keys vouched for by evidence, version 1
 
@@ -1328,7 +1333,8 @@ is not this section.
 - the ids of its **retired** dealings: dealings of the same secret that
   are not in use, and of which some party may still hold a share.
 
-A key that has just been made (6.3) has no retired dealings.
+A key that has just been made (6.3) has no retired dealings. Section 10
+adds the key's backups to this.
 
 ### 8.3 Dealing again
 
@@ -1410,7 +1416,8 @@ each of its retired dealings to every party.
   is one share of a dealing the others have forgotten.
 - **The record must be the latest.** A copy of the combiner's records
   from before a refresh names a dealing whose shares are gone. Putting it
-  back loses the key. Copies are taken after a refresh, not before.
+  back loses the key, unless the copy names a backup (10.4). Copies are
+  taken after a refresh, not before.
 - **How often** is for the group to decide: often enough that nobody is
   expected to reach *t* parties' shares between one refresh and the next.
 
@@ -1475,15 +1482,7 @@ asked has said it holds no share of it.
 ### 8.8 Encodings
 
 This section adds no messages. What the combiner stores is its own
-business (6.9); this implementation's record for a key is:
-
-| Field | Bytes |
-|---|---|
-| version, `01` | 1 |
-| id of the group that holds the key | 64 |
-| length of the dealing in use, big-endian | 2 |
-| the dealing in use (1.6) | that many |
-| ids of the retired dealings | 64 each |
+business (6.9); this implementation's record for a key is in 10.9.
 
 ## 9. What a share is asked for: purposes and roles, version 1
 
@@ -1652,3 +1651,201 @@ party of a group, and one status:
 
 A party that is not a group's (sections 2 and 4) takes any payload, as
 before.
+
+## 10. Backups, version 1
+
+### 10.1 What it does
+
+A key held by a group (section 6) can be given a **backup**: a second
+dealing of the same secret, held by a second group, the **backup group**.
+Its parties are needed twice: when the backup is made, and when it is
+used. In between they can be switched off and kept apart.
+
+- **Making a backup** deals the key to the backup group and leaves it
+  where it is. It is section 8's dealing again without the last step:
+  nothing is retired.
+- **Restoring** is a reshare (section 8) that takes the secret from the
+  backup group's shares. It is for when fewer than *t* of the holding
+  group's parties are left.
+
+A backup is of the same kind as what it backs up. Each party of the
+backup group checks its share against the dealing and accepts it (5.4),
+so a backup is known to be whole when it is made, not found out to be
+broken when it is needed. Its shares do not add up with the holding
+group's (8.6), and they are released as any share is: to the combiner,
+against its evidence, for a purpose (section 9).
+
+It adds no messages and nothing to a party. A party of a backup group is
+a party (6.2), usually with the recovery role (9.4).
+
+A backup key that shares are encrypted to, with nobody needed when the
+backup is made, is a different design. To let anyone but the key's holder
+check such a backup needs verifiable encryption, and there is none yet
+that would survive a quantum computer (DESIGN.md, 7.6).
+
+### 10.2 What the combiner keeps for a key
+
+What 8.2 lists, and the key's **backups**: for each, the id of the group
+that holds it and its dealing. A group holds at most one backup of a key,
+and the group that holds the key holds no backup of it.
+
+### 10.3 Making a backup
+
+The combiner must be able to reach the parties of the holding group and
+of the backup group.
+
+**1.** The combiner collects *t* shares from the holding group and
+combines them (6.4). The purpose it gives is "deal again" with the backup
+group's id as the subject (9.2), so each party asked must know the backup
+group (9.4).
+
+**2.** It deals the secret with the backup group's *t* and *n* and the
+same context: a new dealing, B.
+
+**3.** It adds the id of B to the retired dealings and writes the record,
+before any share of B leaves (8.3, step 3).
+
+**4.** It gives each party of the backup group its share of B (6.3, step
+3).
+
+**5.** If every party accepted, the combiner writes the record again, in
+one step: B is the backup group's backup and is no longer retired, and
+the backup that group held before, if any, is retired.
+
+**6.** If any party refused or could not be reached, the record stays as
+step 3 left it. The key and its earlier backups are as they were.
+
+**7.** Either way the combiner erases the secret and the shares, and
+clears up (8.4).
+
+### 10.4 Restoring from a backup
+
+The combiner deals the key again (8.3) with the backup group in the place
+of the holding group. It does this when it is working with a group that
+holds a backup of the key, and cannot reach the group that holds the key.
+
+**1.** It collects *t* shares of the backup's dealing from the backup
+group, as "deal again" to the receiving group, and combines them.
+
+**2 to 7.** As 8.3, steps 2 to 7. At step 5 the receiving group becomes
+the group that holds the key, and the dealing that was in use is retired.
+
+The key's backups are not changed by this. The backup that was used is
+still a backup.
+
+The parties of the group that held the key are not asked to forget
+anything: the combiner is not working with them (8.4).
+
+The receiving group may not be one that holds a backup of the key.
+
+The record this starts from may be an old copy. A backup's dealing does
+not change when the key is refreshed or moved, so any copy of the record
+taken since the backup was made will do.
+
+### 10.5 Removing a backup, and removing a key
+
+To remove a backup, the combiner sends a `04` request for its dealing to
+every party of the backup group. Once *n* − *t* + 1 of them have answered
+`00`, with the backup group's *t* and *n*, the backup is struck off the
+record. If some did not answer, its dealing is added to the retired
+dealings, to be cleared up later (8.4).
+
+A key that has a backup is not removed (6.5). Its backups are removed
+first.
+
+### 10.6 Rules for using it
+
+- **A backup is the key.** Any *t* of its parties, with a combiner they
+  accept, have the secret. Choose them, their *t* and what they require
+  of a combiner as carefully as the holding group's.
+- **Keep the backup's parties apart from the holding group's**, and off
+  the network when they are not needed. A machine that is in both groups
+  holds two shares that do not add up, and is one machine to lose.
+- **Give them the recovery role** (9.4), so that their shares are for
+  dealing the key again and nothing else.
+- **Each side must know the other's group.** The holding group's parties
+  give their shares for a backup only to a backup group they know, and
+  the backup group's parties give theirs for a restore only to a
+  receiving group they know (9.4).
+- **A backup does not follow the key's refreshes, and does not need to.**
+  It stays good however often the key is refreshed or moved. It is also
+  not made new by them: shares of a backup taken at different times add
+  up until the backup is made again.
+- **Make the backup again to refresh it.** The backup group gets a new
+  dealing and forgets the old one. This needs the holding group, as the
+  first time.
+- **Keep a copy of the combiner's records with the backup**, taken after
+  the backup was made. Without a record there are shares and nobody who
+  knows which key they are of. Keys made after the copy are not in it.
+- **A key made after a backup has none** until the backup is made again.
+  A restore leaves such a key as it is, brings back the others, and says
+  that something was left.
+- **One at a time**, as in 8.5.
+
+### 10.7 Why it holds
+
+**The backup is of the same secret.** Its dealing is of the secret
+combined from shares that checked against the dealing in use (1.5), and
+every party of the backup group checked its share against the backup's
+dealing before accepting (5.3).
+
+**It gives nothing to fewer than *t* of its parties, whatever else they
+hold.** The backup's dealing has a polynomial and a mask of its own, so by
+8.6 fewer than *t* shares of it, with fewer than *t* shares of each of the
+key's other dealings, say nothing about the secret.
+
+**It stays good.** A refresh or a reshare replaces the dealing in use and
+retires that one. It asks nobody to forget a backup: a backup's dealing is
+never among the retired dealings, and a record that lists it there is read
+as if it did not (8.5).
+
+**Restoring gives the same key.** The secret combined from the backup's
+shares is the one that was dealt (1.5), and from there on restoring is
+dealing again (8.6).
+
+**Nothing is left behind unlisted.** A backup's dealing is on the record
+from before its first share was sent, as retired until it is accepted and
+as a backup afterwards (8.6).
+
+### 10.8 What it does not give
+
+- **More parties who can take the key.** A backup is a second way to the
+  secret. It is as safe as *t* of its parties and what they require of a
+  combiner.
+- **Nothing for the combiner's records.** They are not secret, and they
+  are not backed up by this. The application copies them.
+- **The group that held the key is not told to forget.** If its parties
+  are not gone but only out of reach, *t* of them still hold the key
+  afterwards. Wipe any that turn up (8.5).
+- **An old copy of the records restores an old state.** Restoring from
+  one brings the keys back as that copy knew them. Shares of dealings
+  made since are not on it, so nobody is asked to forget them, and keys
+  made since are not restored.
+- **A backup is not refreshed with the key** (10.6).
+- **A party cannot tell a backup from a move.** Both are "deal again" to
+  a group it knows (9.7).
+- **A backup can be made without the backup group's parties asking for
+  it.** They take shares from their combiner as any party does (6.2).
+- **Nobody but its parties can check a backup**, and they check when it
+  is made. Whether a party that was switched off still has its share is
+  found out when it is switched on.
+- **Removing a key needs the backup's parties.** A key is not gone while
+  *t* of them hold their shares, so they have to be reached and told to
+  forget.
+
+### 10.9 Encodings
+
+This section adds no messages. This implementation's record for a key
+is:
+
+| Field | Bytes |
+|---|---|
+| version, `02` | 1 |
+| id of the group that holds the key | 64 |
+| length of the dealing in use, big-endian | 2 |
+| the dealing in use (1.6) | that many |
+| number of backups | 1 |
+| for each backup: id of the group that holds it | 64 |
+| for each backup: length of its dealing, big-endian | 2 |
+| for each backup: its dealing | that many |
+| ids of the retired dealings | 64 each |

@@ -12,7 +12,8 @@ crate is being built in steps. So far it does two things:
   machines and used through the ordinary EnclaveMe key API. The key is put
   back together in one process, the combiner, for each use, and each
   member is told what the use is and can refuse it. The shares can be
-  refreshed, and the group changed, without changing the key.
+  refreshed, the group changed, and the key backed up to a second group,
+  without changing the key.
 - **Attested secret release.** A secret is split among parties, and they
   give it back only to an enclave that proves what it is.
 
@@ -212,6 +213,11 @@ key.protection();                            // Protection::SharedAtRest
 held.renew()?;
 // A reshare: a combiner for the new group deals itself the old group's keys.
 VirtualEnclave::new(new_combiner.moving_from(old_combiner), store).renew()?;
+
+// A backup: a second group is dealt the same keys, which stay where they are.
+VirtualEnclave::new(backup_combiner.backing_up(combiner), store).renew()?;
+// A restore, when the first group is lost: a reshare from the backup's group.
+VirtualEnclave::new(new_combiner.moving_from(backup_combiner), copy_of_store).renew()?;
 ```
 
 What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
@@ -234,8 +240,16 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   add up, and a share that was lost is replaced. A reshare deals the keys
   to another group and needs *t* of the old members and all of the new
   (section 8 of [SPEC.md](SPEC.md)).
+- **A backup is a second dealing to a second group** (section 10 of
+  [SPEC.md](SPEC.md)). Its members check and accept their shares as any
+  member does, and can then be switched off. It stays good when the key
+  is refreshed or moved, it is as much the key as the first group's
+  shares are, and a key that has one is not deleted until it is forgotten.
+  Restoring needs a copy of the combiner's records, taken at any time
+  since the backup was made.
 - **The combiner's records must be the latest.** A copy from before a
-  refresh names shares the members have forgotten.
+  refresh names shares the members have forgotten. Without a backup that
+  loses the key.
 - **Known by evidence alone, the combiner is any machine that runs the
   named code** in a good enough place, whoever operates it. A combiner in
   an enclave shows each member the evidence for its identity key on every
@@ -248,8 +262,9 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Backup, state that cannot be rolled back, a ready-made check for signed
-approvals, and members that show their own evidence. See the project's DESIGN.md, section 7.
+State that cannot be rolled back, a ready-made check for signed
+approvals, backups that need nobody there when they are made, and members
+that show their own evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.

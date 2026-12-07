@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 33** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 34** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -83,7 +83,7 @@ approves the request.** What each needs from the library:
 | 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare. **Rollback-proof state: gap** |
 | 5. Confidential AI inference | Key release to an attested CPU and GPU; encrypting to an attested enclave's key | 4.2, 7.3 secret release. **Encrypt-to-enclave: planned late (attested channels)** |
 | 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release. **Rollback-proof state: gap** |
-| 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.4 backup, 7.11 approving each use. **Chain signature schemes, agreed state across parties: gaps** |
+| 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.11 backup and approving each use. **Chain signature schemes, agreed state across parties: gaps** |
 | 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest, 7.11 approving each use |
 | 9. Heterogeneous-TEE KMS | Threshold root keys across TDX, SEV-SNP and Nitro; refresh; verifying every vendor's evidence | 7.3 *t*-of-*n* across TEEs, 7.4 refresh, `enclaveme-verify` |
 
@@ -188,8 +188,10 @@ by Cure53 (December 2024).
 - Its docs recommend protecting stored share blobs with "an HSM, KMS, or
   secure enclave" but leave that to the application. → That gap is exactly
   what `enclaveme` fills: each party's share is sealed by its local enclave.
-- PVE-style verifiable backup of shares. → Adopted as the backup design,
-  encrypting to an ML-KEM key (7.4).
+- PVE-style verifiable backup of shares. → Not adopted for keys the
+  combiner deals: their backup is a second dealing to a second group,
+  which needs no verifiable encryption (7.11). It stays the lead for keys
+  that are never put together (7.6).
 - Constraints: everything it implements is classical (no ML-KEM/ML-DSA in the
   pages read); it needs a custom-patched static OpenSSL 3.6.4; Linux and macOS
   only; not thread-safe. → It cannot be the engine for a pure-Rust,
@@ -1273,12 +1275,20 @@ itself by its identity key, and the combiner is whoever meets the
   (`Member::moving_to`), because a member gives its share for a move only
   to a group it knows (7.11). Both can be run again after a failure and
   carry on.
+- **A backup is another file.** `backup(local, file, backup)` gives the
+  group in the second file a backup of every key of the group in the
+  first, and `reshare(local, backup, new)` brings the keys back from it
+  (7.11). The backup's machines are members like any others, started
+  from their file with `role = "recovery"`, and switched off when the
+  backup is made. `forget_backup(local, backup)` removes it. A file whose
+  members are all for recovery is accepted for this, and refused by
+  `connect`, since no key could be used through it.
 - **A member's role is in the file and is not part of the group.**
   `role = "recovery"` makes a member whose share is only for dealing keys
   again. Each member reads its own role and keeps to it; the combiner
   reads all of them and does not ask a member for what it would refuse.
-  The group's id does not cover roles (7.11), so a file must leave at
-  least *t* full members or it is refused.
+  The group's id does not cover roles (7.11). A file with fewer than *t*
+  full members can hold a backup and is refused for anything else.
 - **Hexadecimal identity keys are long**: 5,184 characters each. A
   shorter form would be a digest of the key, with the keys themselves
   fetched from the machines; that needs the group and the channel to
@@ -1330,8 +1340,8 @@ of each of the group's keys, sealed by its machine's own enclave, and
 answers its combiner (7.11). The virtual enclave is
 `enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave`; the
 `enclaveme::mpc` front above puts both together from the file, behind
-the facade's `mpc` cargo feature, with `refresh` and `reshare` for the
-lifecycle below. The policy hook is `Member::approve`, and what it is
+the facade's `mpc` cargo feature, with `refresh`, `reshare`, `backup` and
+`forget_backup` for the lifecycle below. The policy hook is `Member::approve`, and what it is
 shown of each use is in 7.11. There is no `Transport` trait: with two sides to every
 exchange, the channel of 7.5 over any byte stream is enough, and the
 combiner is given a function that opens a connection to a member.
@@ -1348,9 +1358,13 @@ Key lifecycle:
   Threshold keys, which are never put together, it will be dealerless.
 - **Reshare** — add, remove or replace parties, or change *t*: the same
   step, dealt to another group.
-- **Backup** — each share is verifiably encrypted to a backup key (the PVE
-  idea from cb-mpc), using ML-KEM, so loss of a party is recoverable without
-  trusting whoever holds the backup to have stored the right thing.
+- **Backup** — for SharedAtRest keys, a second dealing of the secret to a
+  second group, whose members are needed only when the backup is made and
+  when it is used (7.11). Each checks its share, so a backup is known to
+  be good without trusting whoever holds it. For Threshold keys, where
+  nobody can deal, each share would be verifiably encrypted to a backup
+  key (the PVE idea from cb-mpc) with ML-KEM; that waits for a proof that
+  is post-quantum sound (7.6).
 
 ### 7.5 Channels between parties
 
@@ -1776,6 +1790,40 @@ choosing: *t* of the holders must have been told of the new group, each
 by its own operator. Members that stay are started with the new file and
 know both; a member that leaves is told with `moving_to`.
 
+Decision: **a backup is a second dealing, to a second group.** The
+combiner collects *t* shares as for any use and deals the same secret
+again to a backup group, without retiring anything (specification,
+section 10). The backup's members check and accept their shares like any
+member, and are needed again only to restore: a reshare that takes the
+secret from the backup's shares when the group that held the key cannot
+be reached. No new messages, and nothing new in a member.
+
+- **Why not shares encrypted to a backup key** (the earlier plan, from
+  cb-mpc's PVE). To let anyone but the key's holder check such a backup
+  takes verifiable encryption, and a post-quantum-sound one is still
+  research (7.6). A SharedAtRest secret is whole at the combiner each
+  time it is used, so the combiner can simply deal it again, and each
+  holder checks its own share against a hash commitment. The price is
+  that the backup's machines must be running when the backup is made.
+- **A backup does not go stale.** It is a dealing of the same secret, so
+  refreshing or moving the key leaves it good. It is also not refreshed
+  by them: making the backup again is what replaces its shares.
+- **It makes an old copy of the records enough.** Restoring needs the
+  combiner's records, which are public. Any copy taken since the backup
+  was made will do, however often the keys were refreshed afterwards.
+  That is the first answer to "an old copy of the combiner's records
+  loses the keys".
+- **The same say for the members.** A backup is "deal again" to the
+  backup group, so the key's members must have been told of that group,
+  and the backup's members of the group a restore goes to. A combiner
+  alone can do neither.
+- **A backup is the key.** *t* of its members with a combiner they accept
+  have every key. They get the recovery role, so the shares are for
+  dealing again only, and are best kept apart and offline.
+- **A key with a backup is not deleted** until the backup has been
+  forgotten, which needs its members. Otherwise "deleted" would mean
+  "still held by the backup".
+
 What this step leaves open, each written into the specification's "what it
 does not give":
 
@@ -1793,11 +1841,20 @@ does not give":
   their evidence.
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
-- **No backup yet.** A lost share is replaced by the next refresh, which
-  needs every member; with *n* − *t* + 1 lost, the key is lost.
-- **An old copy of the combiner's records loses the keys.** After a
-  refresh, a copy from before it names shares the members have forgotten.
-  State that cannot be put back (7.4) is what will catch this.
+- **The combiner's records are not backed up by this.** The application
+  copies them; without a copy a backup is shares of nobody knows what.
+  Having the backup's members keep the records too would close this.
+- **A restore does not reach the group that was lost.** Its machines are
+  not asked to forget. If they were out of reach and not gone, *t* of
+  them still hold the key.
+- **A backup needs its members running when it is made.** A backup to
+  keys alone, with nobody there, needs the verifiable encryption of 7.6.
+- **An old copy of the combiner's records loses keys that have no
+  backup.** After a refresh, a copy from before it names shares the
+  members have forgotten. With a backup, restoring from an old copy
+  brings back the keys as that copy knew them, and shares dealt since
+  are not cleared up. State that cannot be put back (7.4) is what will
+  catch both.
 - **Refreshing is not scheduled.** It happens when the application asks.
 - **One connection per member per use.** Nothing is kept open or done in
   parallel.
@@ -2092,8 +2149,10 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    for, a member's check approves each use, a recovery member's share is
    only for dealing keys again, and a key moves only to a group its
    members know.
-   *Next:* backup.
-   *Then:* rollback-proof state kept by a quorum (7.4).
+   Backup (7.11): a second set of shares of every key, held by a second
+   group whose machines can be switched off, and a restore from it to a
+   new group when the first is lost.
+   *Next:* rollback-proof state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2198,6 +2257,8 @@ PQ Threshold mode.
 | 68 | The purpose of each use | Every request for a share carries the operation, the SHA-512 digest of what it is applied to (or the receiving group's id), and a note from the application. A member refuses a request without one and shows it to the application's check. It is the combiner's word, made true by the combiner's attested code. `SeedSource::recover` is told the use (7.11) |
 | 69 | Roles | *Full* gives a share for anything, *recovery* only for dealing the key again. A role is the member's own setting, enforced by the member and not part of the group's id; `group.toml` carries it so every machine reads the same (7.4, 7.11) |
 | 70 | Where a key may move | A member gives its share for a reshare only to its own group or one it was told of, so a combiner cannot move a key to members of its choosing (7.11) |
+| 71 | Backup | A second dealing of the secret to a second group, made by the combiner and checked by each holder; restoring is a reshare from it. No new messages. Shares encrypted to a backup key (PVE) are left for Threshold keys, where they wait for a post-quantum-sound proof (7.4, 7.11) |
+| 72 | A backup and the life of a key | A backup stays good through refreshes and moves and is replaced only by making it again; any copy of the combiner's records taken since it was made is enough to restore; a key with a backup is not deleted until the backup is forgotten (7.11) |
 
 ## 15. Open questions
 

@@ -23,8 +23,8 @@
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
 //!   collecting enough shares for each use. It also deals the keys again:
-//!   to the same group to refresh the shares, or to another to change who
-//!   holds them.
+//!   to the same group to refresh the shares, to another to change who
+//!   holds them, or to a second one as a backup.
 //!
 //! Every protocol here is written down in the crate's `SPEC.md` before it is
 //! implemented.

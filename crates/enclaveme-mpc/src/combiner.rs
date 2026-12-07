@@ -1,5 +1,5 @@
 //! Keys held by a group, behind the ordinary key API: `SPEC.md`,
-//! sections 6, 8 and 9.
+//! sections 6 and 8 to 10.
 //!
 //! A [`VirtualEnclave`] is a [`KeyEnclave`] whose keys no one machine holds.
 //! Each key's secret is split across the [`Member`]s of a [`Group`]. The
@@ -49,6 +49,10 @@
 //!   member a new share and has the old ones forgotten (section 8). It
 //!   needs every member. Afterwards a copy of the store from before it is
 //!   as good as lost: it names shares that are gone.
+//! - A second group can hold a backup of every key
+//!   ([`Combiner::backing_up`], section 10), and a new group can be dealt
+//!   the keys from it. That needs a copy of the store, taken after the
+//!   backup was made.
 //! - One process deals a key again at a time.
 //! - Each request for a share tells the member what the share is for
 //!   (section 9). [`Combiner::noting`] adds what the application has to
@@ -99,8 +103,8 @@ const RELEASE_ALGORITHMS: [KemAlgorithm; 2] =
 /// How long a member may take to connect or to answer.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Version of the record kept for each key (8.8).
-const RECORD_VERSION: u8 = 1;
+/// Version of the record kept for each key (10.9).
+const RECORD_VERSION: u8 = 2;
 
 /// A group, and how to reach its members.
 struct Holders {
@@ -112,46 +116,100 @@ struct Holders {
     dial: Box<Dial>,
 }
 
-/// What is kept for a key (8.2). None of it is secret.
+/// What is kept for a key (8.2, 10.2). None of it is secret.
 struct Record {
     /// The id of the group that holds the key.
     group: [u8; ID_LEN],
     /// The dealing in use.
     dealing: Dealing,
+    /// The key's backups: at most one for a group, and none for the group
+    /// that holds the key.
+    backups: Vec<Backup>,
     /// Dealings of the same secret that are not in use, and of which a
     /// member may still hold a share.
     retired: Vec<[u8; ID_LEN]>,
 }
 
+/// A second dealing of a key's secret, held by another group (10.1).
+struct Backup {
+    /// The id of the group that holds it.
+    group: [u8; ID_LEN],
+    dealing: Dealing,
+}
+
 impl Record {
     fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let dealing = self.dealing.to_bytes();
-        let len = u16::try_from(dealing.len())
-            .map_err(|_| Error::InvalidInput("the dealing is too long"))?;
+        /// Adds a group's id and the dealing it holds.
+        fn held(bytes: &mut Vec<u8>, group: &[u8; ID_LEN], dealing: &Dealing) -> Result<()> {
+            let dealing = dealing.to_bytes();
+            let len = u16::try_from(dealing.len())
+                .map_err(|_| Error::InvalidInput("the dealing is too long"))?;
+            bytes.extend_from_slice(group);
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(&dealing);
+            Ok(())
+        }
+
         let mut bytes = vec![RECORD_VERSION];
-        bytes.extend_from_slice(&self.group);
-        bytes.extend_from_slice(&len.to_be_bytes());
-        bytes.extend_from_slice(&dealing);
+        held(&mut bytes, &self.group, &self.dealing)?;
+        let backups = u8::try_from(self.backups.len())
+            .map_err(|_| Error::InvalidInput("the key has too many backups"))?;
+        bytes.push(backups);
+        for backup in &self.backups {
+            held(&mut bytes, &backup.group, &backup.dealing)?;
+        }
         bytes.extend(self.retired.iter().flatten());
         Ok(Zeroizing::new(bytes))
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        /// A group's id and the dealing it holds, and what follows them.
+        fn held(bytes: &[u8]) -> Option<([u8; ID_LEN], Dealing, &[u8])> {
+            let (group, rest) = bytes.split_first_chunk::<ID_LEN>()?;
+            let (len, rest) = rest.split_first_chunk::<2>()?;
+            let (dealing, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+            Some((*group, Dealing::from_bytes(dealing).ok()?, rest))
+        }
+
         let (&RECORD_VERSION, rest) = bytes.split_first()? else {
             return None;
         };
-        let (group, rest) = rest.split_first_chunk::<ID_LEN>()?;
-        let (len, rest) = rest.split_first_chunk::<2>()?;
-        let (dealing, retired) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
-        let (retired, []) = retired.as_chunks::<ID_LEN>() else {
+        let (group, dealing, rest) = held(rest)?;
+        let (&count, mut rest) = rest.split_first()?;
+        let mut backups = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let (group, dealing, after) = held(rest)?;
+            backups.push(Backup { group, dealing });
+            rest = after;
+        }
+        let (retired, []) = rest.as_chunks::<ID_LEN>() else {
             return None;
         };
         Some(Record {
-            group: *group,
-            dealing: Dealing::from_bytes(dealing).ok()?,
+            group,
+            dealing,
+            backups,
             retired: retired.to_vec(),
         })
     }
+
+    /// The backup this group holds, by where it is in the list.
+    fn backup_of(&self, group: &[u8; ID_LEN]) -> Option<usize> {
+        self.backups
+            .iter()
+            .position(|backup| backup.group == *group)
+    }
+}
+
+/// What [`SeedSource::renew`] does with each key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    /// Deals it again to this combiner's group (8.3).
+    Move,
+    /// Gives this combiner's group a backup of it (10.3).
+    BackUp,
+    /// Has this combiner's group forget its backup of it (10.5).
+    ForgetBackup,
 }
 
 /// Makes, uses and removes the secrets a group holds, and deals them
@@ -171,11 +229,31 @@ impl Record {
 /// deals to its own group the keys the other holds: a **reshare**, which
 /// adds, removes or replaces members or changes how many are needed. It
 /// needs the threshold of the old members and every one of the new.
+///
+/// # Backups
+///
+/// A combiner that is [`backing_up`](Self::backing_up) another group
+/// gives its own group a **backup** of each key the other holds
+/// (`SPEC.md`, section 10): a second set of shares, which do not add up
+/// with the first. The keys stay where they are. The backup's members
+/// are needed when it is made and when it is used, and can be switched
+/// off in between.
+///
+/// To **restore**, a combiner for a new group is
+/// [`moving_from`](Self::moving_from) the backup's group. It needs the
+/// threshold of the backup's members and every member of the new group.
+/// A copy of the store is needed too, taken at any time since the backup
+/// was made.
+///
+/// A key that has a backup is not deleted until the backup has been
+/// forgotten ([`forgetting_backups`](Self::forgetting_backups)).
 pub struct Combiner {
     /// The group keys are dealt to.
     now: Holders,
-    /// A group whose keys are being moved to this one.
+    /// A group whose keys are being moved to this one, or backed up by it.
     former: Option<Holders>,
+    /// What `renew` does.
+    task: Task,
     /// What the application adds to each request for a share.
     note: Option<Box<Note>>,
     identity: Identity,
@@ -210,6 +288,7 @@ impl Combiner {
                 dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
             },
             former: None,
+            task: Task::Move,
             note: None,
             identity,
             keys,
@@ -253,9 +332,49 @@ impl Combiner {
     /// Members that are in both groups must be running with the new group
     /// before a key is moved: a member takes shares only for the group it
     /// was started with. It goes on giving out the shares it already has.
+    ///
+    /// If the former group holds a backup of a key
+    /// ([`backing_up`](Self::backing_up)) and the group that holds the key
+    /// is not one this combiner reaches, the key is restored from the
+    /// backup: dealt to this combiner's group from the backup's shares.
+    /// The backup stays.
     #[must_use]
     pub fn moving_from(mut self, former: Combiner) -> Self {
         self.former = Some(former.now);
+        self.task = Task::Move;
+        self
+    }
+
+    /// This combiner, for a group that is to hold a backup of the keys
+    /// that `holding`'s group holds (`SPEC.md`, section 10).
+    ///
+    /// [`VirtualEnclave::renew`](SeededKeys::renew) then gives this
+    /// combiner's group a share of each of those keys, of a dealing of its
+    /// own, and leaves the keys where they are. A backup the group already
+    /// had of a key is replaced and forgotten. No key can be made with
+    /// this combiner.
+    ///
+    /// The members of `holding`'s group must know this group
+    /// ([`Member::moving_to`](crate::member::Member::moving_to)), and
+    /// every member of this group must be running. Afterwards they can be
+    /// switched off until the backup is needed.
+    #[must_use]
+    pub fn backing_up(mut self, holding: Combiner) -> Self {
+        self.former = Some(holding.now);
+        self.task = Task::BackUp;
+        self
+    }
+
+    /// This combiner, for a group whose backups are to be forgotten.
+    ///
+    /// [`VirtualEnclave::renew`](SeededKeys::renew) then has this
+    /// combiner's group forget its backup of every key in the store, and
+    /// fails with [`Error::QuorumUnavailable`] at the first whose backup
+    /// so few members forgot that the threshold of them could still hold
+    /// it. No key can be made with this combiner.
+    #[must_use]
+    pub fn forgetting_backups(mut self) -> Self {
+        self.task = Task::ForgetBackup;
         self
     }
 
@@ -263,22 +382,17 @@ impl Combiner {
     /// that it does not ask a member for what its role rules out. Without
     /// this it asks, and is refused.
     ///
+    /// A group with fewer [`Role::Full`] members than its threshold can
+    /// hold keys and cannot use them. That is what the group of a backup
+    /// is for ([`backing_up`](Self::backing_up)).
+    ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] unless there is one role for each member
-    /// and at least the threshold of them are [`Role::Full`]: with fewer,
-    /// no key could be used.
+    /// [`Error::InvalidInput`] unless there is one role for each member.
     pub fn roles(mut self, roles: &[Role]) -> Result<Self> {
-        let group = &self.now.group;
-        if roles.len() != usize::from(group.parties()) {
+        if roles.len() != usize::from(self.now.group.parties()) {
             return Err(Error::InvalidInput(
                 "there must be one role for each member of the group",
-            ));
-        }
-        let full = roles.iter().filter(|role| **role == Role::Full).count();
-        if full < usize::from(group.threshold()) {
-            return Err(Error::InvalidInput(
-                "fewer members have the full role than the threshold needs",
             ));
         }
         self.now.roles = roles.to_vec();
@@ -334,25 +448,48 @@ impl Combiner {
     }
 
     /// The record of the secret with this context, from what was stored
-    /// for it, and the group that holds it (6.4, step 1).
-    fn held(&self, context: &[u8], stored: &[u8]) -> Result<(Record, &Holders)> {
-        let wrong = |what: &str| Error::Store(what.to_owned());
-        let mut record =
-            Record::from_bytes(stored).ok_or_else(|| wrong("a stored key record is corrupt"))?;
-        // Whatever the record says, the dealing in use is not one to have
-        // forgotten (8.5).
-        let in_use = record.dealing.id();
-        record.retired.retain(|id| *id != in_use);
+    /// for it (6.4, step 1).
+    fn record(&self, context: &[u8], stored: &[u8]) -> Result<Record> {
+        let mut record = Record::from_bytes(stored).ok_or_else(corrupt)?;
+        // Whatever the record says, the dealing in use and the backups
+        // are not for forgetting (8.5, 10.7).
+        let kept: Vec<_> = core::iter::once(&record.dealing)
+            .chain(record.backups.iter().map(|backup| &backup.dealing))
+            .map(Dealing::id)
+            .collect();
+        record.retired.retain(|id| !kept.contains(id));
+        let dealings =
+            core::iter::once(&record.dealing).chain(record.backups.iter().map(|b| &b.dealing));
+        for dealing in dealings {
+            if dealing.context() != context {
+                return Err(Error::Store(
+                    "a stored key record is for another key".to_owned(),
+                ));
+            }
+        }
+        Ok(record)
+    }
+
+    /// The group that holds the key of a record, which must be one this
+    /// combiner reaches.
+    fn holders(&self, record: &Record) -> Result<&Holders> {
         let holders = self
             .everyone()
             .find(|holders| holders.id == record.group)
-            .ok_or_else(|| wrong("a stored key record is for a key another group holds"))?;
+            .ok_or_else(|| {
+                Error::Store("a stored key record is for a key another group holds".to_owned())
+            })?;
         if holders.group.fits(&record.dealing).is_err() {
-            return Err(wrong("a stored key record is corrupt"));
+            return Err(corrupt());
         }
-        if record.dealing.context() != context {
-            return Err(wrong("a stored key record is for another key"));
-        }
+        Ok(holders)
+    }
+
+    /// The record of the secret with this context, and the group that
+    /// holds it.
+    fn held(&self, context: &[u8], stored: &[u8]) -> Result<(Record, &Holders)> {
+        let record = self.record(context, stored)?;
+        let holders = self.holders(&record)?;
         Ok((record, holders))
     }
 
@@ -516,6 +653,11 @@ impl SeedSource for Combiner {
     /// reached, the error is that member's, and the others are told to
     /// forget theirs.
     fn create(&self, context: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Seed)> {
+        if self.task != Task::Move {
+            return Err(Error::Unsupported {
+                capability: "making a key in a group that holds backups",
+            });
+        }
         let seed = soft::random_seed()?;
         let group = &self.now.group;
         let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
@@ -528,6 +670,7 @@ impl SeedSource for Combiner {
         let record = Record {
             group: self.now.id,
             dealing,
+            backups: Vec::new(),
             retired: Vec::new(),
         };
         Ok((record.to_bytes()?, seed))
@@ -545,9 +688,16 @@ impl SeedSource for Combiner {
     /// Has the members forget their shares (6.5).
     ///
     /// Fails with [`Error::QuorumUnavailable`] unless so many did that
-    /// fewer than the threshold are left.
+    /// fewer than the threshold are left, and with
+    /// [`Error::InvalidInput`] if the key has a backup: that has to be
+    /// forgotten first (10.5).
     fn forget(&self, context: &[u8], stored: &[u8]) -> Result<()> {
         let (mut record, holders) = self.held(context, stored)?;
+        if !record.backups.is_empty() {
+            return Err(Error::InvalidInput(
+                "the key has a backup, which has to be forgotten first",
+            ));
+        }
         let have = self.forget_among(holders, &[record.dealing.id()])[0];
         let need = holders.group.parties() - holders.group.threshold() + 1;
         if have < need {
@@ -561,21 +711,59 @@ impl SeedSource for Combiner {
 
     /// Deals the secret again, to this combiner's group (8.3): a refresh
     /// if that group holds it already, a reshare if the group this
-    /// combiner is [`moving_from`](Combiner::moving_from) does.
+    /// combiner is [`moving_from`](Combiner::moving_from) does, and a
+    /// restore if that group holds a backup of it (10.4).
     ///
     /// Every member of the group has to take its new share. If one refuses
     /// or cannot be reached, the error is that member's and the key stays
     /// as it was. Old shares that a member could not be told to forget are
     /// kept on the record, and it is asked again next time.
+    ///
+    /// A combiner that is [`backing_up`](Combiner::backing_up) gives its
+    /// group a backup of the secret instead (10.3), and one that is
+    /// [`forgetting_backups`](Combiner::forgetting_backups) has its group
+    /// forget the one it holds (10.5).
     fn renew(
         &self,
         context: &[u8],
         stored: &[u8],
         save: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let (mut record, holders) = self.held(context, stored)?;
+        let mut record = self.record(context, stored)?;
+        if self.task == Task::ForgetBackup {
+            return self.forget_backup(&mut record, save);
+        }
+
+        // Where the secret comes from: the group that holds the key or,
+        // to restore, a backup.
+        let backup = record.backup_of(&self.now.id);
+        let (holders, source) = match self.task {
+            Task::BackUp if record.group == self.now.id => {
+                return Err(Error::InvalidInput(
+                    "a backup has to be held by another group than the key",
+                ));
+            }
+            Task::Move if backup.is_some() => {
+                return Err(Error::InvalidInput(
+                    "this group holds a backup of the key, and cannot hold the key too",
+                ));
+            }
+            Task::Move => match (self.holders(&record), &self.former) {
+                (Ok(holders), _) => (holders, &record.dealing),
+                (Err(unreached), Some(former)) => {
+                    let Some(at) = record.backup_of(&former.id) else {
+                        return Err(unreached);
+                    };
+                    let dealing = &record.backups[at].dealing;
+                    former.group.fits(dealing).map_err(|_| corrupt())?;
+                    (former, dealing)
+                }
+                (Err(unreached), None) => return Err(unreached),
+            },
+            _ => (self.holders(&record)?, &record.dealing),
+        };
         let purpose = Purpose::dealing_to(&self.now.id);
-        let seed = self.collect(holders, &record.dealing, purpose)?;
+        let seed = self.collect(holders, source, purpose)?;
         let group = &self.now.group;
         let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
         drop(seed);
@@ -588,10 +776,23 @@ impl SeedSource for Combiner {
         drop(shares);
         if delivered.is_ok() {
             let new = dealing.id();
-            let old = core::mem::replace(&mut record.dealing, dealing).id();
-            record.group = self.now.id;
             record.retired.retain(|id| *id != new);
-            record.retired.push(old);
+            let replaced = if self.task == Task::BackUp {
+                let backup = Backup {
+                    group: self.now.id,
+                    dealing,
+                };
+                match backup_at(backup, &mut record.backups) {
+                    Some(old) => old.dealing.id(),
+                    None => new,
+                }
+            } else {
+                record.group = self.now.id;
+                core::mem::replace(&mut record.dealing, dealing).id()
+            };
+            if replaced != new {
+                record.retired.push(replaced);
+            }
             save(&record.to_bytes()?)?;
         }
         if self.clear_up(&mut record) {
@@ -601,11 +802,59 @@ impl SeedSource for Combiner {
     }
 }
 
+impl Combiner {
+    /// Has this combiner's group forget its backup of a key, if it holds
+    /// one (10.5).
+    fn forget_backup(
+        &self,
+        record: &mut Record,
+        save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(at) = record.backup_of(&self.now.id) else {
+            return Ok(());
+        };
+        let group = &self.now.group;
+        let id = record.backups[at].dealing.id();
+        let have = self.forget_among(&self.now, &[id])[0];
+        let need = group.parties() - group.threshold() + 1;
+        if have < need {
+            return Err(Error::QuorumUnavailable { have, need });
+        }
+        record.backups.remove(at);
+        // Whoever did not answer is asked again when the key is next
+        // dealt again.
+        if have < group.parties() {
+            record.retired.push(id);
+        }
+        save(&record.to_bytes()?)
+    }
+}
+
+/// Puts a backup on the list, in the place of the one its group held
+/// before, which is returned.
+fn backup_at(backup: Backup, backups: &mut Vec<Backup>) -> Option<Backup> {
+    match backups.iter().position(|old| old.group == backup.group) {
+        Some(at) => Some(core::mem::replace(&mut backups[at], backup)),
+        None => {
+            backups.push(backup);
+            None
+        }
+    }
+}
+
+fn corrupt() -> Error {
+    Error::Store("a stored key record is corrupt".to_owned())
+}
+
 impl fmt::Debug for Combiner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Combiner")
             .field("group", &self.now.group)
-            .field("moving", &self.former.is_some())
+            .field(
+                "moving",
+                &(self.task == Task::Move && self.former.is_some()),
+            )
+            .field("backing_up", &(self.task == Task::BackUp))
             .field("attested", &self.tee.is_some())
             .finish_non_exhaustive()
     }
@@ -734,11 +983,21 @@ mod tests {
     /// Starts a member of the group on each machine, in the group's
     /// order, each knowing its combiner by the identity key given.
     fn start(threshold: u8, machines: &[Machine], combiner: &[u8]) -> Started {
+        start_with(threshold, machines, combiner, |member| member)
+    }
+
+    /// [`start`], with each member set up further before it starts.
+    fn start_with(
+        threshold: u8,
+        machines: &[Machine],
+        combiner: &[u8],
+        configure: impl Fn(Member) -> Member,
+    ) -> Started {
         let keys: Vec<&[u8]> = machines.iter().map(|m| m.identity.public_key()).collect();
         let group = Group::new(threshold, &keys).unwrap();
         let (members, addresses) = machines
             .iter()
-            .map(|machine| serve(&group, machine, combiner))
+            .map(|machine| serve_with(&group, machine, combiner, &configure))
             .unzip();
         Started {
             group,
@@ -1849,15 +2108,468 @@ mod tests {
         );
         assert_eq!(count(), 0);
 
-        // A combiner is told every member's role, and enough of them
-        // must be full ones for a key to be usable at all.
-        let too_few = [Role::Full, Role::Recovery, Role::Recovery];
-        for wrong in [&roles[..2], &too_few[..]] {
+        // A combiner is told every member's role or none.
+        assert!(matches!(
+            old.combiner(&combiner).roles(&roles[..2]),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    /// Three machines started as a group that is to hold backups for
+    /// `setup`'s combiner. Any two are enough, and each gives its share
+    /// only for a key to be dealt again.
+    fn backup_group(setup: &Setup, machines: &[Machine]) -> Started {
+        let combiner = setup.combiner.identity.public_key();
+        start_with(2, machines, combiner, |member| member.role(Role::Recovery))
+    }
+
+    /// The members of `setup`'s group, started again knowing that their
+    /// keys may be dealt to `group`, and a combiner that reaches them.
+    fn told(setup: &Setup, group: &Group) -> Combiner {
+        let combiner = setup.combiner.identity.public_key();
+        let tell = |member: Member| member.moving_to(group);
+        let addresses = setup
+            .machines
+            .iter()
+            .map(|machine| serve_with(&setup.group, machine, combiner, tell).1)
+            .collect();
+        combiner_at(&setup.group, &setup.combiner, addresses)
+    }
+
+    /// Makes a backup of every key of `setup`'s group, held by `backup`.
+    fn back_up(setup: &Setup, backup: &Started) -> Result<()> {
+        let combiner = backup
+            .combiner(&setup.combiner)
+            .backing_up(told(setup, &backup.group));
+        VirtualEnclave::new(combiner, setup.records.clone()).renew()
+    }
+
+    /// What is kept for a key in a store.
+    fn record_in(records: &MemoryStore, name: &KeyName) -> Record {
+        let record = records.get(name).unwrap().unwrap();
+        let record = enclaveme_core::record::KeyRecord::decode(&record).unwrap();
+        Record::from_bytes(&record.private).unwrap()
+    }
+
+    /// A copy of a store, as it is now.
+    fn copy_of(records: &MemoryStore) -> Arc<MemoryStore> {
+        let copy = MemoryStore::default();
+        for name in records.list().unwrap() {
+            copy.put(&name, &records.get(&name).unwrap().unwrap());
+        }
+        Arc::new(copy)
+    }
+
+    #[test]
+    fn a_backup_is_a_second_set_of_shares_of_the_same_key() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let in_use = setup.dealing(&key).id();
+
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        back_up(&setup, &backup).unwrap();
+
+        // The key is where it was, and the backup's members each hold a
+        // share of a dealing of their own.
+        let record = setup.record(&key);
+        assert_eq!(record.group, setup.group.id());
+        assert_eq!(record.dealing.id(), in_use);
+        assert!(record.retired.is_empty());
+        let [held] = &record.backups[..] else {
+            panic!("one backup");
+        };
+        assert_eq!(held.group, backup.group.id());
+        assert_ne!(held.dealing.id(), in_use);
+        assert_eq!(held.dealing.context(), record.dealing.context());
+        assert_eq!(holding(&backup.members, &held.dealing.id()), [1, 2, 3]);
+        assert_eq!(holding(&setup.members, &in_use), [1, 2, 3]);
+        assert_eq!(holding(&setup.members, &held.dealing.id()), [0u8; 0]);
+        assert_eq!(shares_on(&machines), 3);
+        let signature = enclave.sign(&key, b"message").unwrap();
+        verify(&info.public_key, b"message", &signature);
+
+        // A refresh of the key leaves the backup alone.
+        enclave.renew().unwrap();
+        let record = setup.record(&key);
+        assert_ne!(record.dealing.id(), in_use);
+        assert_eq!(record.backups[0].dealing.id(), held.dealing.id());
+        assert_eq!(holding(&backup.members, &held.dealing.id()), [1, 2, 3]);
+
+        // Making the backup again replaces it: new shares, and the old
+        // ones forgotten. A key made since is now backed up too.
+        let later = name("later");
+        enclave.generate(&later, SIG, &KeyPolicy::new()).unwrap();
+        assert!(setup.record(&later).backups.is_empty());
+        back_up(&setup, &backup).unwrap();
+        let record = setup.record(&key);
+        assert_eq!(record.backups.len(), 1);
+        assert_ne!(record.backups[0].dealing.id(), held.dealing.id());
+        assert!(record.retired.is_empty());
+        assert_eq!(
+            holding(&backup.members, &record.backups[0].dealing.id()),
+            [1, 2, 3]
+        );
+        assert_eq!(holding(&backup.members, &held.dealing.id()), [0u8; 0]);
+        assert_eq!(setup.record(&later).backups.len(), 1);
+        assert_eq!(shares_on(&machines), 6);
+
+        // The backup's group holds the key for no one to use.
+        let through_backup =
+            VirtualEnclave::new(backup.combiner(&setup.combiner), setup.records.clone());
+        assert!(matches!(
+            through_backup.sign(&key, b"message"),
+            Err(Error::Store(_))
+        ));
+    }
+
+    #[test]
+    fn a_key_is_restored_from_its_backup() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, inbox) = (name("key"), name("inbox"));
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let kem = Algorithm::Kem(KemAlgorithm::MlKem1024);
+        let inbox_info = enclave.generate(&inbox, kem, &KeyPolicy::new()).unwrap();
+        let sealed = enclave.seal(b"kept", b"").unwrap();
+
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        // The records are copied once the backup is made. The keys are
+        // refreshed afterwards, so the copy names shares that are gone.
+        let copy = copy_of(&setup.records);
+        enclave.renew().unwrap();
+        let backed_up = record_in(&copy, &key).backups[0].dealing.id();
+
+        // Every machine of the group is lost, and the combiner's records
+        // with them. Three new machines take their place, and the
+        // backup's members are switched on and told of them.
+        drop(enclave);
+        let combiner = setup.combiner.identity.public_key();
+        let machines = [machine(), machine(), machine()];
+        let new = start(2, &machines, combiner);
+        let mut addresses: Vec<SocketAddr> = backup_machines
+            .iter()
+            .map(|machine| {
+                let tell = |member: Member| member.role(Role::Recovery).moving_to(&new.group);
+                serve_with(&backup.group, machine, combiner, tell).1
+            })
+            .collect();
+        // Two of the backup's three are enough.
+        addresses[0] = nowhere();
+        let from_backup = combiner_at(&backup.group, &setup.combiner, addresses);
+        let restoring = new.combiner(&setup.combiner).moving_from(from_backup);
+        let restored = VirtualEnclave::new(restoring, copy.clone());
+        restored.renew().unwrap();
+
+        // The same keys, held by the new group, and the backup is still
+        // a backup.
+        let record = record_in(&copy, &key);
+        assert_eq!(record.group, new.group.id());
+        assert_eq!(holding(&new.members, &record.dealing.id()), [1, 2, 3]);
+        assert_eq!(record.backups.len(), 1);
+        assert_eq!(record.backups[0].dealing.id(), backed_up);
+        assert_eq!(holding(&backup.members, &backed_up), [1, 2, 3]);
+        assert_eq!(restored.load(&key).unwrap(), info);
+        let signature = restored.sign(&key, b"after").unwrap();
+        verify(&info.public_key, b"after", &signature);
+        let (ciphertext, secret) =
+            soft::encapsulate(KemAlgorithm::MlKem1024, &inbox_info.public_key).unwrap();
+        let opened = restored.decapsulate(&inbox, &ciphertext).unwrap();
+        assert_eq!(opened.as_bytes(), secret.as_bytes());
+        assert_eq!(&*restored.unseal(&sealed, b"").unwrap(), b"kept");
+
+        // From here on it is a group like any other.
+        let after = VirtualEnclave::new(new.combiner(&setup.combiner), copy.clone());
+        after.renew().unwrap();
+        verify(
+            &info.public_key,
+            b"later",
+            &after.sign(&key, b"later").unwrap(),
+        );
+        assert_eq!(record_in(&copy, &key).backups[0].dealing.id(), backed_up);
+    }
+
+    #[test]
+    fn a_key_without_a_backup_does_not_stop_the_others_being_restored() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let policy = KeyPolicy::new();
+        let backed_up = [name("a"), name("b"), name("c")];
+        let made_since = [name("x"), name("y"), name("z")];
+        for key in &backed_up {
+            enclave.generate(key, SIG, &policy).unwrap();
+        }
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        back_up(&setup, &backup).unwrap();
+        for key in &made_since {
+            enclave.generate(key, SIG, &policy).unwrap();
+        }
+
+        let combiner = setup.combiner.identity.public_key();
+        let new_machines = [machine(), machine(), machine()];
+        let new = start(2, &new_machines, combiner);
+        let addresses = machines
+            .iter()
+            .map(|machine| {
+                let tell = |member: Member| member.moving_to(&new.group);
+                serve_with(&backup.group, machine, combiner, tell).1
+            })
+            .collect();
+        let from_backup = combiner_at(&backup.group, &setup.combiner, addresses);
+        let restoring = new.combiner(&setup.combiner).moving_from(from_backup);
+        let restored = VirtualEnclave::new(restoring, setup.records.clone());
+
+        // The keys that were backed up are all brought back, whatever
+        // order the records come in, and the caller is told that
+        // something was not.
+        assert!(matches!(restored.renew(), Err(Error::Store(_))));
+        for key in &backed_up {
+            assert_eq!(setup.record(key).group, new.group.id());
+            restored.sign(key, b"message").unwrap();
+        }
+        for key in &made_since {
+            assert_eq!(setup.record(key).group, setup.group.id());
             assert!(matches!(
-                old.combiner(&combiner).roles(wrong),
+                restored.sign(key, b"message"),
+                Err(Error::Store(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_backup_goes_only_to_a_group_the_members_know() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+
+        // Nobody has told the members of this group.
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        let combiner = backup
+            .combiner(&setup.combiner)
+            .backing_up(setup.combiner_as(&setup.combiner));
+        let backing_up = VirtualEnclave::new(combiner, setup.records.clone());
+        assert!(matches!(
+            backing_up.renew(),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        let record = setup.record(&key);
+        assert!(record.backups.is_empty() && record.retired.is_empty());
+        assert_eq!(shares_on(&machines), 0);
+
+        // And the backup's members give their shares only to restore the
+        // key to a group they know, and never to use it.
+        back_up(&setup, &backup).unwrap();
+        let strangers = [machine(), machine(), machine()];
+        let new = start(2, &strangers, setup.combiner.identity.public_key());
+        let restoring = new
+            .combiner(&setup.combiner)
+            .moving_from(backup.combiner(&setup.combiner));
+        let copy = copy_of(&setup.records);
+        assert!(matches!(
+            VirtualEnclave::new(restoring, copy.clone()).renew(),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        assert_eq!(record_in(&copy, &key).group, setup.group.id());
+        assert_eq!(shares_on(&strangers), 0);
+    }
+
+    #[test]
+    fn a_backup_needs_every_one_of_its_members() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+
+        // The third member of the backup's group cannot be reached.
+        let mut addresses = backup.addresses.clone();
+        addresses[2] = nowhere();
+        let combiner = combiner_at(&backup.group, &setup.combiner, addresses)
+            .backing_up(told(&setup, &backup.group));
+        let failed = VirtualEnclave::new(combiner, setup.records.clone()).renew();
+        assert!(matches!(failed, Err(Error::Backend(_))));
+
+        // There is no backup. What two members took is written down, and
+        // the key is as it was.
+        let record = setup.record(&key);
+        assert!(record.backups.is_empty());
+        assert_eq!(record.retired.len(), 1);
+        let signature = enclave.sign(&key, b"message").unwrap();
+        verify(&info.public_key, b"message", &signature);
+
+        // With all three, it is made, and what was left is cleared up.
+        back_up(&setup, &backup).unwrap();
+        let record = setup.record(&key);
+        assert_eq!(record.backups.len(), 1);
+        assert!(record.retired.is_empty());
+        assert_eq!(shares_on(&machines), 3);
+    }
+
+    #[test]
+    fn a_key_with_a_backup_is_deleted_after_the_backup_is_forgotten() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, other) = (name("key"), name("other"));
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        back_up(&setup, &backup).unwrap();
+        // A key made since has no backup, and that is no obstacle.
+        enclave.generate(&other, SIG, &KeyPolicy::new()).unwrap();
+
+        // Deleting the key would leave it with the backup's members.
+        assert!(matches!(enclave.delete(&key), Err(Error::InvalidInput(_))));
+        let signature = enclave.sign(&key, b"message").unwrap();
+        verify(&info.public_key, b"message", &signature);
+        assert_eq!(shares_on(&machines), 3);
+
+        // With one member of three the backup cannot be counted gone:
+        // the other two could hold it between them.
+        let forgetting = |reached: &[usize]| {
+            let mut addresses = vec![nowhere(); 3];
+            for member in reached {
+                addresses[*member] = backup.addresses[*member];
+            }
+            let combiner =
+                combiner_at(&backup.group, &setup.combiner, addresses).forgetting_backups();
+            VirtualEnclave::new(combiner, setup.records.clone()).renew()
+        };
+        assert!(matches!(
+            forgetting(&[0]),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
+        assert_eq!(setup.record(&key).backups.len(), 1);
+
+        // With two it can. The third is still to be told.
+        let backed_up = setup.record(&key).backups[0].dealing.id();
+        forgetting(&[0, 1]).unwrap();
+        let record = setup.record(&key);
+        assert!(record.backups.is_empty());
+        assert_eq!(record.retired, [backed_up]);
+        assert_eq!(holding(&backup.members, &backed_up), [3]);
+
+        // Now the key can be deleted.
+        enclave.delete(&key).unwrap();
+        assert!(matches!(enclave.load(&key), Err(Error::KeyNotFound)));
+    }
+
+    #[test]
+    fn a_group_holds_a_key_or_a_backup_of_it_and_not_both() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let records = || setup.records.clone();
+
+        // The group that holds a key is not its own backup.
+        let own = setup
+            .combiner_as(&setup.combiner)
+            .backing_up(setup.combiner_as(&setup.combiner));
+        assert!(matches!(
+            VirtualEnclave::new(own, records()).renew(),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        back_up(&setup, &backup).unwrap();
+        let before = setup.record(&key);
+
+        // The key is not moved to the group that holds its backup, and
+        // that group does not refresh it.
+        let moving = backup
+            .combiner(&setup.combiner)
+            .moving_from(told(&setup, &backup.group));
+        let alone = backup.combiner(&setup.combiner);
+        for combiner in [moving, alone] {
+            assert!(matches!(
+                VirtualEnclave::new(combiner, records()).renew(),
                 Err(Error::InvalidInput(_))
             ));
         }
+        let record = setup.record(&key);
+        assert_eq!(record.group, before.group);
+        assert_eq!(record.dealing.id(), before.dealing.id());
+        assert_eq!(
+            record.backups[0].dealing.id(),
+            before.backups[0].dealing.id()
+        );
+        assert_eq!(shares_on(&machines), 3);
+
+        // No key is made in a group that holds backups.
+        let combiner = backup
+            .combiner(&setup.combiner)
+            .backing_up(setup.combiner_as(&setup.combiner));
+        assert!(matches!(
+            VirtualEnclave::new(combiner, records()).generate(&name("new"), SIG, &KeyPolicy::new()),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_record_cannot_have_a_backup_forgotten() {
+        let setup = setup();
+        let combiner = setup.combiner_as(&setup.combiner);
+        let (stored, seed) = combiner.create(b"context").unwrap();
+        let machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &machines);
+        let backing_up = backup
+            .combiner(&setup.combiner)
+            .backing_up(told(&setup, &backup.group));
+        let mut kept = stored.to_vec();
+        let mut save = |record: &[u8]| {
+            kept = record.to_vec();
+            Ok(())
+        };
+        backing_up.renew(b"context", &stored, &mut save).unwrap();
+
+        // Someone who can write the combiner's storage lists the backup
+        // among the dealings to clear up. The key is then restored from
+        // it, which has the backup's members asked to forget whatever is
+        // listed there.
+        let mut record = Record::from_bytes(&kept).unwrap();
+        let backed_up = record.backups[0].dealing.id();
+        record.retired.push(backed_up);
+        let tampered = record.to_bytes().unwrap();
+        let new_machines = [machine(), machine(), machine()];
+        let key = setup.combiner.identity.public_key();
+        let new = start(2, &new_machines, key);
+        let addresses = machines
+            .iter()
+            .map(|machine| {
+                let tell = |member: Member| member.moving_to(&new.group);
+                serve_with(&backup.group, machine, key, tell).1
+            })
+            .collect();
+        let restoring = new.combiner(&setup.combiner).moving_from(combiner_at(
+            &backup.group,
+            &setup.combiner,
+            addresses,
+        ));
+        let mut restored = Vec::new();
+        let mut save = |record: &[u8]| {
+            restored = record.to_vec();
+            Ok(())
+        };
+        restoring.renew(b"context", &tampered, &mut save).unwrap();
+
+        // The backup's members still hold it, and the key is the same.
+        assert_eq!(holding(&backup.members, &backed_up), [1, 2, 3]);
+        let record = Record::from_bytes(&restored).unwrap();
+        assert_eq!(record.backups[0].dealing.id(), backed_up);
+        assert!(record.retired.is_empty());
+        let recovered = new
+            .combiner(&setup.combiner)
+            .recover(b"context", &restored, Use::Seal);
+        assert_eq!(recovered.unwrap(), seed);
     }
 
     #[test]
@@ -1950,6 +2662,7 @@ mod tests {
         let record = Record {
             group: [1; ID_LEN],
             dealing,
+            backups: Vec::new(),
             retired: vec![[2; ID_LEN], [3; ID_LEN]],
         };
         let bytes = record.to_bytes().unwrap();
@@ -1957,19 +2670,66 @@ mod tests {
         assert_eq!(read.group, record.group);
         assert_eq!(read.dealing.id(), record.dealing.id());
         assert_eq!(read.retired, record.retired);
+        assert!(read.backups.is_empty());
         assert_eq!(
             bytes.len(),
-            1 + 64 + 2 + record.dealing.to_bytes().len() + 128
+            1 + 64 + 2 + record.dealing.to_bytes().len() + 1 + 128
         );
+
+        // With backups, each is a group and its dealing.
+        let (first, _) = deal(&[7; 32], 2, 2, b"context").unwrap();
+        let (second, _) = deal(&[7; 32], 3, 5, b"context").unwrap();
+        let ids = [first.id(), second.id()];
+        let lens = first.to_bytes().len() + second.to_bytes().len();
+        let backed_up = Record {
+            backups: vec![
+                Backup {
+                    group: [4; ID_LEN],
+                    dealing: first,
+                },
+                Backup {
+                    group: [5; ID_LEN],
+                    dealing: second,
+                },
+            ],
+            ..read
+        };
+        let with_backups = backed_up.to_bytes().unwrap();
+        assert_eq!(with_backups.len(), bytes.len() + 2 * (64 + 2) + lens);
+        let read = Record::from_bytes(&with_backups).unwrap();
+        assert_eq!(read.retired, record.retired);
+        assert_eq!(read.backups[0].group, [4; ID_LEN]);
+        assert_eq!(read.backups[1].group, [5; ID_LEN]);
+        assert_eq!(
+            read.backups
+                .iter()
+                .map(|b| b.dealing.id())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(read.backup_of(&[5; ID_LEN]), Some(1));
+        assert_eq!(read.backup_of(&[1; ID_LEN]), None);
+        // A record that says it has more backups than it has is none.
+        let mut short = with_backups.to_vec();
+        short[1 + 64 + 2 + record.dealing.to_bytes().len()] = 3;
+        assert!(Record::from_bytes(&short).is_none());
 
         // Anything else is not a record: cut short, with bytes left
         // over, of another version, or a bare dealing.
-        for cut in [0, 1, 64, 66, bytes.len() - 129, bytes.len() - 1] {
+        for cut in [
+            0,
+            1,
+            64,
+            66,
+            bytes.len() - 130,
+            bytes.len() - 129,
+            bytes.len() - 1,
+        ] {
             assert!(Record::from_bytes(&bytes[..cut]).is_none(), "{cut}");
         }
         assert!(Record::from_bytes(&[&bytes[..], &[0]].concat()).is_none());
         let mut other = bytes.to_vec();
-        other[0] = 2;
+        other[0] = 1;
         assert!(Record::from_bytes(&other).is_none());
         assert!(Record::from_bytes(&record.dealing.to_bytes()).is_none());
     }

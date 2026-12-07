@@ -276,6 +276,11 @@ impl Member {
     /// group, and needs nothing more. This is for a member that is left
     /// out of the new group and whose share is still needed to make the
     /// move.
+    ///
+    /// A backup (`SPEC.md`, section 10) is dealt the same way. The members
+    /// of a group that is to have one are told of the backup's group, and
+    /// the members of a backup are told of the group the keys are brought
+    /// back to.
     #[must_use]
     pub fn moving_to(mut self, group: &Group) -> Self {
         self.moves.push(group.id());

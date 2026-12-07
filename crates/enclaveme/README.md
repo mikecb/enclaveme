@@ -70,6 +70,11 @@ let signature = key.sign(b"message")?;                  // any 2 of them are ask
 enclaveme::mpc::refresh(&local, "group.toml")?;
 // A member added, removed or replaced: the same keys, held by the new group.
 enclaveme::mpc::reshare(&local, "old-group.toml", "group.toml")?;
+
+// A backup: a second set of shares, on machines that are then switched off.
+enclaveme::mpc::backup(&local, "group.toml", "backup.toml")?;
+// If the group is lost: the same keys, from the backup, to a new group.
+enclaveme::mpc::reshare(&local, "backup.toml", "new-group.toml")?;
 ```
 
 Each time a member is asked for its share it is told what for, and its own
@@ -119,8 +124,19 @@ What to know:
 - **A key moves only to a group its members know.** A member that stays is
   started with the new file. A member that leaves is told of the new group
   with `Member::moving_to` before the reshare.
+- **A backup is a second group, with a file of its own.** Its machines run
+  as members while the backup is made and can be switched off afterwards;
+  give them `role = "recovery"`. The backup stays good when the keys are
+  refreshed or moved. Any `threshold` of its members can bring every key
+  back, so choose them as carefully as the group. Bringing keys back also
+  needs a copy of the combiner's records, which are the files named
+  `key-_g-….bin` in its store directory and are not secret: keep one with
+  the backup, taken after it was made.
 - **Copy the combiner's records after a refresh, not before.** A copy from
-  before names shares the members have forgotten.
+  before names shares the members have forgotten, and without a backup that
+  loses the keys.
+- **A key with a backup cannot be deleted** until the backup has been
+  forgotten (`enclaveme::mpc::forget_backup`), which needs its members.
 - A setting the file does not know is an error.
 - Tested with processes that have no hardware evidence only. The feature's TLS
   library needs a C compiler to build.

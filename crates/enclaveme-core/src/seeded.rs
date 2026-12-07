@@ -131,7 +131,9 @@ impl<S: SeedSource> SeededKeys<S> {
     ///
     /// Records in the store that are not this source's are left alone.
     /// Stops at the first secret that cannot be renewed; calling it again
-    /// carries on.
+    /// carries on. A record that the source cannot work from
+    /// ([`Error::Store`]) does not stop the rest: the others are renewed,
+    /// and the first such error is returned at the end.
     ///
     /// # Errors
     ///
@@ -140,28 +142,35 @@ impl<S: SeedSource> SeededKeys<S> {
     /// with.
     pub fn renew(&self) -> Result<()> {
         let seal_root = KeyName::internal(SEAL_ROOT)?;
+        let mut unusable = None;
         for name in self.store.list()? {
             let Some(bytes) = self.store.get(&name)? else {
                 continue;
             };
-            if name == seal_root {
+            let renewed = if name == seal_root {
                 self.source.renew(SEAL_CONTEXT, &bytes, &mut |stored| {
                     self.store.replace(&name, stored)
-                })?;
-                continue;
-            }
-            let mut record = match KeyRecord::decode(&bytes) {
-                Ok(record) if record.provider == self.source.provider() => record,
-                _ => continue,
+                })
+            } else {
+                let mut record = match KeyRecord::decode(&bytes) {
+                    Ok(record) if record.provider == self.source.provider() => record,
+                    _ => continue,
+                };
+                let context = key_context(&name, record.algorithm);
+                let private = core::mem::take(&mut record.private);
+                self.source.renew(&context, &private, &mut |stored| {
+                    record.private = Zeroizing::new(stored.to_vec());
+                    self.store.replace(&name, &record.encode()?)
+                })
             };
-            let context = key_context(&name, record.algorithm);
-            let private = core::mem::take(&mut record.private);
-            self.source.renew(&context, &private, &mut |stored| {
-                record.private = Zeroizing::new(stored.to_vec());
-                self.store.replace(&name, &record.encode()?)
-            })?;
+            match renewed {
+                Err(error @ Error::Store(_)) => {
+                    unusable.get_or_insert(error);
+                }
+                other => other?,
+            }
         }
-        Ok(())
+        unusable.map_or(Ok(()), Err)
     }
 
     fn record(&self, name: &KeyName) -> Result<KeyRecord> {
