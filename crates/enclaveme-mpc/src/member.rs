@@ -1,10 +1,14 @@
 //! A member of a group, holding its share of each of the group's keys:
-//! `SPEC.md`, sections 6 and 9.
+//! `SPEC.md`, sections 6, 9 and 11.
 //!
 //! A [`Member`] is the long-running side of a virtual enclave. It takes
 //! shares from the group's combiner, keeps them sealed by this machine's
 //! own enclave, and gives one back only to that combiner, and only when the
 //! combiner's evidence meets the member's [`Policy`].
+//!
+//! It also remembers the latest version of each state its combiner keeps
+//! ([`state`](crate::state)), so that the combiner can tell an old copy
+//! of its own storage from the latest.
 //!
 //! A member knows its combiner by the evidence of the enclave it runs in
 //! ([`Member::attested`]), by an identity key it was given
@@ -72,18 +76,22 @@ use crate::release::{
     Asking, Challenges, Check, KIND_CHALLENGE, KIND_RELEASE, Refusal, Request, approved, respond,
 };
 use crate::sharing::{Dealing, ID_LEN, Share};
+use crate::state::{VERSION_LEN, Version, Versions};
 use crate::vouch;
 
 /// Kinds of request only a group's member answers (6.2).
 pub(crate) const KIND_TAKE: u8 = 3;
 pub(crate) const KIND_FORGET: u8 = 4;
 pub(crate) const KIND_VOUCH: u8 = 5;
+pub(crate) const KIND_RECORD: u8 = 6;
+pub(crate) const KIND_HELD: u8 = 7;
 
 const DONE: u8 = 0;
 const MALFORMED: u8 = 1;
 const EVIDENCE: u8 = 4;
 const FAILED: u8 = 6;
 const NOT_THE_COMBINER: u8 = 7;
+const HOLDS_NEWER: u8 = 9;
 
 /// Version of the record a member keeps for each share.
 const RECORD_VERSION: u8 = 1;
@@ -116,6 +124,9 @@ pub struct Member {
     keys: Arc<dyn KeyEnclave>,
     store: Arc<dyn KeyStore>,
     challenges: Mutex<Challenges>,
+    /// Held while a version of a state is taken, so that two are not
+    /// compared with what is held at once.
+    recording: Mutex<()>,
 }
 
 type Admit = Box<dyn Fn(&Caller) -> bool + Send + Sync>;
@@ -223,6 +234,7 @@ impl Member {
             keys,
             store,
             challenges: Mutex::new(Challenges::new()),
+            recording: Mutex::new(()),
         })
     }
 
@@ -425,6 +437,8 @@ impl Member {
             [KIND_RELEASE, request @ ..] => self.release(caller, request).map_err(|no| no.status()),
             [KIND_TAKE, delivery @ ..] => self.take(sender, delivery),
             [KIND_FORGET, dealing @ ..] => self.forget(dealing).map(|()| Vec::new()),
+            [KIND_RECORD, version @ ..] => self.record(version).map(|()| Vec::new()),
+            [KIND_HELD, state @ ..] => self.held(state),
             _ => Err(MALFORMED),
         };
         match answer {
@@ -505,6 +519,40 @@ impl Member {
         let dealing: &[u8; ID_LEN] = dealing.try_into().map_err(|_| MALFORMED)?;
         self.store.delete(&name(dealing)).map_err(|_| FAILED)?;
         Ok(())
+    }
+
+    /// The versions of its combiner's states that this member holds.
+    fn versions(&self) -> Versions<'_> {
+        Versions {
+            store: &*self.store,
+            group: &self.group_id,
+        }
+    }
+
+    /// 11.2: takes a version of a state if it is newer than the one held.
+    fn record(&self, request: &[u8]) -> core::result::Result<(), u8> {
+        let (state, version) = request.split_first_chunk::<ID_LEN>().ok_or(MALFORMED)?;
+        let version = Version::from_bytes(version).flatten().ok_or(MALFORMED)?;
+        // Nothing done under this lock can leave a version half taken.
+        let _one_at_a_time = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.versions().take(state, &version) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HOLDS_NEWER),
+            Err(_) => Err(FAILED),
+        }
+    }
+
+    /// 11.8: the version of a state this member holds, or number 0.
+    fn held(&self, state: &[u8]) -> core::result::Result<Vec<u8>, u8> {
+        let state: &[u8; ID_LEN] = state.try_into().map_err(|_| MALFORMED)?;
+        match self.versions().held(state) {
+            Ok(Some(version)) => Ok(version.to_bytes().to_vec()),
+            Ok(None) => Ok(vec![0; VERSION_LEN]),
+            Err(_) => Err(FAILED),
+        }
     }
 
     /// Stores a share that has been checked, unless one is already there.
@@ -1577,5 +1625,52 @@ mod tests {
             serving.join().unwrap().unwrap();
         });
         assert!(!member.holds(&dealing.id()).unwrap());
+    }
+
+    #[test]
+    fn a_member_remembers_the_latest_version_of_a_state() {
+        let setup = setup();
+        let member = setup.member(1);
+        let state = crate::state::id(b"attempts");
+        let record = |number: u64, digest: u8| {
+            let version = Version::new(number, [digest; 64]).unwrap();
+            let request = [&[KIND_RECORD][..], &state, &version.to_bytes()].concat();
+            member.answer_as(setup.combiner(), &request)
+        };
+        let held = || member.answer_as(setup.combiner(), &[&[KIND_HELD][..], &state].concat());
+
+        // Nothing yet: number 0.
+        assert_eq!(held(), [&[DONE][..], &[0; VERSION_LEN]].concat());
+        assert_eq!(record(1, 1), [DONE]);
+        assert_eq!(record(1, 1), [DONE]);
+        assert_eq!(record(1, 2), [HOLDS_NEWER]);
+        assert_eq!(record(3, 3), [DONE]);
+        assert_eq!(record(2, 2), [HOLDS_NEWER]);
+        let version = Version::new(3, [3; 64]).unwrap();
+        assert_eq!(held(), [&[DONE][..], &version.to_bytes()].concat());
+
+        // What cannot be read: number 0, and anything of another length.
+        let zero = [&[KIND_RECORD][..], &state, &[0; VERSION_LEN]].concat();
+        let short = [&[KIND_RECORD][..], &state, &version.to_bytes()[1..]].concat();
+        let long = [&[KIND_HELD][..], &state, &[0]].concat();
+        for request in [&zero, &short, &long, &vec![KIND_RECORD], &vec![KIND_HELD]] {
+            assert_eq!(member.answer_as(setup.combiner(), request), [MALFORMED]);
+        }
+
+        // Only the combiner is answered, to either request.
+        let stranger = machine();
+        let stranger = Some(stranger.identity.public_key());
+        let request = [&[KIND_RECORD][..], &state, &version.to_bytes()].concat();
+        assert_eq!(member.answer_as(stranger, &request), [NOT_THE_COMBINER]);
+        let request = [&[KIND_HELD][..], &state].concat();
+        assert_eq!(member.answer_as(stranger, &request), [NOT_THE_COMBINER]);
+
+        // The same machine, started again, has not forgotten.
+        let again = setup.member(1);
+        let request = [&[KIND_HELD][..], &state].concat();
+        assert_eq!(
+            again.answer_as(setup.combiner(), &request),
+            [&[DONE][..], &version.to_bytes()].concat()
+        );
     }
 }

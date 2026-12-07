@@ -185,6 +185,40 @@
 //!   - `key`: if given, the combiner's identity key. Needed at level
 //!     `"none"`, where it is all that says who the combiner is.
 //!
+//! # State that cannot be put back
+//!
+//! A [`State`] is a value the combiner keeps on its own machine, sealed:
+//! a count of attempts, what is left of a budget. Sealing alone does not
+//! stop whoever runs the machine from putting back an older copy of the
+//! file. So the members remember which version is the latest, and an
+//! older one does not open:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! let mut attempts = enclaveme::mpc::State::open(&local, "group.toml", "attempts")?;
+//! let used = attempts.get().map_or(0, |value| value[0]);
+//! attempts.set(&[used + 1])?; // count the attempt, then make it
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Opening and changing a value each need more than half of the members,
+//! and enough of them to use the group's sealing key. The members see
+//! that a value changed, and never the value.
+//!
+//! A [`Budget`] is the common case ready made: an amount that is spent
+//! and cannot be unspent.
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! let mut queries = enclaveme::mpc::Budget::open(&local, "group.toml", "queries", 1000)?;
+//! queries.spend(1)?; // fails once a thousand have been spent
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Keys, measurements and machines are written in hexadecimal. Spaces and
 //! line breaks inside them are ignored. A setting the file does not know
 //! is an error, so a misspelt one cannot be silently left out.
@@ -221,6 +255,19 @@
 //! - A key that has a backup cannot be deleted until the backup has been
 //!   forgotten ([`forget_backup`]).
 //! - The name of a key held by a group is at most 61 characters.
+//! - Change a [`State`] before acting on the change, and act only if the
+//!   change succeeded.
+//! - A [`State`] that was put back stays refused, and nobody holds
+//!   another copy. Keep the file `key-_s-….bin` as safe as anything else
+//!   that must not be lost; what a fresh start means is for the
+//!   application, under a new name.
+//! - One process changes a [`State`] at a time.
+//! - The members' memory of a [`State`] does not move with a
+//!   [`reshare`]. Open each one with the new file straight afterwards:
+//!   until then an older copy would pass.
+//! - A member's memory is a file on its machine. Someone who can put
+//!   back the files of more than half of the members, and the
+//!   combiner's, can put a [`State`] back.
 
 use std::convert::Infallible;
 use std::fmt;
@@ -228,12 +275,14 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 
-use enclaveme_core::{Error, KeyName, KeyStore, Level, Result};
+use enclaveme_core::{Error, KeyEnclave, KeyName, KeyStore, Level, Result};
 use enclaveme_mpc::channel::{IDENTITY_KEY_LEN, Identity};
 use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
 use enclaveme_mpc::group::Group;
 use enclaveme_mpc::member;
 use enclaveme_mpc::purpose::Role;
+use enclaveme_mpc::sharing::ID_LEN;
+use enclaveme_mpc::state::{self, Version};
 use enclaveme_verify::Policy;
 use toml::{Table, Value};
 use zeroize::Zeroizing;
@@ -441,6 +490,247 @@ pub fn backup(local: &Enclave, group: impl AsRef<Path>, backup: impl AsRef<Path>
 pub fn forget_backup(local: &Enclave, backup: impl AsRef<Path>) -> Result<()> {
     let combiner = combiner(local, backup.as_ref())?.forgetting_backups();
     VirtualEnclave::new(combiner, records(local)?).renew()
+}
+
+/// A value kept on this machine that cannot be put back to an older one
+/// without it being noticed: a count of attempts, what is left of a
+/// budget, the time before which something may not happen.
+///
+/// The value is kept sealed in this machine's store. The members of the
+/// group remember which version of it is the latest, and [`open`]
+/// refuses a copy that is not. They never see the value.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// let local = enclaveme::detect()?;
+/// let mut attempts = enclaveme::mpc::State::open(&local, "group.toml", "attempts")?;
+/// let used = attempts.get().map_or(0, |value| value[0]);
+/// // Count the attempt before making it.
+/// attempts.set(&[used + 1])?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`open`]: State::open
+pub struct State {
+    keys: VirtualEnclave,
+    store: Arc<dyn KeyStore>,
+    record: KeyName,
+    id: [u8; ID_LEN],
+    /// The version of what is stored, as this process last read or wrote
+    /// it. `None` if nothing is.
+    version: Option<Version>,
+    value: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Version of the record a state is stored as.
+const STATE_VERSION: u8 = 1;
+const STATE_PREFIX: &str = "s-";
+const STATE_LABEL: &[u8] = b"enclaveme/v1/state/stored";
+
+impl State {
+    /// Opens the value called `name`, kept with the group in a file. Run
+    /// it on the group's combiner. A value that has never been set is
+    /// empty: [`get`](Self::get) gives `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RolledBack`] if what is stored on this machine is not
+    /// the latest version the members were told of: it was put back to
+    /// an older copy, deleted, or changed from somewhere else. It stays
+    /// refused. [`Error::UnsealFailed`] if what is stored was not
+    /// written by this group's combiner.
+    /// [`Error::QuorumUnavailable`] if no more than half of the members
+    /// answered; it can be tried again. Otherwise as [`connect`].
+    pub fn open(local: &Enclave, group: impl AsRef<Path>, name: &str) -> Result<Self> {
+        let keys = VirtualEnclave::new(user(local, group.as_ref())?, records(local)?);
+        let mut state = State {
+            keys,
+            store: local.store().ok_or(NO_STORE)?.clone(),
+            record: KeyName::internal(&format!("{STATE_PREFIX}{name}"))?,
+            id: state::id(name.as_bytes()),
+            version: None,
+            value: None,
+        };
+        let stored = state.store.get(&state.record)?;
+        let Some(stored) = stored else {
+            state.keys.source().check_state(&state.id, None)?;
+            return Ok(state);
+        };
+        let damaged = || Error::Store("the state's record is damaged".into());
+        let (number, sealed) = match stored.split_first() {
+            Some((&STATE_VERSION, rest)) => rest.split_first_chunk::<8>().ok_or_else(damaged)?,
+            _ => return Err(damaged()),
+        };
+        let number = u64::from_be_bytes(*number);
+        let version = Version::of(number, &stored).map_err(|_| damaged())?;
+        // Opened before any member is told of it: a record that this
+        // group's combiner did not write is not a version to record.
+        let value = state.keys.unseal(sealed, &state.aad(number))?;
+        let combiner = state.keys.source();
+        combiner.check_state(&state.id, Some(&version))?;
+        // Finishes a change that was stored and then cut short.
+        combiner.record_state(&state.id, &version)?;
+        state.version = Some(version);
+        state.value = Some(value);
+        Ok(state)
+    }
+
+    /// The value, or `None` if it has never been set.
+    pub fn get(&self) -> Option<&[u8]> {
+        self.value.as_ref().map(|value| value.as_slice())
+    }
+
+    /// Changes the value. It is stored on this machine first, and the
+    /// members are then told of the new version. Act on the change only
+    /// once this has returned `Ok`: count an attempt with `set`, and
+    /// only then make it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QuorumUnavailable`] if no more than half of the members
+    /// took the new version. The change is stored and not recorded: do
+    /// not act on it, and call `set` again, with this value or another.
+    /// [`Error::RolledBack`] if the value was changed from somewhere
+    /// else; this copy is then no longer the latest, and must not be
+    /// used. Otherwise whatever sealing or the store fails with, and
+    /// the value is as it was.
+    pub fn set(&mut self, value: &[u8]) -> Result<()> {
+        // What is stored is still what this process left there. This
+        // spares the record when something else has changed the state;
+        // what refuses that for certain is the members' answer below.
+        let found = self.store.get(&self.record)?;
+        let unchanged = match (&found, &self.version) {
+            (None, None) => true,
+            (Some(found), Some(version)) => Version::of(version.number(), found)? == *version,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(Error::RolledBack);
+        }
+        let number = self
+            .version
+            .map_or(0, |version| version.number())
+            .checked_add(1)
+            .ok_or(Error::InvalidInput("the state has been changed too often"))?;
+        let sealed = self.keys.seal(value, &self.aad(number))?;
+        let record = [&[STATE_VERSION][..], &number.to_be_bytes(), &sealed].concat();
+        let version = Version::of(number, &record)?;
+        let stored = match found {
+            None => self.store.create(&self.record, &record),
+            Some(_) => self.store.replace(&self.record, &record),
+        };
+        match stored {
+            // Someone else made the record, or took it away, just now.
+            Err(Error::KeyExists | Error::KeyNotFound) => return Err(Error::RolledBack),
+            other => other?,
+        }
+        self.version = Some(version);
+        self.value = Some(Zeroizing::new(value.to_vec()));
+        self.keys.source().record_state(&self.id, &version)
+    }
+
+    /// What a stored value is sealed with beside it: which state it is,
+    /// and which version.
+    fn aad(&self, number: u64) -> Vec<u8> {
+        [STATE_LABEL, &self.id, &number.to_be_bytes()].concat()
+    }
+}
+
+/// An amount that can be spent and not unspent: attempts at a PIN, a
+/// privacy budget, a total that may be paid out. It is a [`State`] that
+/// holds how much has been spent, so putting an old file back does not
+/// bring any of it back.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// # let pin_is_right = true;
+/// let local = enclaveme::detect()?;
+/// // Ten attempts at the PIN.
+/// let mut attempts = enclaveme::mpc::Budget::open(&local, "group.toml", "pin-attempts", 10)?;
+/// attempts.spend(1)?; // counted before the PIN is looked at
+/// if pin_is_right {
+///     attempts.reset()?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Budget {
+    state: State,
+    limit: u64,
+    spent: u64,
+}
+
+impl Budget {
+    /// Opens the budget called `name`, of which `limit` may be spent in
+    /// all. The limit is the application's to give, each time; what has
+    /// been spent is kept. A budget shares its names with [`State`].
+    ///
+    /// # Errors
+    ///
+    /// As [`State::open`], and [`Error::InvalidInput`] if the state
+    /// with this name is not a budget.
+    pub fn open(local: &Enclave, group: impl AsRef<Path>, name: &str, limit: u64) -> Result<Self> {
+        let state = State::open(local, group, name)?;
+        let spent = Self::spent(&state)?;
+        Ok(Budget {
+            state,
+            limit,
+            spent,
+        })
+    }
+
+    /// How much is left to spend.
+    pub fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.spent)
+    }
+
+    /// Spends `amount`. Do what it is spent on only once this has
+    /// returned `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitReached`] if less than `amount` is left; nothing is
+    /// spent. Otherwise as [`State::set`]; an amount whose spending
+    /// failed there may count as spent all the same.
+    pub fn spend(&mut self, amount: u64) -> Result<()> {
+        let spent = self
+            .spent
+            .checked_add(amount)
+            .filter(|spent| *spent <= self.limit)
+            .ok_or(Error::LimitReached)?;
+        if amount == 0 {
+            return Ok(());
+        }
+        self.keep(spent)
+    }
+
+    /// Makes the whole budget available again: for a count of wrong
+    /// attempts, after a right one.
+    ///
+    /// # Errors
+    ///
+    /// As [`State::set`].
+    pub fn reset(&mut self) -> Result<()> {
+        self.keep(0)
+    }
+
+    fn keep(&mut self, spent: u64) -> Result<()> {
+        let kept = self.state.set(&spent.to_be_bytes());
+        // Whatever the state holds now counts, recorded or not.
+        self.spent = Self::spent(&self.state)?;
+        kept
+    }
+
+    fn spent(state: &State) -> Result<u64> {
+        match state.get() {
+            None => Ok(0),
+            Some(value) => value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::InvalidInput("the state with this name is not a budget")),
+        }
+    }
 }
 
 /// Where this machine keeps the records of a group's keys.

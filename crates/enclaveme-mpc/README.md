@@ -6,7 +6,7 @@ MPC virtual enclave backend for [EnclaveMe](https://github.com/mikecb/enclaveme)
 
 A virtual enclave protects a secret by never having it in one place: each of
 *n* parties holds a share, and any *t* of them can bring the secret back. This
-crate is being built in steps. So far it does two things:
+crate is being built in steps. So far it does three things:
 
 - **Keys held by a group.** A signing or decryption key is split across
   machines and used through the ordinary EnclaveMe key API. The key is put
@@ -16,6 +16,9 @@ crate is being built in steps. So far it does two things:
   without changing the key.
 - **Attested secret release.** A secret is split among parties, and they
   give it back only to an enclave that proves what it is.
+- **State that cannot be put back.** The members of a group remember
+  which version of a state their combiner keeps is the latest, so an
+  older copy put back in its storage is refused.
 
 Every protocol is written down in [SPEC.md](SPEC.md) before it is
 implemented: what is computed, why it holds and what it does not give.
@@ -260,11 +263,51 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   network makes it. Use it to narrow who is answered, never by itself.
 - Tested with processes that have no hardware evidence only.
 
+## State that cannot be put back
+
+An enclave's counter or budget is a file on storage it does not control.
+Sealing shows the enclave wrote it, and not that it is the latest thing
+the enclave wrote. The members of a group remember that:
+
+```rust
+use enclaveme_mpc::state::{self, Version};
+
+let id = state::id(b"attempts");
+
+// When the combiner starts: is what it found in its storage the latest?
+let found = Version::of(number, &stored)?;       // `stored`: the sealed bytes
+combiner.check_state(&id, Some(&found))?;        // Error::RolledBack if not
+combiner.record_state(&id, &found)?;
+
+// A change: store it, record it, and only then act on it.
+let next = Version::of(number + 1, &new_stored)?;
+combiner.record_state(&id, &next)?;
+```
+
+The `enclaveme` crate's `mpc::State` does the storing and sealing as
+well, and its `mpc::Budget` keeps an amount that is spent and cannot be
+unspent.
+What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
+
+- **Stored first, acted on last.** A change is on disk before any member
+  hears of it, and counts once more than half of them have taken it.
+- **Seal what is stored**, with the state's id and number under the seal,
+  and check that before telling the members of it. The digest is of the
+  sealed bytes.
+- **It notices and does not repair.** The members hold numbers and
+  digests, never the state. One that fails the check stays refused.
+- **A member's memory is a file on its machine.** If more than half of
+  the members are put back as well, so is the state; if a change reached
+  only just over half, fewer are enough.
+- **The versions do not move with a reshare**, and a member's answer is
+  not signed: the channel says who gave it.
+
 ## Not here yet
 
-State that cannot be rolled back, a ready-made check for signed
-approvals, backups that need nobody there when they are made, and members
-that show their own evidence. See the project's DESIGN.md, section 7.
+A record of a key made again from what the members hold, limits on rate
+and delays, a ready-made check for signed approvals, backups that need
+nobody there when they are made, and members that show their own
+evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.

@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are ten:
+implemented. So far there are eleven:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -20,6 +20,8 @@ implemented. So far there are ten:
    use and hold to its role.
 10. Backups: a second set of shares, held by parties that are needed only
     when it is made and when it is used.
+11. State that cannot be put back: the parties remember which version of
+    an enclave's state is the latest.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -970,7 +972,9 @@ A party holds:
 - its **role**, and the groups its keys may move to (9.4);
 - optionally, the **combiner's identity key**;
 - any number of shares, at most one for each dealing, each kept with its
-  dealing.
+  dealing;
+- the latest version it was told of each of its combiner's states
+  (section 11).
 
 The party is the responder of channels (section 3). On a channel it
 answers requests one after another, each one message, with one message.
@@ -1022,6 +1026,8 @@ Otherwise a request is `kind` ‖ body:
 | `03` | Take this share | the message of 5.3, step 2 | as 5.3, step 4 |
 | `04` | Forget your share | a dealing id (64 bytes) | below |
 | `05` | Here is the evidence for my identity key | the attestation of 7.2 | as 7.3 |
+| `06` | Record this version of a state | as 11.8 | as 11.8 |
+| `07` | Which version of a state do you hold | as 11.8 | as 11.8 |
 
 Any other `kind` is answered with `01`.
 
@@ -1185,7 +1191,8 @@ forgotten their shares, the ones that remain say nothing about the secret.
 
 This section adds one message of its own, the `04` request; one status,
 `07`; and `06` as a possible answer to a `03` request. The `05` request is
-section 7's, and status `08` is section 9's.
+section 7's, status `08` is section 9's, and the `06` and `07` requests
+and status `09` are section 11's.
 What the combiner and the parties store is their own business and is not
 part of the protocol. This implementation's combiner keeps the record of
 10.9, which holds nothing secret.
@@ -1468,8 +1475,8 @@ asked has said it holds no share of it.
   a key to be dealt again only to a group it knows (9.4). It is not told
   why.
 - **The record is not protected against being put back** (6.8), and here
-  an old record is worse than none: see the rule above. State that cannot
-  be rolled back comes later (DESIGN.md, 7.4).
+  an old record is worse than none: see the rule above. Section 11 could
+  be used to notice, and is not yet.
 - **A party that left may be missed.** If a reshare stops after step 5
   and the combiner next works with the new group alone, the parties that
   left are not asked again.
@@ -1849,3 +1856,186 @@ is:
 | for each backup: length of its dealing, big-endian | 2 |
 | for each backup: its dealing | that many |
 | ids of the retired dealings | 64 each |
+
+## 11. State that cannot be put back, version 1
+
+### 11.1 What it does
+
+An enclave keeps state on storage it does not control: how many attempts
+have been used, how much of a budget has been spent, the earliest time at
+which something may happen. Sealing the state shows that the enclave
+wrote it. It does not show that it is the *latest* thing the enclave
+wrote. Whoever runs the machine can put back a copy from last week, and
+the attempts are unused again.
+
+Here the parties of a group (section 6) remember, for each state of their
+combiner, which **version** is the latest: a number that only goes up, and
+a digest. The combiner tells them of every change before it acts on it,
+and when it starts it asks them whether the state it found is the latest.
+If it is not, the combiner does not run on it.
+
+The parties never see a state. They do not keep it either: this notices
+that a state was put back, and does not bring one back.
+
+### 11.2 What a party keeps
+
+For each **state id**, 64 bytes, a party keeps a version: a **number** from
+1 to 2⁶⁴ − 1 and a **digest** of 64 bytes. A state it has never been told
+of has number 0.
+
+A party takes a version only from its combiner (6.2), and only if
+
+- its number is higher than the number the party holds for that state; or
+- its number and its digest are the ones the party holds already.
+
+So the number a party holds for a state never goes down, and the digest it
+holds for a number never changes.
+
+### 11.3 Recording a change
+
+**1.** The combiner makes the new state and gives it a number higher than
+the last, normally one higher. It **stores** the state before it tells
+anyone.
+
+**2.** It sends a `06` request with the state's id, the number and the
+digest to every party of the group.
+
+**3.** The change is **recorded** once more than half of the parties have
+answered `00`: ⌊*n* / 2⌋ + 1 of them. Only then does the combiner act on
+the new state: give out the answer, count the attempt as made.
+
+**4.** If fewer did, the change is stored and not recorded. The combiner
+does not act on it. It may send the same version again, or make a newer
+one.
+
+**5.** If any party answered `09`, that party holds a newer version or
+another one with this number. The state is not the latest (11.4, step 3),
+however many parties took it, and the combiner stops using it.
+
+### 11.4 Starting
+
+Before a combiner uses a state it has read from storage:
+
+**1.** It checks that what it read is its own writing (11.5), and works
+out its number and its digest. Something it did not write is not a state:
+the combiner stops, and tells no party of it. If it found no state, the
+number is 0.
+
+**2.** It sends a `07` request with the state's id to every party. It
+needs an answer from more than half of them. With fewer it cannot use the
+state.
+
+**3.** If any answer has a higher number than the stored state's, or the
+same number and another digest, the stored state is **not the latest**.
+The combiner refuses to use it, and no answer it gets later changes that.
+
+**4.** Otherwise, if it found a state, it records that version (11.3,
+steps 2 and 3) before it acts on it. This finishes a change that was cut
+short between being stored and being recorded.
+
+### 11.5 Rules for using it
+
+- **Stored first, acted on last.** A state is stored before any party is
+  told of it, and acted on only once it is recorded. In between, a
+  combiner that stops finds the new state when it starts again and
+  records it then.
+- **The stored state must be the combiner's own writing.** It is sealed
+  so that nobody else could have made it, with its id and its number
+  under the seal. Otherwise whoever holds the storage writes a state with
+  a number no party has heard of, and it passes 11.4.
+- **The digest is of what is stored, not of the state.** A digest of a
+  counter can be guessed. A digest of a sealed blob cannot, and it also
+  ties the version to that one blob.
+- **Ask every party, count more than half.** A change that every party
+  holds is harder to put back than one that just over half hold (11.6).
+- **One writer for a state at a time.** Two combiners that change the
+  same state will each find the other's version and stop.
+- **A state id is a digest of a name the application chose**, and the
+  parties keep versions for their own group only. Two applications that
+  share a group share its names.
+- **A state that is lost stays lost.** The parties do not hold it. A
+  combiner that finds no state where the parties know of one refuses
+  (11.4, step 3), now and later. The application decides what a fresh
+  start means and takes a new name for it.
+- **The versions do not move with the keys.** After a reshare (section 8)
+  the new group knows of no states. Record each state with the new group
+  while the combiner that holds it is still running.
+
+### 11.6 Why it holds
+
+**A recorded version is found.** It was accepted by more than half of the
+parties. At a start, more than half answer. Two sets of more than half
+have a party in common, and that party's number for the state is at least
+the recorded one, because a party's number never goes down (11.2).
+
+**So an older state is refused.** If the stored state has a lower number
+than a recorded one, that party's answer has a higher number (11.4, step
+3).
+
+**So is another state with the same number.** Suppose a state is put
+back, and the combiner then writes a different state with the number the
+recorded one has. A party that holds the recorded version answers with
+that number and another digest. Without tampering this does not arise: a
+combiner that follows 11.3 has stored every version it ever sent.
+
+**A combiner that stops is not locked out.** Whatever it told a party was
+stored first, so what it finds when it starts is at least as new as what
+any party holds, and passes 11.4.
+
+**What passes is the combiner's own latest writing**, as far as sealing
+goes: nobody else can make a state that unseals, and none that the
+combiner made after it has been recorded.
+
+### 11.7 What it does not give
+
+- **Nothing if enough parties are put back too.** A party's own record
+  of versions is a file on its machine. To put a state back, the attacker
+  needs more than half of the parties to answer without one that holds
+  the latest version. If every party accepted that version, that means
+  putting back more than half of the parties as well. If only just over
+  half accepted it, one party (two, when *n* is even) is enough.
+- **It notices; it does not repair.** A state that fails 11.4 stays
+  refused. Whoever controls the combiner's storage can always stop it,
+  by this or by deleting the state.
+- **The parties do not keep the state**, and nothing here backs it up.
+- **A change costs a request to every party**, and a start another. It is
+  not for something that changes with every message.
+- **The parties see when a state changes and how often**, and its id. Not
+  its name, unless they can guess it, and never its contents.
+- **One party can stop a state.** A party that answers with a number it
+  was never told makes the stored state look old, and the combiner
+  refuses it for good. A party is trusted not to, as it is trusted to
+  keep its share; but where *n* − *t* parties may fail without a key
+  being lost, here one is enough.
+- **Whoever passes for the combiner can record versions.** A second copy
+  of the combiner's code, known by evidence alone (6.8), can stop the
+  first one's state by recording a higher number for it.
+- **A party's answer is not signed.** The channel says who answered.
+  There is nothing to show anyone else that a version was recorded.
+- **A party never forgets a state.** It keeps a version for every state
+  id it was told of, and nothing here removes one.
+- **It is not a clock.** A state can hold a time, and a combiner in a
+  place with no trustworthy clock still has to get the time from
+  somewhere.
+- **The combiner's own records of its keys (8.2) are not kept this way
+  yet.**
+
+### 11.8 Encodings
+
+A state id is SHA-512 of the 18 bytes `enclaveme/v1/state` followed by
+the state's name.
+
+| `kind` | Body | Answer |
+|---|---|---|
+| `06` | state id (64) ‖ number, big-endian (8) ‖ digest (64) | `status` |
+| `07` | state id (64) | `00` ‖ number, big-endian (8) ‖ digest (64), or `status` |
+
+A party that holds no version of the state answers `07` with number 0 and
+64 zero bytes. A `06` request with number 0 could not be read.
+
+| `status` | Meaning |
+|---|---|
+| `00` | The party holds this version |
+| `01` | The request could not be read |
+| `06` | The party itself failed, for example its storage |
+| `09` | The party holds a higher number for the state, or another digest for this number |
