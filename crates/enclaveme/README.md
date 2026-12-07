@@ -137,13 +137,16 @@ What to know:
   as members while the backup is made and can be switched off afterwards;
   give them `role = "recovery"`. The backup stays good when the keys are
   refreshed or moved. Any `threshold` of its members can bring every key
-  back, so choose them as carefully as the group. Bringing keys back also
-  needs a copy of the combiner's records, which are the files named
-  `key-_g-….bin` in its store directory and are not secret: keep one with
-  the backup, taken after it was made.
-- **Copy the combiner's records after a refresh, not before.** A copy from
-  before names shares the members have forgotten, and without a backup that
-  loses the keys.
+  back, so choose them as carefully as the group. Bringing keys back from
+  it after the group is lost also needs a copy of the combiner's records,
+  which are the files named `key-_g-….bin` in its store directory and are
+  not secret: keep one with the backup, taken after it was made.
+- **The combiner's records are made again from the members** with
+  `enclaveme::mpc::rebuild`, after its disk was lost or put back from an
+  older copy. It needs `threshold` of the members, brings back every key
+  and the key that seals, and drops keys deleted since. Run it before
+  making keys or sealing; it is safe to run at every start. It does not
+  bring back a `State`, and an older copy of one is still refused.
 - **A key with a backup cannot be deleted** until the backup has been
   forgotten (`enclaveme::mpc::forget_backup`), which needs its members.
 - **A `Budget` is spent before what it is spent on is done**, and a

@@ -1,5 +1,5 @@
 //! Keys held by a group, behind the ordinary key API: `SPEC.md`,
-//! sections 6 and 8 to 11.
+//! sections 6 and 8 to 12.
 //!
 //! A [`VirtualEnclave`] is a [`KeyEnclave`] whose keys no one machine holds.
 //! Each key's secret is split across the [`Member`]s of a [`Group`]. The
@@ -43,12 +43,15 @@
 //!   nothing else to know it. Its keys must then live inside that enclave.
 //! - Without one, the members know the combiner by its identity key
 //!   alone. Keep that key in this machine's own enclave.
-//! - The store holds nothing secret, only what was dealt in public. Losing
-//!   it loses the keys all the same.
+//! - The store holds nothing secret, only what was dealt in public. If it
+//!   is lost, or put back from an older copy,
+//!   [`rebuild`](SeededKeys::rebuild) makes it again from what the members
+//!   hold (section 12). A key is not made again under a name the members
+//!   hold a share of.
 //! - [`renew`](SeededKeys::renew) deals every key again, which gives each
 //!   member a new share and has the old ones forgotten (section 8). It
-//!   needs every member. Afterwards a copy of the store from before it is
-//!   as good as lost: it names shares that are gone.
+//!   needs every member. Afterwards a copy of the store from before it
+//!   names shares that are gone, until it is rebuilt.
 //! - A second group can hold a backup of every key
 //!   ([`Combiner::backing_up`], section 10), and a new group can be dealt
 //!   the keys from it. That needs a copy of the store, taken after the
@@ -70,7 +73,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use enclaveme_core::seeded::{SeedSource, SeededKeys, Use};
+use enclaveme_core::seeded::{Rebuild, SeedSource, SeededKeys, Use};
 use enclaveme_core::soft::{self, Seed};
 use enclaveme_core::{
     Algorithm, Attestation, ComputeEnclave, Error, KemAlgorithm, KeyEnclave, KeyName, KeyPolicy,
@@ -80,10 +83,12 @@ use zeroize::Zeroizing;
 
 use crate::channel::{Channel, Identity};
 use crate::group::Group;
-use crate::member::{KIND_FORGET, KIND_HELD, KIND_RECORD, KIND_TAKE, KIND_VOUCH};
+use crate::member::{
+    KIND_CONTEXTS, KIND_DEALINGS, KIND_FORGET, KIND_HELD, KIND_RECORD, KIND_TAKE, KIND_VOUCH,
+};
 use crate::purpose::{Purpose, Role};
 use crate::release;
-use crate::sharing::{Dealing, ID_LEN, Share, deal};
+use crate::sharing::{Dealing, ID_LEN, MAX_CONTEXT_LEN, Share, deal};
 use crate::state::Version;
 use crate::vouch;
 
@@ -139,6 +144,36 @@ struct Backup {
     /// The id of the group that holds it.
     group: [u8; ID_LEN],
     dealing: Dealing,
+}
+
+/// What the members of a group said they hold for one context (12.4).
+struct Survey {
+    /// How many members answered.
+    answered: u8,
+    /// Each dealing some member holds a share of, with the members that
+    /// said so, most held first.
+    found: Vec<Found>,
+}
+
+struct Found {
+    dealing: Dealing,
+    holders: Vec<u8>,
+}
+
+impl Survey {
+    /// The ids of every dealing found.
+    fn ids(&self) -> impl Iterator<Item = [u8; ID_LEN]> + '_ {
+        self.found.iter().map(|found| found.dealing.id())
+    }
+
+    /// The dealings found that a group could put a secret back together
+    /// from: of its shape, and held by at least its threshold of members.
+    fn usable<'a>(&'a self, group: &'a Group) -> impl Iterator<Item = &'a Found> + 'a {
+        self.found.iter().filter(move |found| {
+            group.fits(&found.dealing).is_ok()
+                && found.holders.len() >= usize::from(group.threshold())
+        })
+    }
 }
 
 impl Record {
@@ -233,6 +268,16 @@ enum Task {
 /// deals to its own group the keys the other holds: a **reshare**, which
 /// adds, removes or replaces members or changes how many are needed. It
 /// needs the threshold of the old members and every one of the new.
+///
+/// # Rebuilding the records
+///
+/// [`VirtualEnclave::rebuild`](SeededKeys::rebuild) makes the records of
+/// the keys again from what the members say they hold (`SPEC.md`,
+/// section 12): after the store was lost, or put back from an older copy.
+/// It needs the threshold of the members. A key whose record is not right
+/// is put together and dealt again, as in a refresh, and whatever else
+/// was found is forgotten. A combiner that is moving keys or backing them
+/// up does not rebuild.
 ///
 /// # Backups
 ///
@@ -621,6 +666,44 @@ impl Combiner {
         gone
     }
 
+    /// Asks every member of this combiner's group which dealings with this
+    /// context it holds shares of (12.4).
+    fn survey(&self, context: &[u8]) -> Result<Survey> {
+        if context.len() > MAX_CONTEXT_LEN {
+            return Err(Error::InvalidInput("the context is too long"));
+        }
+        let request = [&[KIND_DEALINGS][..], context].concat();
+        let mut answered = 0;
+        let mut found: Vec<Found> = Vec::new();
+        for member in 1..=self.now.group.parties() {
+            let Ok(mut channel) = self.channel(&self.now, member) else {
+                continue;
+            };
+            let Ok(answer) = release::exchange(&mut channel, &request) else {
+                continue;
+            };
+            let Some(dealings) = read_dealings(&answer) else {
+                continue;
+            };
+            answered += 1;
+            for dealing in dealings {
+                if dealing.context() != context {
+                    continue;
+                }
+                match found.iter_mut().find(|found| found.dealing == dealing) {
+                    Some(found) if !found.holders.contains(&member) => found.holders.push(member),
+                    Some(_) => {}
+                    None => found.push(Found {
+                        dealing,
+                        holders: vec![member],
+                    }),
+                }
+            }
+        }
+        found.sort_by_key(|found| core::cmp::Reverse(found.holders.len()));
+        Ok(Survey { answered, found })
+    }
+
     /// Has every member this combiner reaches forget the retired dealings
     /// of a record, and strikes off the ones that they all did (8.4).
     /// Returns whether the record changed.
@@ -662,8 +745,21 @@ impl SeedSource for Combiner {
                 capability: "making a key in a group that holds backups",
             });
         }
-        let seed = soft::random_seed()?;
+        // A secret the members hold already under this context is a key
+        // whose record was lost: it is rebuilt, not made again (12.5).
         let group = &self.now.group;
+        // A member that does not answer will not take a share either, and
+        // the delivery below says why.
+        let survey = self.survey(context)?;
+        if survey.usable(group).next().is_some() {
+            return Err(Error::KeyExists);
+        }
+        // What is left is of a key that was removed: fewer than the
+        // threshold hold it.
+        let left: Vec<_> = survey.ids().collect();
+        self.forget_among(&self.now, &left);
+
+        let seed = soft::random_seed()?;
         let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
         if let Err(error) = self.deliver(&dealing, &shares) {
             // Nobody will use this secret, so what is left of it is no
@@ -711,6 +807,192 @@ impl SeedSource for Combiner {
         // members can be reached.
         self.clear_up(&mut record);
         Ok(())
+    }
+
+    /// The contexts of every dealing the members of this combiner's group
+    /// hold shares of (12.3).
+    ///
+    /// Fails with [`Error::QuorumUnavailable`] unless at least the
+    /// threshold of the members answer: fewer could leave out a key that
+    /// can still be used.
+    fn contexts(&self) -> Result<Vec<Vec<u8>>> {
+        self.plain("rebuilding records while moving or backing up keys")?;
+        let group = &self.now.group;
+        let mut contexts = std::collections::BTreeSet::new();
+        let mut answered = 0;
+        for member in 1..=group.parties() {
+            if let Ok(theirs) = self.contexts_of(member) {
+                answered += 1;
+                contexts.extend(theirs);
+            }
+        }
+        if answered < group.threshold() {
+            return Err(Error::QuorumUnavailable {
+                have: answered,
+                need: group.threshold(),
+            });
+        }
+        Ok(contexts.into_iter().collect())
+    }
+
+    /// Makes the record of a key again from what the members of this
+    /// combiner's group hold (12.4).
+    ///
+    /// A record that names a dealing the threshold of members hold, and
+    /// lists every other dealing that they could use, is kept. Otherwise
+    /// the combiner puts the secret together from the dealing the most
+    /// members hold, as "deal again" to its own group, and deals it again:
+    /// the record names the new dealing if every member took it, and the
+    /// one it was put together from if not. Every other dealing found, and
+    /// whatever the old record named, is retired and cleared up.
+    ///
+    /// The key is gone if every member answered and no dealing is held by
+    /// the threshold of them, and the record names no backup.
+    fn rebuild(
+        &self,
+        context: &[u8],
+        stored: Option<&[u8]>,
+        found: &mut dyn FnMut(&Seed) -> Result<()>,
+        save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Rebuild> {
+        self.plain("rebuilding records while moving or backing up keys")?;
+        let kept = stored
+            .map(|stored| self.record(context, stored))
+            .transpose()?;
+        if kept
+            .as_ref()
+            .is_some_and(|kept| kept.backup_of(&self.now.id).is_some())
+        {
+            return Err(Error::InvalidInput(
+                "this group holds a backup of the key, and cannot hold the key too",
+            ));
+        }
+        let group = &self.now.group;
+        let survey = self.survey(context)?;
+        if survey.answered < group.threshold() {
+            return Err(Error::QuorumUnavailable {
+                have: survey.answered,
+                need: group.threshold(),
+            });
+        }
+
+        // The record is current if the members can use the dealing it
+        // names and it lists every other they could.
+        if let Some(kept) = &kept
+            && kept.group == self.now.id
+        {
+            let in_use = kept.dealing.id();
+            let named = survey
+                .usable(group)
+                .any(|found| found.dealing.id() == in_use);
+            let listed = survey.usable(group).all(|found| {
+                let id = found.dealing.id();
+                id == in_use || kept.retired.contains(&id)
+            });
+            if named && listed {
+                return Ok(Rebuild::Current);
+            }
+        }
+
+        // Most held first; of those held as widely, the one the record
+        // names.
+        let named = kept.as_ref().map(|kept| kept.dealing.id());
+        let mut usable: Vec<&Found> = survey.usable(group).collect();
+        usable.sort_by_key(|found| {
+            (
+                core::cmp::Reverse(found.holders.len()),
+                Some(found.dealing.id()) != named,
+            )
+        });
+        if usable.is_empty() {
+            // Another group may still hold it: this one cannot say.
+            if kept.as_ref().is_some_and(|kept| kept.group != self.now.id) {
+                return Err(Error::Store(
+                    "a stored key record is for a key another group holds".to_owned(),
+                ));
+            }
+            if kept.as_ref().is_some_and(|kept| !kept.backups.is_empty()) {
+                return Err(Error::Store(
+                    "the group holds no usable share of the key: restore it from its backup"
+                        .to_owned(),
+                ));
+            }
+            if survey.answered < group.parties() {
+                return Err(Error::QuorumUnavailable {
+                    have: survey.answered,
+                    need: group.parties(),
+                });
+            }
+            // What is left, fewer than the threshold hold.
+            let mut left: Vec<_> = survey.ids().collect();
+            if let Some(kept) = &kept {
+                left.push(kept.dealing.id());
+                left.extend(&kept.retired);
+            }
+            left.sort_unstable();
+            left.dedup();
+            self.forget_among(&self.now, &left);
+            return Ok(Rebuild::Gone);
+        }
+
+        let mut failure = None;
+        let mut collected = None;
+        for candidate in usable {
+            let purpose = Purpose::dealing_to(&self.now.id);
+            match self.collect(&self.now, &candidate.dealing, purpose) {
+                Ok(seed) => {
+                    collected = Some((seed, candidate.dealing.clone()));
+                    break;
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        let Some((seed, source)) = collected else {
+            return Err(failure.unwrap_or(Error::QuorumUnavailable {
+                have: 0,
+                need: group.threshold(),
+            }));
+        };
+        found(&seed)?;
+        let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
+        drop(seed);
+
+        // Everything else found, and whatever the old record named, is
+        // retired; so is the new dealing, until every member has it.
+        let mut retired: Vec<[u8; ID_LEN]> = survey.ids().collect();
+        let mut backups = Vec::new();
+        if let Some(kept) = kept {
+            retired.push(kept.dealing.id());
+            retired.extend(kept.retired);
+            backups = kept.backups;
+        }
+        retired.push(dealing.id());
+        let source_id = source.id();
+        retired.retain(|id| *id != source_id);
+        retired.sort_unstable();
+        retired.dedup();
+        let mut record = Record {
+            group: self.now.id,
+            dealing: source,
+            backups,
+            retired,
+        };
+        // Written down before any share of it leaves.
+        save(&record.to_bytes()?)?;
+
+        let delivered = self.deliver(&dealing, &shares);
+        drop(shares);
+        if delivered.is_ok() {
+            let new = dealing.id();
+            record.retired.retain(|id| *id != new);
+            let replaced = core::mem::replace(&mut record.dealing, dealing).id();
+            record.retired.push(replaced);
+            save(&record.to_bytes()?)?;
+        }
+        if self.clear_up(&mut record) {
+            save(&record.to_bytes()?)?;
+        }
+        Ok(Rebuild::Rebuilt)
     }
 
     /// Deals the secret again, to this combiner's group (8.3): a refresh
@@ -807,6 +1089,46 @@ impl SeedSource for Combiner {
 }
 
 impl Combiner {
+    /// Fails unless this combiner works with its own group alone.
+    fn plain(&self, capability: &'static str) -> Result<()> {
+        if self.task != Task::Move || self.former.is_some() {
+            return Err(Error::Unsupported { capability });
+        }
+        Ok(())
+    }
+
+    /// Every context one member holds a dealing with, asked for a page at
+    /// a time (12.3).
+    fn contexts_of(&self, member: u8) -> Result<Vec<Vec<u8>>> {
+        let mut channel = self.channel(&self.now, member)?;
+        let mut contexts: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let request = match contexts.last() {
+                None => vec![KIND_CONTEXTS, 0],
+                Some(last) => [&[KIND_CONTEXTS, 1][..], last].concat(),
+            };
+            let answer = release::exchange(&mut channel, &request)?;
+            let page = read_contexts(&answer).ok_or(Error::InvalidInput(
+                "a member's list of keys could not be read",
+            ))?;
+            // Each page must carry on from the last, or the member is
+            // going round in circles.
+            if page.is_empty() {
+                return Ok(contexts);
+            }
+            if page
+                .first()
+                .zip(contexts.last())
+                .is_some_and(|(first, last)| first <= last)
+            {
+                return Err(Error::InvalidInput(
+                    "a member's list of keys is out of order",
+                ));
+            }
+            contexts.extend(page);
+        }
+    }
+
     /// Has this combiner's group forget its backup of a key, if it holds
     /// one (10.5).
     fn forget_backup(
@@ -918,6 +1240,36 @@ impl Combiner {
         }
         Ok(())
     }
+}
+
+/// The dealings of a member's answer to `09` (12.3).
+fn read_dealings(mut answer: &[u8]) -> Option<Vec<Dealing>> {
+    let mut dealings = Vec::new();
+    while !answer.is_empty() {
+        let (len, rest) = answer.split_first_chunk::<2>()?;
+        let (dealing, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+        dealings.push(Dealing::from_bytes(dealing).ok()?);
+        answer = rest;
+    }
+    Some(dealings)
+}
+
+/// The contexts of a member's answer to `08` (12.3), which must be in
+/// order.
+fn read_contexts(mut answer: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut contexts: Vec<Vec<u8>> = Vec::new();
+    while let Some((&len, rest)) = answer.split_first() {
+        let (context, rest) = rest.split_at_checked(usize::from(len))?;
+        if contexts
+            .last()
+            .is_some_and(|last| last.as_slice() >= context)
+        {
+            return None;
+        }
+        contexts.push(context.to_vec());
+        answer = rest;
+    }
+    Some(contexts)
 }
 
 /// Puts a backup on the list, in the place of the one its group held
@@ -2975,5 +3327,253 @@ mod tests {
         // Nothing was recorded.
         let combiner = setup.combiner_as(&setup.combiner);
         combiner.check_state(&state, None).unwrap();
+    }
+
+    /// The combiner on a machine whose records are these: the same
+    /// combiner, with whatever its disk holds now.
+    fn enclave_with(setup: &Setup, records: &Arc<MemoryStore>) -> VirtualEnclave {
+        VirtualEnclave::new(setup.combiner_as(&setup.combiner), records.clone())
+    }
+
+    #[test]
+    fn records_lost_with_the_combiners_disk_are_rebuilt_from_the_members() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, inbox) = (name("key"), name("inbox"));
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let kem = Algorithm::Kem(KemAlgorithm::MlKem1024);
+        let inbox_info = enclave.generate(&inbox, kem, &KeyPolicy::new()).unwrap();
+        let sealed = enclave.seal(b"kept", b"").unwrap();
+        assert_eq!(setup.shares_held(), 9);
+
+        // The combiner's disk is lost. A new one has nothing on it.
+        drop(enclave);
+        let records = Arc::new(MemoryStore::default());
+        let enclave = enclave_with(&setup, &records);
+        assert!(matches!(enclave.load(&key), Err(Error::KeyNotFound)));
+
+        // Nothing can be made again under a name the members still hold:
+        // not the key, and not a second key to seal with.
+        assert!(matches!(
+            enclave.generate(&key, SIG, &KeyPolicy::new()),
+            Err(Error::KeyExists)
+        ));
+        assert!(matches!(enclave.seal(b"new", b""), Err(Error::KeyExists)));
+        assert_eq!(setup.shares_held(), 9);
+
+        let done = enclave.rebuild().unwrap();
+        assert!(done.is_complete(), "{:?}", done.failed);
+        let seal_root = KeyName::internal("seal-root").unwrap();
+        let mut rebuilt = done.rebuilt.clone();
+        rebuilt.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(rebuilt, [seal_root, inbox.clone(), key.clone()]);
+
+        // The same keys, dealt again: every member holds one share of
+        // each, and nothing else.
+        assert_eq!(enclave.load(&key).unwrap(), info);
+        assert_eq!(enclave.load(&inbox).unwrap(), inbox_info);
+        verify(
+            &info.public_key,
+            b"after",
+            &enclave.sign(&key, b"after").unwrap(),
+        );
+        let (ciphertext, secret) =
+            soft::encapsulate(KemAlgorithm::MlKem1024, &inbox_info.public_key).unwrap();
+        let opened = enclave.decapsulate(&inbox, &ciphertext).unwrap();
+        assert_eq!(opened.as_bytes(), secret.as_bytes());
+        assert_eq!(&*enclave.unseal(&sealed, b"").unwrap(), b"kept");
+        assert_eq!(setup.shares_held(), 9);
+        assert!(record_in(&records, &key).retired.is_empty());
+
+        // Doing it again finds nothing to do.
+        let again = enclave.rebuild().unwrap();
+        assert_eq!(again.current.len(), 3);
+        assert!(again.rebuilt.is_empty() && again.removed.is_empty());
+    }
+
+    #[test]
+    fn an_old_copy_of_the_records_is_brought_up_to_date() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, gone, later) = (name("key"), name("gone"), name("later"));
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        enclave.generate(&gone, SIG, &KeyPolicy::new()).unwrap();
+        let sealed = enclave.seal(b"kept", b"").unwrap();
+
+        // A copy of the disk is taken. Since then every key was
+        // refreshed, one was deleted, and one was made.
+        let copy = copy_of(&setup.records);
+        enclave.renew().unwrap();
+        enclave.delete(&gone).unwrap();
+        let later_info = enclave.generate(&later, SIG, &KeyPolicy::new()).unwrap();
+
+        // The copy is put back. Its records name shares the members have
+        // forgotten, and a key that was deleted.
+        drop(enclave);
+        let enclave = enclave_with(&setup, &copy);
+        assert!(matches!(
+            enclave.sign(&key, b"stale"),
+            Err(Error::QuorumUnavailable { have: 0, .. })
+        ));
+
+        let done = enclave.rebuild().unwrap();
+        assert!(done.is_complete(), "{:?}", done.failed);
+        assert_eq!(done.removed, std::slice::from_ref(&gone));
+        assert_eq!(done.rebuilt.len(), 3);
+
+        // The keys are as the members hold them, not as the copy had them.
+        assert!(matches!(enclave.load(&gone), Err(Error::KeyNotFound)));
+        assert_eq!(enclave.load(&later).unwrap(), later_info);
+        verify(
+            &info.public_key,
+            b"now",
+            &enclave.sign(&key, b"now").unwrap(),
+        );
+        assert_eq!(&*enclave.unseal(&sealed, b"").unwrap(), b"kept");
+        assert_eq!(setup.shares_held(), 9);
+        // And the name of the key that was deleted is free again.
+        enclave.generate(&gone, SIG, &KeyPolicy::new()).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_is_still_right_is_left_as_it_is() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.records.get(&key).unwrap().unwrap();
+
+        let done = enclave.rebuild().unwrap();
+        assert_eq!(done.current, std::slice::from_ref(&key));
+        assert_eq!(setup.records.get(&key).unwrap().unwrap(), before);
+
+        // A refresh that could not clear up leaves the old dealing with
+        // two members, who could still use it. The record lists it, so
+        // it is still right. (Member 2 gives its old share and takes its
+        // new one; member 3 only takes its new one.)
+        let old = setup.dealing(&key);
+        setup.allow(2, 2);
+        setup.allow(3, 1);
+        enclave.renew().unwrap();
+        setup.allow_all();
+        assert_eq!(setup.record(&key).retired, [old.id()]);
+        assert_eq!(setup.holders(&old), [2, 3]);
+        assert_eq!(enclave.rebuild().unwrap().current, [key]);
+    }
+
+    #[test]
+    fn a_rebuild_needs_the_threshold_and_deals_again_when_it_can() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let first = setup.dealing(&key);
+
+        let records = Arc::new(MemoryStore::default());
+        let rebuilding = enclave_with(&setup, &records);
+        // One member is not enough to say what the group holds.
+        setup.set_down(&[1, 2]);
+        assert!(matches!(
+            rebuilding.rebuild(),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
+
+        // Two are. The key cannot be dealt again without the third, so
+        // the record names the dealing it was put together from.
+        setup.set_down(&[3]);
+        let done = rebuilding.rebuild().unwrap();
+        assert_eq!(done.rebuilt, std::slice::from_ref(&key));
+        assert_eq!(record_in(&records, &key).dealing, first);
+        verify(
+            &info.public_key,
+            b"two",
+            &rebuilding.sign(&key, b"two").unwrap(),
+        );
+
+        // With every member back it is current, and the next refresh
+        // clears up the dealing that two of them took.
+        setup.set_down(&[]);
+        assert_eq!(
+            rebuilding.rebuild().unwrap().current,
+            std::slice::from_ref(&key)
+        );
+        rebuilding.renew().unwrap();
+        assert_eq!(setup.shares_held(), 3);
+        assert!(record_in(&records, &key).retired.is_empty());
+    }
+
+    #[test]
+    fn a_rebuild_keeps_to_the_public_key_on_record() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let copy = copy_of(&setup.records);
+        enclave.renew().unwrap();
+
+        // An old copy whose public key was changed: the members' secret
+        // is not that key's, and the record is left as it was.
+        let stored = copy.get(&key).unwrap().unwrap();
+        let mut record = enclaveme_core::record::KeyRecord::decode(&stored).unwrap();
+        record.public_key[0] ^= 1;
+        copy.put(&key, &record.encode().unwrap());
+        let tampered = copy.get(&key).unwrap().unwrap();
+        let done = enclave_with(&setup, &copy).rebuild().unwrap();
+        assert!(matches!(done.failed.as_slice(), [(failed, Error::Store(_))] if *failed == key));
+        assert_eq!(copy.get(&key).unwrap().unwrap(), tampered);
+        assert_eq!(setup.shares_held(), 3);
+    }
+
+    #[test]
+    fn a_group_that_holds_a_backup_does_not_rebuild_the_key_as_its_own() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+
+        let combiner = combiner_at(&backup.group, &setup.combiner, backup.addresses.clone());
+        let done = VirtualEnclave::new(combiner, setup.records.clone())
+            .rebuild()
+            .unwrap();
+        assert!(matches!(
+            done.failed.as_slice(),
+            [(failed, Error::InvalidInput(_))] if *failed == key
+        ));
+        // Rebuilding is for the group that holds the keys alone.
+        let moving = setup.combiner_as(&setup.combiner).moving_from(combiner_at(
+            &backup.group,
+            &setup.combiner,
+            backup.addresses.clone(),
+        ));
+        assert!(matches!(
+            VirtualEnclave::new(moving, setup.records.clone()).rebuild(),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_key_another_group_holds_is_not_taken_for_gone() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.records.get(&key).unwrap().unwrap();
+
+        // A combiner for a group of other machines, with the same records:
+        // its members hold nothing of the key, and say so.
+        let machines = [machine(), machine(), machine()];
+        let other = start(2, &machines, setup.combiner.identity.public_key());
+        let done = VirtualEnclave::new(other.combiner(&setup.combiner), setup.records.clone())
+            .rebuild()
+            .unwrap();
+        assert!(matches!(
+            done.failed.as_slice(),
+            [(failed, Error::Store(_))] if *failed == key
+        ));
+        assert_eq!(setup.records.get(&key).unwrap().unwrap(), before);
+        assert_eq!(setup.holders(&setup.dealing(&key)), [1, 2, 3]);
     }
 }

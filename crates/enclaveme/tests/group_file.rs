@@ -645,3 +645,156 @@ fn a_file_with_a_mistake_says_where() {
     };
     assert!(problem.to_string().contains("cannot read"));
 }
+
+/// The files of a machine's store whose names start with one of these,
+/// by name.
+fn files_in(dir: &Path, prefixes: &[&str]) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            let name = entry.file_name();
+            prefixes
+                .iter()
+                .any(|prefix| name.to_string_lossy().starts_with(prefix))
+        })
+        .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// What the combiner keeps for the group: the records of its keys and
+/// its states. The machine's own keys, its identity among them, are not
+/// part of it: they live in its enclave, or, for a combiner known by its
+/// evidence, are made afresh at every start.
+const GROUP_FILES: [&str; 2] = ["key-_g-", "key-_s-"];
+
+/// Puts the group's files in a store back as they were in `files`.
+fn put_back(dir: &Path, files: &[(std::ffi::OsString, Vec<u8>)]) {
+    for (name, _) in files_in(dir, &GROUP_FILES) {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+#[test]
+fn the_combiners_records_are_rebuilt_after_its_disk_is_lost() {
+    let mut machines = Machines::new();
+    let file = machines.file(&machines.plain_combiner());
+    machines.serve(&file);
+    let local = &machines.combiner;
+    let enclave = mpc::connect(local, &file).unwrap();
+    let key = enclave.signing_key("release").unwrap();
+    let inbox = enclave.kem_key("inbox").unwrap();
+    let blob = enclave.seal(b"api token").unwrap();
+    let mut budget = mpc::Budget::open(local, &file, "attempts", 10).unwrap();
+    budget.spend(3).unwrap();
+    drop((enclave, budget));
+
+    // The disk is lost: every record of the group's keys, and the budget.
+    let dir = machines.dirs[3].path();
+    put_back(dir, &[]);
+    let enclave = mpc::connect(local, &file).unwrap();
+    assert!(matches!(enclave.seal(b"other"), Err(Error::KeyExists)));
+    assert!(enclave.signing_key("release").is_err());
+
+    let done = mpc::rebuild(local, &file).unwrap();
+    assert!(done.is_complete(), "{:?}", done.failed);
+    assert_eq!(done.rebuilt.len(), 3);
+
+    // The same keys, from what the members hold.
+    let again = enclave.signing_key("release").unwrap();
+    assert_eq!(again.public_key().as_bytes(), key.public_key().as_bytes());
+    key.public_key()
+        .verify(b"rebuilt", &again.sign(b"rebuilt").unwrap())
+        .unwrap();
+    let inbox_again = enclave.kem_key("inbox").unwrap();
+    assert_eq!(
+        inbox_again.public_key().as_bytes(),
+        inbox.public_key().as_bytes()
+    );
+    assert_eq!(*enclave.unseal(&blob).unwrap(), *b"api token");
+    // Each member holds one share of each, and nothing left over.
+    for member in &machines.dirs[..3] {
+        assert_eq!(shares_in(member.path()), 3);
+    }
+
+    // The budget is not: it was lost, and the members remember that it
+    // was spent. A fresh start is the application's, under a new name.
+    assert!(matches!(
+        mpc::Budget::open(local, &file, "attempts", 10),
+        Err(Error::RolledBack)
+    ));
+    // Run again, there is nothing to do.
+    let done = mpc::rebuild(local, &file).unwrap();
+    assert_eq!((done.current.len(), done.rebuilt.len()), (3, 0));
+}
+
+#[test]
+fn an_old_copy_of_the_combiners_disk_is_brought_up_to_date_and_its_state_refused() {
+    let mut machines = Machines::new();
+    let file = machines.file(&machines.plain_combiner());
+    machines.serve(&file);
+    let local = &machines.combiner;
+    let enclave = mpc::connect(local, &file).unwrap();
+    let key = enclave.signing_key("release").unwrap();
+    enclave.signing_key("retired").unwrap();
+    let blob = enclave.seal(b"api token").unwrap();
+    let mut budget = mpc::Budget::open(local, &file, "attempts", 10).unwrap();
+    budget.spend(1).unwrap();
+    drop(budget);
+
+    // Whoever runs the machine copies its disk. Since then the keys were
+    // refreshed, one was deleted and one made, and more was spent.
+    let dir = machines.dirs[3].path();
+    let copy = files_in(dir, &GROUP_FILES);
+    mpc::refresh(local, &file).unwrap();
+    enclave.delete_key("retired").unwrap();
+    let later = enclave.signing_key("later").unwrap();
+    let mut budget = mpc::Budget::open(local, &file, "attempts", 10).unwrap();
+    budget.spend(8).unwrap();
+    drop((enclave, budget));
+
+    // The copy is put back. Its records name shares the members have
+    // forgotten, so nothing opens, and nothing is lost either.
+    put_back(dir, &copy);
+    let enclave = mpc::connect(local, &file).unwrap();
+    assert!(matches!(
+        key.sign(b"stale"),
+        Err(Error::QuorumUnavailable { .. })
+    ));
+    assert!(mpc::Budget::open(local, &file, "attempts", 10).is_err());
+
+    let done = mpc::rebuild(local, &file).unwrap();
+    assert!(done.is_complete(), "{:?}", done.failed);
+    assert_eq!(
+        done.removed
+            .iter()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>(),
+        ["retired"]
+    );
+
+    // The keys are as the members hold them: the deleted one is gone, the
+    // new one is there, and the others work.
+    key.public_key()
+        .verify(b"current", &key.sign(b"current").unwrap())
+        .unwrap();
+    let again = enclave.signing_key("later").unwrap();
+    assert_eq!(again.public_key().as_bytes(), later.public_key().as_bytes());
+    assert_eq!(*enclave.unseal(&blob).unwrap(), *b"api token");
+    for member in &machines.dirs[..3] {
+        assert_eq!(shares_in(member.path()), 3);
+    }
+
+    // The budget opens now, as far as sealing goes, and is still refused:
+    // the copy is not the latest the members were told of. Rebuilding
+    // the keys gives back nothing that was spent.
+    assert!(matches!(
+        mpc::Budget::open(local, &file, "attempts", 10),
+        Err(Error::RolledBack)
+    ));
+}

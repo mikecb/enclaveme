@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are eleven:
+implemented. So far there are twelve:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -22,6 +22,8 @@ implemented. So far there are eleven:
     when it is made and when it is used.
 11. State that cannot be put back: the parties remember which version of
     an enclave's state is the latest.
+12. Rebuilding the combiner's records from what the parties hold, after
+    they were lost or put back.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -1028,6 +1030,8 @@ Otherwise a request is `kind` ‖ body:
 | `05` | Here is the evidence for my identity key | the attestation of 7.2 | as 7.3 |
 | `06` | Record this version of a state | as 11.8 | as 11.8 |
 | `07` | Which version of a state do you hold | as 11.8 | as 11.8 |
+| `08` | Which keys do you hold shares of | as 12.9 | as 12.9 |
+| `09` | Which dealings of this key do you hold | as 12.9 | as 12.9 |
 
 Any other `kind` is answered with `01`.
 
@@ -1056,7 +1060,10 @@ id, if it holds one, and answers:
 ### 6.3 Making a key
 
 **1.** The combiner chooses a **context** of at most 255 bytes that says
-which key this is, and 32 random bytes, the secret.
+which key this is, and 32 random bytes, the secret. First it asks every
+party which dealings with that context it holds (12.5): if *t* parties
+hold one, the key exists and its record was lost, and the combiner makes
+no other.
 
 **2.** It deals the secret (1.3) with the group's *t* and *n* and that
 context.
@@ -1183,7 +1190,8 @@ forgotten their shares, the ones that remain say nothing about the secret.
 - **The combiner's record is not protected against being put back.** An
   attacker who can write the combiner's storage can delete a dealing, or
   restore one whose key was removed only in part. Neither gets them a
-  secret.
+  secret, and section 12 makes the records again from what the parties
+  hold.
 - **It is not fast.** Every use opens a channel to each of *t* parties and
   needs them reachable.
 
@@ -1422,9 +1430,8 @@ each of its retired dealings to every party.
   is asked to forget (8.4) and is not relied on to answer. What it keeps
   is one share of a dealing the others have forgotten.
 - **The record must be the latest.** A copy of the combiner's records
-  from before a refresh names a dealing whose shares are gone. Putting it
-  back loses the key, unless the copy names a backup (10.4). Copies are
-  taken after a refresh, not before.
+  from before a refresh names a dealing whose shares are gone, and does
+  not work. Section 12 brings it up to date from the parties.
 - **How often** is for the group to decide: often enough that nobody is
   expected to reach *t* parties' shares between one refresh and the next.
 
@@ -1475,8 +1482,8 @@ asked has said it holds no share of it.
   a key to be dealt again only to a group it knows (9.4). It is not told
   why.
 - **The record is not protected against being put back** (6.8), and here
-  an old record is worse than none: see the rule above. Section 11 could
-  be used to notice, and is not yet.
+  an old record is worse than none: see the rule above. Section 12 makes
+  it right again from the parties.
 - **A party that left may be missed.** If a reshare stops after step 5
   and the combiner next works with the new group alone, the parties that
   left are not asked again.
@@ -1782,8 +1789,10 @@ first.
   dealing and forgets the old one. This needs the holding group, as the
   first time.
 - **Keep a copy of the combiner's records with the backup**, taken after
-  the backup was made. Without a record there are shares and nobody who
-  knows which key they are of. Keys made after the copy are not in it.
+  the backup was made. While *t* of the holding group's parties are left,
+  section 12 makes the records again from them. When the holding group is
+  lost too, a backup without a record is shares that nobody knows the use
+  of. Keys made after the copy are not in it.
 - **A key made after a backup has none** until the backup is made again.
   A restore leaves such a key as it is, brings back the others, and says
   that something was left.
@@ -1820,7 +1829,9 @@ as a backup afterwards (8.6).
   secret. It is as safe as *t* of its parties and what they require of a
   combiner.
 - **Nothing for the combiner's records.** They are not secret, and they
-  are not backed up by this. The application copies them.
+  are not backed up by this. Section 12 makes them again from the holding
+  group's parties; to restore from the backup after the holding group is
+  lost, the application keeps a copy.
 - **The group that held the key is not told to forget.** If its parties
   are not gone but only out of reach, *t* of them still hold the key
   afterwards. Wipe any that turn up (8.5).
@@ -2017,8 +2028,8 @@ combiner made after it has been recorded.
 - **It is not a clock.** A state can hold a time, and a combiner in a
   place with no trustworthy clock still has to get the time from
   somewhere.
-- **The combiner's own records of its keys (8.2) are not kept this way
-  yet.**
+- **The combiner's own records of its keys (8.2) are not kept this way.**
+  They are made again from the parties instead (section 12).
 
 ### 11.8 Encodings
 
@@ -2039,3 +2050,208 @@ A party that holds no version of the state answers `07` with number 0 and
 | `01` | The request could not be read |
 | `06` | The party itself failed, for example its storage |
 | `09` | The party holds a higher number for the state, or another digest for this number |
+
+## 12. Rebuilding the combiner's records, version 1
+
+### 12.1 What it does
+
+What the combiner keeps for a key (8.2, 10.2) is public, and it is all
+that says which dealing of the key is in use. If it is lost, the parties
+still hold their shares, and nobody knows what they are shares of. If an
+older copy is put back, it names dealings the parties have since
+forgotten, misses keys made since, and keeps keys removed since.
+
+Here the parties say which keys they hold shares of and which dealings of
+each, and the combiner makes its records again from that: a record that
+is missing is made, one that is out of date is replaced, and one whose
+key is gone is removed. The parties are the authority on which dealings
+exist; the combiner's storage is a copy of what they told it.
+
+The parties are asked only what they hold already. Each dealing is public
+(1.6), so they reveal nothing secret: only which keys exist, by their
+contexts. The questions are behind the sender rule like any other
+request (6.2).
+
+### 12.2 What the combiner keeps for a key
+
+As 10.2. Nothing is added: the record says which dealing is in use, so
+that a use asks for the right shares, and the parties check it.
+
+### 12.3 Asking the parties
+
+Two requests, both answered by a party from what it holds (6.2), without
+unsealing any share:
+
+- **Which keys (`08`).** The party answers with the contexts of the
+  dealings it holds shares of, each once, in ascending byte order. The
+  answer is a page: the request names the context to carry on after, and
+  a party stops a page before it passes 65,536 bytes. An empty page is
+  the end.
+- **Which dealings (`09`).** The party answers with every dealing it
+  holds a share of whose context is the one asked about.
+
+A party answers what it holds, whichever group a share was dealt for: it
+holds shares by their dealing (8.5). The combiner sorts that out (12.4).
+
+### 12.4 Rebuilding a record
+
+The combiner works with one group, the one that holds the key. For each
+context it was told of by `08`, and each record it has:
+
+**1.** It sends a `09` request with the context to every party, and needs
+answers from *t* of them. A dealing is **usable** if it has the group's
+*t* and *n*, and at least *t* parties said they hold it.
+
+**2.** If it has a record, the record names this group, the record's
+dealing is usable, and every other usable dealing is among the record's
+retired dealings, the record is **current**. Nothing changes.
+
+**3.** If no dealing is usable:
+
+- if the record names another group, that group may hold the key, and
+  nothing changes here;
+- if the record names a backup, the key is to be restored from that
+  (10.4), and nothing changes here;
+- if every party answered, the key is **gone**: fewer than *t* shares of
+  any dealing of it are left (6.5). The combiner sends a `04` request for
+  every dealing found, and for those the record named, to every party,
+  and removes the record;
+- otherwise the parties that did not answer may hold it, and nothing
+  changes.
+
+**4.** Otherwise the combiner takes the usable dealings, the one held by
+the most parties first and, of those held as widely, the one the record
+names, and collects *t* shares of the first it can (6.4, step 2). The
+purpose is "deal again" to its own group (9.2), so recovery parties
+(9.4) can give theirs.
+
+**5.** If there was a record, the public key of the secret it put
+together must be the record's. If not, it stops, and the record is left
+as it was.
+
+**6.** It deals the secret again, as in 8.3, steps 2 to 7: a new dealing
+D′ with the group's *t* and *n* and the same context. Before any share of
+D′ leaves it **writes the record**: the dealing in use is the one the
+secret came from; the retired dealings are every other dealing found,
+the dealing and the retired dealings of the old record, and D′; the
+backups are the old record's, if any. Once every party has taken D′, D′ is
+in use and the dealing the secret came from is retired. Then it clears
+up (8.4).
+
+If a party does not take D′, the record names the dealing the secret came
+from, which *t* parties hold. The key can be used, and the next refresh
+replaces it.
+
+### 12.5 Making a key that already exists
+
+Before it makes a key (6.3), the combiner asks every party which dealings
+with the key's context it holds (`09`). If any dealing it is told of is
+usable (12.4, step 1), the key exists, and the combiner makes none: two
+secrets under one context could not be told apart, and a record rebuilt
+for that context could be of either. It answers that the key exists. The
+parties that hold dealings of the context that are not usable, the
+leftovers of a removed key, are told to forget them.
+
+A party that does not answer is not asked to take a share either: making
+a key needs every party (6.3).
+
+### 12.6 Rules for using it
+
+- **Rebuild before making anything.** After the records were lost or put
+  back, rebuild them before keys are made or data is sealed. 12.5 stops
+  a second secret being made under a context the parties hold, but a
+  combiner that is not asked to rebuild does not know which keys it has.
+- **It is safe to run at every start.** Records that are current cost one
+  `09` request to each party, and nothing changes.
+- **One combiner at a time**, as in 8.5.
+- **The group that holds the keys.** The combiner rebuilds with the
+  group it uses the keys with. A record that names another group is
+  taken for one from before a reshare to this group, and is out of date.
+  A record that names this group as holding a backup of the key is not
+  rebuilt: the backup's shares would become the key's, and the record
+  would forget the group that holds it.
+- **Backups.** A record that is found names its backups and keeps them. A
+  record made from nothing names none, and the backup group still holds
+  shares of a dealing nobody remembers. Make the backup again, and have
+  the old one forgotten by its parties.
+- **States are not rebuilt** (section 11). The parties remember a state's
+  version and never its value. A state that was lost stays lost, and an
+  older copy is still refused after the records are rebuilt.
+
+### 12.7 Why it holds
+
+**What is rebuilt is the key.** Each dealing a party holds was given to it
+by its combiner (6.2), checked against its share (5.3), and is of the
+secret the combiner dealt under that context. All the dealings of one
+context with *t* holders are of the same secret: a key's dealings are of
+its one secret (section 8), and a key that was removed left fewer than
+*t* holders of every dealing (6.5), which is not usable. Making a key
+whose context *t* parties hold is refused (12.5), so no second secret is
+made under it.
+
+**A record that is current is found current.** Its dealing is in use by
+every party of its group, so every party that answers lists it; other
+dealings of the key with *t* holders are dealings the combiner retired
+and has not finished clearing up, and are on the record (8.6).
+
+**An old record is found out.** After a refresh or a reshare to this
+group, every party holds a dealing the old record does not list: the
+dealing now in use. Any party that answers lists it, and it is usable,
+so step 2 does not pass.
+
+**A removed key is not brought back.** It was removed once
+*n* − *t* + 1 parties had forgotten its shares (6.5), so no dealing of it
+has *t* holders. A key is declared gone only when every party has
+answered, so a key whose holders were out of reach is not mistaken for
+one.
+
+**Nothing is left behind unlisted.** Every dealing the parties told of
+is on the record, in use or retired, before the first share of D′
+leaves, as in 8.6.
+
+**The public key is kept to.** Where a record existed, the secret must
+have its public key (step 5). What was used under that key, signatures
+and ciphertexts and sealed data, is still the key's.
+
+**Rolled-back state stays refused.** Rebuilding touches only the records
+of keys. It brings back the key that seals, so a state that was kept
+unseals; whether it is the latest is section 11's, and is decided by the
+parties' versions as before.
+
+### 12.8 What it does not give
+
+- **The parties' word for which keys exist.** *t* parties together can
+  answer with a dealing of their own making under a key's context, and,
+  where the combiner has no record to check the public key against, have
+  it taken for the key. They could already use the key; this lets them
+  swap it where nothing remembers its public key. One party alone cannot:
+  a dealing it alone holds is not usable.
+- **Nothing when the group is gone.** Fewer than *t* parties that answer
+  rebuild nothing. A backup then needs a copy of the records (10.6).
+- **Backups are not found.** A record made from nothing names no backup
+  (12.6). The backup's parties could be asked the same questions; that
+  is not done yet.
+- **States are not brought back** (12.6).
+- **It notices more than it protects.** Whoever controls the combiner's
+  storage can still delete it, and stop the keys being used until they
+  are rebuilt.
+- **A key is put together to rebuild it.** The secret is whole at the
+  combiner, as at each use (6.8).
+- **The parties learn which keys exist**, by their contexts, as they
+  already do when they take a share.
+
+### 12.9 Encodings
+
+| `kind` | Body | Answer |
+|---|---|---|
+| `08` | `00`, to start; or `01` ‖ a context (0 to 255 bytes), to carry on after it | `00` ‖ for each context: its length (1) ‖ the context, or `status` |
+| `09` | a context (0 to 255 bytes) | `00` ‖ for each dealing: its length, big-endian (2) ‖ the dealing (1.6), or `status` |
+
+The contexts of an `08` answer are in ascending byte order, each after
+the one in the request, and fill at most 65,536 bytes; an answer with
+none is the end. A body that is not of these forms could not be read.
+
+| `status` | Meaning |
+|---|---|
+| `01` | The request could not be read |
+| `06` | The party itself failed, for example its storage |
