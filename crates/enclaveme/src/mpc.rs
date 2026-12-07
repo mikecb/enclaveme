@@ -1,0 +1,723 @@
+//! Keys held by a group of machines, set up from one file.
+//!
+//! A key made here exists in one piece only while it is being used. The
+//! rest of the time each machine of the group holds a share of it, and
+//! fewer than the threshold of them learn nothing. The machine that uses
+//! the keys, the combiner, gets an [`Enclave`] like any other.
+//!
+//! One file, `group.toml`, says who the machines are. It is the same file
+//! on every one of them.
+//!
+//! ```toml
+//! # Any 2 of these 3 are needed to use a key.
+//! threshold = 2
+//!
+//! [[member]]
+//! address = "10.0.0.1:7000"
+//! key = "…"                    # what enclaveme::mpc::identity prints there
+//!
+//! [[member]]
+//! address = "10.0.0.2:7000"
+//! key = "…"
+//!
+//! [[member]]
+//! address = "10.0.0.3:7000"
+//! key = "…"
+//!
+//! # What the machine that uses the keys must be.
+//! [combiner]
+//! level = "hardware"           # "hardware", "operator" or "none"
+//! measurements = ["…"]         # the code it may run
+//! machines = ["…"]             # optional: only on these machines
+//! # key = "…"                  # optional: only the holder of this identity key
+//! ```
+//!
+//! On every machine, once, to learn the key that goes in the file:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! println!("{}", enclaveme::mpc::identity(&local)?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! On each member, for as long as the group is in use:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! enclaveme::mpc::Member::open(&local, "group.toml")?.serve()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! On the combiner:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
+//!
+//! let key = enclave.signing_key("release")?; // dealt to the members
+//! let signature = key.sign(b"message")?; // any `threshold` of them are asked
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The file
+//!
+//! - `threshold`: how many members are needed to use a key.
+//! - `[[member]]`, once for each member, in an order every copy of the
+//!   file keeps: the `address` the combiner reaches it at, as `host:port`,
+//!   and its identity `key`.
+//! - `[combiner]`: what a member requires of whoever asks for its shares.
+//!   - `level`: how well protected it must be. `"hardware"` is a
+//!     confidential VM (SEV-SNP, TDX), `"operator"` also accepts a Nitro
+//!     enclave, and `"none"` accepts an ordinary process.
+//!   - `measurements`: the code it may run, as the hardware measures it.
+//!     Needed unless the level is `"none"`.
+//!   - `machines`: if given, the only machines it may run on, as
+//!     [`Verified::machine`] names them. SEV-SNP and Nitro say which
+//!     machine a place is on; TDX does not yet.
+//!   - `key`: if given, the combiner's identity key. Needed at level
+//!     `"none"`, where it is all that says who the combiner is.
+//!
+//! Keys, measurements and machines are written in hexadecimal. Spaces and
+//! line breaks inside them are ignored. A setting the file does not know
+//! is an error, so a misspelt one cannot be silently left out.
+//!
+//! # Rules for using it
+//!
+//! - Every machine must get the file from somewhere it trusts. Whoever
+//!   can change a member's copy decides who gets its shares.
+//! - A member needs an enclave that keeps its keys across restarts, such
+//!   as a TPM. In a confidential VM, whose keys last only as long as the
+//!   process, [`Member::open`] refuses rather than lose shares later.
+//! - A combiner in a confidential VM needs no `key` in the file: it
+//!   proves a fresh identity key to the members with its evidence every
+//!   time. What it keeps on disk is public, and useless without the
+//!   members.
+//! - At level `"none"` the key is whole, in an ordinary process, every
+//!   time it is used.
+//! - The name of a key held by a group is at most 61 characters.
+
+use std::convert::Infallible;
+use std::fmt;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::Arc;
+
+use enclaveme_core::{Error, KeyName, KeyStore, Level, Result};
+use enclaveme_mpc::channel::{IDENTITY_KEY_LEN, Identity};
+use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
+use enclaveme_mpc::group::Group;
+use enclaveme_mpc::member;
+use enclaveme_verify::Policy;
+use toml::{Table, Value};
+use zeroize::Zeroizing;
+
+pub use enclaveme_mpc::channel::Caller;
+pub use enclaveme_mpc::release::Asking;
+pub use enclaveme_verify::Verified;
+
+use crate::Enclave;
+
+/// The name, in a machine's own enclave, of the key it is known by to the
+/// other machines of its groups.
+const IDENTITY: &str = "mpc-identity";
+
+const NO_STORE: Error = Error::InvalidInput(
+    "this enclave has nowhere to keep records: make it with detect() or Config",
+);
+
+/// This machine's identity key, as a `group.toml` takes it. The key is
+/// made in `local`, the machine's own enclave, the first time this is
+/// asked, and never leaves it.
+///
+/// In a confidential VM the key lasts only as long as the process. That
+/// suits a combiner, which proves its key with evidence instead of having
+/// it written in the file, and does not suit a member.
+pub fn identity(local: &Enclave) -> Result<String> {
+    Ok(hex(own_identity(local)?.public_key()))
+}
+
+fn own_identity(local: &Enclave) -> Result<Identity> {
+    Identity::from_key(local.keys().clone(), &KeyName::internal(IDENTITY)?)
+}
+
+/// The group's keys, for use from this machine: the combiner.
+///
+/// The [`Enclave`] that comes back is used like any other. Its keys are
+/// [`Protection::SharedAtRest`](crate::Protection::SharedAtRest): each is
+/// put together from the members' shares for one use and then forgotten.
+/// Making a key needs every member; using one needs `threshold` of them.
+///
+/// `local` is this machine's own enclave. It holds the identity key, and
+/// if this process runs in a TEE its evidence is what the members judge.
+///
+/// # Errors
+///
+/// Fails if the file cannot be read or says something this machine
+/// cannot be: a combiner key that is not this machine's, or a level this
+/// process has no evidence for.
+pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
+    let file = GroupFile::read(group.as_ref())?;
+    let (keys, tee) = (local.keys(), local.tee());
+    let store = local.store().ok_or(NO_STORE)?;
+    let identity = own_identity(local)?;
+    if file
+        .combiner
+        .as_deref()
+        .is_some_and(|key| key != identity.public_key())
+    {
+        return Err(Error::InvalidInput(
+            "the group file's combiner key is not this machine's identity key",
+        ));
+    }
+    if file.policy.requires_evidence() && tee.is_none() {
+        return Err(Error::InvalidInput(
+            "the group file asks for a combiner in a TEE, and this process is not in one",
+        ));
+    }
+    let combiner = Combiner::tcp(
+        file.group,
+        identity,
+        keys.clone(),
+        tee.cloned(),
+        &file.addresses,
+    )?;
+    let records = Arc::new(GroupRecords(store.clone()));
+    let keys = VirtualEnclave::new(combiner, records);
+    Ok(Enclave::from_parts(Arc::new(keys), None))
+}
+
+/// One of the machines that hold the shares of a group's keys.
+///
+/// It takes shares from the group's combiner, keeps them sealed by this
+/// machine's own enclave, and gives one back only to a caller that is
+/// what the file's `[combiner]` section says.
+pub struct Member {
+    inner: member::Member,
+    port: u16,
+}
+
+impl Member {
+    /// This machine as a member of the group in the file at `group`.
+    ///
+    /// Which member it is follows from its identity key
+    /// ([`identity`]), which must be one of the file's.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read, if this machine is not one of
+    /// its members, or if `local` forgets its keys when the process ends:
+    /// shares sealed by it would be lost at the next restart.
+    pub fn open(local: &Enclave, group: impl AsRef<Path>) -> Result<Self> {
+        let file = GroupFile::read(group.as_ref())?;
+        let keys = local.keys();
+        let store = local.store().ok_or(NO_STORE)?;
+        if !keys.capabilities().persistent {
+            return Err(Error::Unsupported {
+                capability: "holding shares in an enclave that forgets its keys when the process ends",
+            });
+        }
+        let identity = own_identity(local)?;
+        let (keys, store) = (keys.clone(), store.clone());
+        let inner = match &file.combiner {
+            Some(key) => member::Member::new(file.group, identity, key, file.policy, keys, store),
+            None => member::Member::attested(file.group, identity, file.policy, keys, store),
+        }?;
+        let address = &file.addresses[usize::from(inner.number()) - 1];
+        let port = port(address).ok_or(Error::InvalidInput("a member's address needs a port"))?;
+        Ok(Member { inner, port })
+    }
+
+    /// Adds a check of the application's own on whoever is asking. It
+    /// runs on every request from a caller that has passed for the
+    /// combiner, and can only narrow who that is.
+    ///
+    /// The check sees the caller's [identity key](Caller::key), the
+    /// [address](Caller::address) its connection came from, which proves
+    /// nothing, and [what its evidence showed](Caller::evidence).
+    pub fn admit(mut self, check: impl Fn(&Caller) -> bool + Send + Sync + 'static) -> Self {
+        self.inner = self.inner.admit(check);
+        self
+    }
+
+    /// Adds a check of the application's own on each release of a share.
+    /// [`Asking::dealing`] says which key is asked for, by its context.
+    pub fn approve(mut self, check: impl Fn(&Asking<'_>) -> bool + Send + Sync + 'static) -> Self {
+        self.inner = self.inner.approve(check);
+        self
+    }
+
+    /// Which member this is, counting from 1 in the file's order.
+    pub fn number(&self) -> u8 {
+        self.inner.number()
+    }
+
+    /// Answers the combiner for as long as the process runs, listening on
+    /// every address of this machine at the port the file gives this
+    /// member.
+    ///
+    /// # Errors
+    ///
+    /// Only if it cannot listen there.
+    pub fn serve(&self) -> Result<Infallible> {
+        let listener = TcpListener::bind(("0.0.0.0", self.port))
+            .map_err(|error| Error::Backend(Box::new(error)))?;
+        self.listen(&listener)
+    }
+
+    /// Like [`serve`](Self::serve), on a listener of the caller's own.
+    pub fn listen(&self, listener: &TcpListener) -> ! {
+        self.inner.listen(listener)
+    }
+}
+
+/// The port of a `host:port` address.
+fn port(address: &str) -> Option<u16> {
+    address.rsplit_once(':')?.1.parse().ok()
+}
+
+/// What a group file says.
+struct GroupFile {
+    group: Group,
+    /// Where the combiner reaches each member, in the group's order.
+    addresses: Vec<String>,
+    /// What a member requires of the combiner's evidence.
+    policy: Policy,
+    /// The combiner's identity key, if the file gives one.
+    combiner: Option<Vec<u8>>,
+}
+
+/// Something wrong with a group file, said so that it can be put right.
+#[derive(Debug)]
+struct Problem(String);
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "group file {}", self.0)
+    }
+}
+
+impl std::error::Error for Problem {}
+
+type Parsed<T> = core::result::Result<T, String>;
+
+impl GroupFile {
+    fn read(path: &Path) -> Result<Self> {
+        let problem =
+            |what: String| Error::Backend(Box::new(Problem(format!("{}: {what}", path.display()))));
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| problem(format!("cannot read: {error}")))?;
+        Self::parse(&text).map_err(problem)
+    }
+
+    fn parse(text: &str) -> Parsed<Self> {
+        let file: Table = text.parse().map_err(|error| format!("{error}"))?;
+        known(&file, "the file", &["threshold", "member", "combiner"])?;
+
+        let threshold = match file.get("threshold") {
+            Some(Value::Integer(threshold)) => u8::try_from(*threshold).ok(),
+            _ => None,
+        }
+        .ok_or("`threshold` must be a whole number from 2 to 255")?;
+
+        let Some(Value::Array(members)) = file.get("member") else {
+            return Err("list each member under its own [[member]]".into());
+        };
+        let (mut keys, mut addresses) = (Vec::new(), Vec::new());
+        for (index, member) in members.iter().enumerate() {
+            let place = format!("member {}", index + 1);
+            let Value::Table(member) = member else {
+                return Err(format!("{place} must be a [[member]] table"));
+            };
+            known(member, &place, &["address", "key"])?;
+            let address = string(member, &place, "address")?;
+            if port(address).is_none() {
+                return Err(format!("{place}: `address` must be host:port"));
+            }
+            addresses.push(address.to_owned());
+            keys.push(identity_key(string(member, &place, "key")?, &place)?);
+        }
+        let group = Group::new(threshold, &keys).map_err(|error| error.to_string())?;
+
+        const PLACE: &str = "[combiner]";
+        let Some(Value::Table(combiner)) = file.get("combiner") else {
+            return Err("say what the combiner must be under [combiner]".into());
+        };
+        known(
+            combiner,
+            PLACE,
+            &["level", "measurements", "machines", "key"],
+        )?;
+        let level = match string(combiner, PLACE, "level")? {
+            "none" => Level::None,
+            "operator" => Level::Operator,
+            "hardware" => Level::Hardware,
+            _ => {
+                return Err(format!(
+                    "{PLACE}: `level` is \"hardware\", \"operator\" or \"none\""
+                ));
+            }
+        };
+        let measurements = list(combiner, PLACE, "measurements")?;
+        let machines = list(combiner, PLACE, "machines")?;
+        let key = match combiner.contains_key("key") {
+            true => Some(identity_key(string(combiner, PLACE, "key")?, PLACE)?),
+            false => None,
+        };
+
+        if level == Level::None {
+            // An ordinary process shows no evidence, so nothing in the
+            // file could hold it to any code or machine.
+            if !measurements.is_empty() || !machines.is_empty() {
+                return Err(format!(
+                    "{PLACE}: at level \"none\" there is no evidence to check \
+                     `measurements` or `machines` against; leave them out"
+                ));
+            }
+            if key.is_none() {
+                return Err(format!(
+                    "{PLACE}: at level \"none\" give the combiner's `key`: \
+                     nothing else says who the combiner is"
+                ));
+            }
+        } else if measurements.is_empty() {
+            return Err(format!(
+                "{PLACE}: list the `measurements` of the code the combiner may run"
+            ));
+        }
+        let mut policy = Policy::at_least(level);
+        for measurement in &measurements {
+            policy = policy.measurement(measurement);
+        }
+        for machine in &machines {
+            policy = policy.machine(machine);
+        }
+
+        Ok(GroupFile {
+            group,
+            addresses,
+            policy,
+            combiner: key,
+        })
+    }
+}
+
+/// Refuses a table with a setting that is not one of `names`.
+fn known(table: &Table, place: &str, names: &[&str]) -> Parsed<()> {
+    match table.keys().find(|key| !names.contains(&key.as_str())) {
+        Some(key) => Err(format!("{place}: `{key}` is not a setting")),
+        None => Ok(()),
+    }
+}
+
+fn string<'a>(table: &'a Table, place: &str, name: &str) -> Parsed<&'a str> {
+    match table.get(name) {
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(format!("{place}: `{name}` must be in quotes")),
+        None => Err(format!("{place}: `{name}` is missing")),
+    }
+}
+
+/// A list of hexadecimal strings; none if the setting is left out.
+fn list(table: &Table, place: &str, name: &str) -> Parsed<Vec<Vec<u8>>> {
+    let wrong = || format!("{place}: `{name}` must be a list of hexadecimal strings");
+    match table.get(name) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(item) => unhex(item).filter(|bytes| !bytes.is_empty()),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(wrong),
+        Some(_) => Err(wrong()),
+    }
+}
+
+fn identity_key(text: &str, place: &str) -> Parsed<Vec<u8>> {
+    unhex(text)
+        .filter(|key| key.len() == IDENTITY_KEY_LEN)
+        .ok_or_else(|| format!("{place}: `key` is not an identity key in hexadecimal"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Reads hexadecimal, passing over spaces and line breaks.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()?;
+    let (pairs, rest) = digits.as_chunks::<2>();
+    rest.is_empty()
+        .then(|| pairs.iter().map(|[high, low]| high << 4 | low).collect())
+}
+
+/// The records of a group's keys, kept in this machine's store beside its
+/// own keys and apart from them: each under the name `_g-` and its own.
+struct GroupRecords(Arc<dyn KeyStore>);
+
+const RECORD_PREFIX: &str = "g-";
+
+impl GroupRecords {
+    /// The name in the store beneath for the record called `name` here.
+    /// A name too long to carry the prefix is not a valid name.
+    fn beneath(name: &KeyName) -> Result<KeyName> {
+        KeyName::internal(&format!("{RECORD_PREFIX}{name}"))
+    }
+}
+
+impl KeyStore for GroupRecords {
+    fn get(&self, name: &KeyName) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.0.get(&Self::beneath(name)?)
+    }
+
+    fn create(&self, name: &KeyName, record: &[u8]) -> Result<()> {
+        self.0.create(&Self::beneath(name)?, record)
+    }
+
+    fn delete(&self, name: &KeyName) -> Result<bool> {
+        self.0.delete(&Self::beneath(name)?)
+    }
+
+    fn list(&self) -> Result<Vec<KeyName>> {
+        let prefix = format!("_{RECORD_PREFIX}");
+        Ok(self
+            .0
+            .list()?
+            .iter()
+            .filter_map(|name| name.as_str().strip_prefix(&prefix))
+            .filter_map(|name| KeyName::from_stored(name).ok())
+            .collect())
+    }
+
+    fn persistent(&self) -> bool {
+        self.0.persistent()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+
+    fn key(byte: u8) -> String {
+        hex(&[byte; IDENTITY_KEY_LEN])
+    }
+
+    /// A file for three members and the combiner section given.
+    fn file(combiner: &str) -> String {
+        let members: String = (1..=3)
+            .map(|n| {
+                format!(
+                    "[[member]]\naddress = \"10.0.0.{n}:7000\"\nkey = \"{}\"\n",
+                    key(n)
+                )
+            })
+            .collect();
+        format!("threshold = 2\n{members}[combiner]\n{combiner}")
+    }
+
+    fn problem(text: &str) -> String {
+        GroupFile::parse(text)
+            .err()
+            .expect("the file should be refused")
+    }
+
+    #[test]
+    fn a_file_says_who_the_group_is_and_what_the_combiner_must_be() {
+        let measurement = "4d".repeat(48);
+        let chip = "c1".repeat(64);
+        let text = file(&format!(
+            "level = \"hardware\"\nmeasurements = [\"{measurement}\"]\nmachines = [\"{chip}\"]\n"
+        ));
+        let parsed = GroupFile::parse(&text).unwrap();
+        assert_eq!(parsed.group.threshold(), 2);
+        assert_eq!(parsed.group.parties(), 3);
+        // Members are numbered in the file's order.
+        assert_eq!(parsed.group.party(&[2; IDENTITY_KEY_LEN]), Some(2));
+        assert_eq!(parsed.addresses[2], "10.0.0.3:7000");
+        assert_eq!(parsed.combiner, None);
+        assert_eq!(parsed.policy.minimum().confidentiality, Level::Hardware);
+        assert_eq!(parsed.policy.minimum().integrity, Level::Hardware);
+        assert!(parsed.policy.names_code());
+
+        // The same group, whoever reads the file.
+        let again = GroupFile::parse(&text).unwrap();
+        assert_eq!(again.group.id(), parsed.group.id());
+    }
+
+    #[test]
+    fn a_combiner_with_no_tee_is_known_by_its_key_alone() {
+        let parsed =
+            GroupFile::parse(&file(&format!("level = \"none\"\nkey = \"{}\"\n", key(9)))).unwrap();
+        assert!(!parsed.policy.requires_evidence());
+        assert_eq!(parsed.combiner, Some(vec![9; IDENTITY_KEY_LEN]));
+
+        // Without the key anyone would be the combiner.
+        assert!(problem(&file("level = \"none\"\n")).contains("`key`"));
+        // And there is no evidence to hold it to code or a machine.
+        let text = file(&format!(
+            "level = \"none\"\nkey = \"{}\"\nmeasurements = [\"4d4d\"]\n",
+            key(9)
+        ));
+        assert!(problem(&text).contains("no evidence"));
+    }
+
+    #[test]
+    fn a_combiner_in_a_tee_needs_its_code_named() {
+        assert!(problem(&file("level = \"hardware\"\n")).contains("`measurements`"));
+        assert!(
+            problem(&file("level = \"operator\"\nmeasurements = []\n")).contains("`measurements`")
+        );
+        // Key and evidence together are fine.
+        let text = file(&format!(
+            "level = \"operator\"\nmeasurements = [\"4d4d\"]\nkey = \"{}\"\n",
+            key(9)
+        ));
+        let parsed = GroupFile::parse(&text).unwrap();
+        assert_eq!(parsed.policy.minimum().confidentiality, Level::Operator);
+        assert!(parsed.combiner.is_some());
+    }
+
+    #[test]
+    fn a_file_with_anything_wrong_is_refused_and_says_what() {
+        let good = "level = \"hardware\"\nmeasurements = [\"4d4d\"]\n";
+        GroupFile::parse(&file(good)).unwrap();
+
+        for (text, expected) in [
+            // A misspelt setting must not be silently left out.
+            (
+                file(&format!("{good}machine = [\"c1\"]\n")),
+                "`machine` is not a setting",
+            ),
+            (
+                file(good).replace("threshold = 2", "treshold = 2"),
+                "`treshold`",
+            ),
+            (file(good).replace("address =", "adress ="), "`adress`"),
+            (
+                file(good).replace("threshold = 2", "threshold = \"2\""),
+                "`threshold`",
+            ),
+            (
+                file(good).replace("threshold = 2", "threshold = 1"),
+                "threshold",
+            ),
+            (
+                file(good).replace("threshold = 2", "threshold = 4"),
+                "threshold",
+            ),
+            (file(good).replace(":7000", ""), "host:port"),
+            (file(good).replace(&key(2), "0102"), "member 2: `key`"),
+            (file(good).replace(&key(2), &key(1)), "twice"),
+            (
+                file("level = \"high\"\nmeasurements = [\"4d\"]\n"),
+                "`level`",
+            ),
+            (file("measurements = [\"4d\"]\n"), "`level` is missing"),
+            (
+                file("level = \"hardware\"\nmeasurements = [\"4g\"]\n"),
+                "hexadecimal",
+            ),
+            (
+                file("level = \"hardware\"\nmeasurements = [\"4d4\"]\n"),
+                "hexadecimal",
+            ),
+            (
+                file("level = \"hardware\"\nmeasurements = [\"\"]\n"),
+                "hexadecimal",
+            ),
+            (
+                file("level = \"hardware\"\nmeasurements = \"4d\"\n"),
+                "list",
+            ),
+            (
+                file(&format!("{good}key = \"0102\"\n")),
+                "[combiner]: `key`",
+            ),
+            ("threshold = 2\n".to_owned(), "[[member]]"),
+            (file(good).replace("[combiner]", "[combine]"), "`combine`"),
+        ] {
+            let said = problem(&text);
+            assert!(
+                said.contains(expected),
+                "{said:?} should mention {expected:?}"
+            );
+        }
+        // Not TOML at all.
+        problem("threshold = ");
+    }
+
+    #[test]
+    fn hexadecimal_may_be_broken_across_lines() {
+        assert_eq!(unhex("0aF1\n  22"), Some(vec![0x0a, 0xf1, 0x22]));
+        assert_eq!(unhex(""), Some(vec![]));
+        assert_eq!(unhex("+f"), None);
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(hex(&[0x0a, 0xf1]), "0af1");
+
+        // A long key written over several lines reads the same.
+        let long = key(1);
+        let (first, second) = long.split_at(1000);
+        let text = file("level = \"hardware\"\nmeasurements = [\"4d4d\"]\n").replace(
+            &format!("\"{long}\""),
+            &format!("'''\n{first}\n    {second}\n'''"),
+        );
+        let parsed = GroupFile::parse(&text).unwrap();
+        assert_eq!(parsed.group.party(&[1; IDENTITY_KEY_LEN]), Some(1));
+    }
+
+    #[test]
+    fn a_groups_records_are_kept_apart_from_the_machines_own() {
+        let store: Arc<dyn KeyStore> = Arc::new(MemoryStore::new());
+        let records = GroupRecords(store.clone());
+        let (own, sealing) = (
+            KeyName::new("release").unwrap(),
+            KeyName::internal("seal").unwrap(),
+        );
+
+        store.create(&own, b"this machine's").unwrap();
+        records.create(&own, b"the group's").unwrap();
+        records.create(&sealing, b"the group's root").unwrap();
+        assert_eq!(*store.get(&own).unwrap().unwrap(), *b"this machine's");
+        assert_eq!(*records.get(&own).unwrap().unwrap(), *b"the group's");
+        assert_eq!(store.get(&sealing).unwrap(), None);
+
+        let mut names = records.list().unwrap();
+        names.sort();
+        assert_eq!(names, [sealing.clone(), own.clone()]);
+        assert_eq!(store.list().unwrap().len(), 3);
+
+        assert!(records.delete(&own).unwrap());
+        assert_eq!(records.get(&own).unwrap(), None);
+        assert!(store.get(&own).unwrap().is_some());
+
+        // A name with no room for the prefix is refused, not shortened.
+        let long = KeyName::new(&"k".repeat(KeyName::MAX_LEN)).unwrap();
+        assert!(matches!(
+            records.create(&long, b""),
+            Err(Error::InvalidName)
+        ));
+        let fits = KeyName::new(&"k".repeat(KeyName::MAX_LEN - 3)).unwrap();
+        records.create(&fits, b"").unwrap();
+    }
+
+    #[test]
+    fn an_address_gives_its_port() {
+        assert_eq!(port("10.0.0.1:7000"), Some(7000));
+        assert_eq!(port("[::1]:7000"), Some(7000));
+        assert_eq!(port("member.example:7000"), Some(7000));
+        assert_eq!(port("member.example"), None);
+        assert_eq!(port("member.example:port"), None);
+    }
+}

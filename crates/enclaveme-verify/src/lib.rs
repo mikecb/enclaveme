@@ -41,8 +41,8 @@
 //! # What else the evidence says
 //!
 //! Hardware signs more about a place than its code. [`Verified`] gives
-//! what was found, for the caller to judge; a [`Policy`] does not look at
-//! any of it.
+//! what was found, for the caller to judge. A [`Policy`] can ask for the
+//! machine ([`Policy::machine`]) and looks at none of the rest.
 //!
 //! | | SEV-SNP | TDX | Nitro |
 //! |---|---|---|---|
@@ -94,6 +94,7 @@ pub struct Policy {
     nonce: Option<Vec<u8>>,
     measurements: Vec<Vec<u8>>,
     any_measurement: bool,
+    machines: Vec<Vec<u8>>,
     time: Option<SystemTime>,
 }
 
@@ -145,6 +146,17 @@ impl Policy {
         self
     }
 
+    /// Accepts only a place on this machine, as [`Verified::machine`]
+    /// gives it. May be called more than once.
+    ///
+    /// Evidence that does not say which machine it is from is then
+    /// refused: TDX's in this version, and SEV-SNP's from a host set to
+    /// hide its chip.
+    pub fn machine(mut self, machine: &[u8]) -> Self {
+        self.machines.push(machine.to_vec());
+        self
+    }
+
     /// Judges certificates as of `time` instead of now.
     pub fn at_time(mut self, time: SystemTime) -> Self {
         self.time = Some(time);
@@ -157,9 +169,12 @@ impl Policy {
     }
 
     /// Whether nothing can meet this policy without evidence from
-    /// hardware: it asks for a level above none, or names a measurement.
+    /// hardware: it asks for a level above none, or names a measurement or
+    /// a machine.
     pub fn requires_evidence(&self) -> bool {
-        self.minimum != Levels::both(Level::None) || !self.measurements.is_empty()
+        self.minimum != Levels::both(Level::None)
+            || !self.measurements.is_empty()
+            || !self.machines.is_empty()
     }
 
     /// Whether this policy accepts only code whose measurement it was
@@ -186,6 +201,9 @@ pub enum Rejection {
     Nonce,
     /// The code's measurement is not one the policy accepts.
     Measurement,
+    /// The place is not on a machine the policy accepts, or its evidence
+    /// does not say which machine it is on.
+    Machine,
     /// The place is below the policy's minimum.
     Level {
         /// Which requirement was not met.
@@ -208,6 +226,7 @@ impl fmt::Display for Rejection {
             Rejection::NotBound => f.write_str("the evidence was made for something else"),
             Rejection::Nonce => f.write_str("the nonce is not the expected one"),
             Rejection::Measurement => f.write_str("the measurement is not an accepted one"),
+            Rejection::Machine => f.write_str("the machine is not an accepted one"),
             Rejection::Level {
                 axis,
                 required,
@@ -517,6 +536,14 @@ fn verify_with(
     if !accepted {
         return Err(Rejection::Measurement);
     }
+    if !policy.machines.is_empty()
+        && !details
+            .machine
+            .as_ref()
+            .is_some_and(|machine| policy.machines.contains(machine))
+    {
+        return Err(Rejection::Machine);
+    }
     for axis in [Axis::Confidentiality, Axis::Integrity] {
         let (required, found) = (policy.minimum.on(axis), levels.on(axis));
         if found < required {
@@ -807,6 +834,21 @@ mod tests {
         assert_eq!(verified.launcher(), Some(&[0x1D; 48][..]));
         assert_eq!(verified.configuration(), Some(&[0x0D; 32][..]));
 
+        // A policy can name the machines it accepts. Evidence that hides
+        // its machine is then not accepted.
+        let here = hardware().machine(&[0xC0; 64]).machine(&[0xC1; 64]);
+        check(&Report::default().attest(b"challenge"), &here).unwrap();
+        let elsewhere = hardware().machine(&[0xC0; 64]);
+        for attestation in [
+            Report::default().attest(b"challenge"),
+            report.attest(b"challenge"),
+        ] {
+            assert_eq!(
+                check(&attestation, &elsewhere).unwrap_err(),
+                Rejection::Machine
+            );
+        }
+
         // "At least as new" is every component at least as high.
         let newer = |have: &[u8], need: &[u8]| have.iter().zip(need).all(|(h, n)| h >= n);
         let firmware = verified.firmware().unwrap();
@@ -989,6 +1031,11 @@ mod tests {
             verify(&attestation, &Policy::new().measurement(&[1; 48])).unwrap_err(),
             Rejection::Measurement
         );
+        // So is naming a machine.
+        assert_eq!(
+            verify(&attestation, &Policy::new().machine(&[1; 64])).unwrap_err(),
+            Rejection::Machine
+        );
         assert_eq!(
             verify(&attestation, &Policy::new().nonce(b"other")).unwrap_err(),
             Rejection::Nonce
@@ -1043,6 +1090,7 @@ mod tests {
         assert!(!Policy::new().requires_evidence());
         assert!(!Policy::new().any_measurement().requires_evidence());
         assert!(Policy::new().measurement(&[1; 48]).requires_evidence());
+        assert!(Policy::new().machine(&[1; 64]).requires_evidence());
         assert!(Policy::new().integrity(Level::Operator).requires_evidence());
         let policy = Policy::at_least(Level::Hardware);
         assert_eq!(policy.minimum(), Levels::both(Level::Hardware));

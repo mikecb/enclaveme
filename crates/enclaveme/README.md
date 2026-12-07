@@ -28,5 +28,62 @@ protection, for development and tests. It is never chosen automatically:
 let enclave = enclaveme::detect().or_else(|_| enclaveme::software())?;
 ```
 
+## Keys held by a group of machines
+
+With the `mpc` cargo feature, a key can be split across machines so that no
+one of them holds it. One file, the same on every machine, says who they are:
+
+```toml
+threshold = 2                 # any 2 of the members are needed to use a key
+
+[[member]]
+address = "10.0.0.1:7000"
+key = "…"                     # what enclaveme::mpc::identity prints there
+
+[[member]]
+address = "10.0.0.2:7000"
+key = "…"
+
+[[member]]
+address = "10.0.0.3:7000"
+key = "…"
+
+[combiner]                    # what the machine that uses the keys must be
+level = "hardware"            # "hardware", "operator" or "none"
+measurements = ["…"]          # the code it may run
+machines = ["…"]              # optional: only on these machines
+```
+
+```rust
+let local = enclaveme::detect()?;                       // each machine's own enclave
+
+// On each member, for as long as the group is in use:
+enclaveme::mpc::Member::open(&local, "group.toml")?.serve()?;
+
+// On the machine that uses the keys:
+let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
+let key = enclave.signing_key("release")?;              // dealt to the members
+let signature = key.sign(b"message")?;                  // any 2 of them are asked
+```
+
+What to know:
+
+- **The key is whole while it is used**, in the one process that uses it. The
+  file says what that process must be, and each member checks the hardware's
+  evidence for it before giving up a share. At level `"none"` it is an ordinary
+  process, known only by its identity key.
+- **Every machine must get the file from somewhere it trusts.** Whoever can
+  change a member's copy decides who gets its shares.
+- **A member needs an enclave that keeps keys across restarts**, such as a
+  TPM. A confidential VM does not yet, and is refused as a member.
+- **Nothing repairs shares yet.** Making a key needs every member, using one
+  needs the threshold, and a member that loses its storage has lost its shares.
+- A setting the file does not know is an error.
+- Tested with processes that have no hardware evidence only. The feature's TLS
+  library needs a C compiler to build.
+
+The protocols underneath are specified in
+[`enclaveme-mpc`](https://github.com/mikecb/enclaveme/blob/main/crates/enclaveme-mpc/SPEC.md).
+
 Part of [EnclaveMe](https://github.com/mikecb/enclaveme); see the project's
 DESIGN.md for what is planned.

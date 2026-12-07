@@ -1095,10 +1095,10 @@ Until then it keeps the dealing and may try again.
   operates it: the code must decide for itself whom it serves. By key as
   well, it is one machine, and a combiner whose keys do not outlast a
   restart has to be made known to the parties again each time.
-- **A check on the sender can name the machine.** Where the hardware says
-  which machine a place is on, as SEV-SNP does with its chip id, a party's
-  check can hold the combiner to that one machine with no key to hand
-  round, and a restart changes nothing.
+- **The policy or a check on the sender can name the machine.** Where the
+  hardware says which machine a place is on, as SEV-SNP does with its chip
+  id, a party can hold the combiner to that one machine with no key to
+  hand round, and a restart changes nothing.
 - **An address narrows; it proves nothing.** The address a party sees is
   the last hop's: a proxy's or a gateway's where there is one, and
   whatever the network in between makes it. Use it to turn away what

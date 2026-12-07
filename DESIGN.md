@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 30** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 31** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -566,9 +566,18 @@ by meaning, like the measurement's, so that a check written for one kind
 of hardware reads the same for another. The meanings differ in strength
 and the documentation says how: SEV-SNP's hardware checked a signature by
 the launcher's key, AWS vouches for a Nitro enclave's parent, and a TDX
-host names any owner it likes. A policy judges none of these yet. Which of
-them it should be able to require is decided with the configuration file
-(7.4), which has to say it without code.
+host names any owner it likes.
+
+Decision: **a policy can name the machine, and nothing else of these
+yet.** The machine is the one the configuration file (7.4) needs: it is
+what lets a group say "this combiner" without a key that changes at
+every restart, and it is an exact match with no judgement in it. The
+others wait for what they need to be done properly. A firmware version
+is only worth requiring against the maker's list of which versions are
+still good; later measurements need a way to say what a boot should
+have measured; and the launcher and the configuration mean what the
+measured code makes of them, so a member's own check (7.11) is the
+place for them until a use shows otherwise.
 
 Evidence comes in three kinds, kept distinct in the types:
 
@@ -1202,18 +1211,64 @@ SharedAtRest; a threshold classical half (threshold ECDH) is possible later.
 ### 7.4 Architecture
 
 ```rust
-// On each party's machine (long-running):
-enclaveme::mpc::Party::open("group.toml")?.serve()?;
+let local = enclaveme::detect()?;              // each machine's own enclave
 
-// Any authorised caller:
-let enclave = enclaveme::mpc::VirtualEnclave::connect("group.toml")?;
+// On each member's machine (long-running):
+enclaveme::mpc::Member::open(&local, "group.toml")?.serve()?;
+
+// On the machine that uses the keys:
+let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
 let key = enclave.signing_key("release")?;     // same API as hardware
-let sig = key.sign(b"message")?;               // runs the protocol with t parties
+let sig = key.sign(b"message")?;               // asks t members for their shares
 ```
 
-`group.toml` lists the parties (address, identity public key, role), the
-threshold, the reference values each party must attest to, and the
-reference values of the combiner that parties will release shares to.
+```toml
+threshold = 2
+
+[[member]]                    # once for each member, in a fixed order
+address = "10.0.0.1:7000"
+key = "…"                     # its identity key
+
+[combiner]                    # what the machine that uses the keys must be
+level = "hardware"            # "hardware", "operator" or "none"
+measurements = ["…"]          # the code it may run
+machines = ["…"]              # optional: only on these machines
+# key = "…"                   # optional: only the holder of this identity key
+```
+
+Decision: **one file, the same on every machine, says who the group is.**
+`group.toml` gives the threshold, each member's address and identity key,
+and what a member requires of the combiner. From it every machine works
+out the same group (7.10) and each knows its own part: a member finds
+itself by its identity key, and the combiner is whoever meets the
+`[combiner]` section. Keys, measurements and machines are in hexadecimal.
+
+- **The file can only say what a member can check.** At level `"none"`
+  there is no evidence, so the file must give the combiner's key and may
+  not name measurements or machines. Above it, the file must name the
+  code. A member with no combiner key and no named code is refused
+  (7.11), and so is a file that would make one.
+- **A setting the file does not know is an error.** A misspelt
+  `measurements` that was quietly skipped would leave a member accepting
+  anything.
+- **Each machine's own enclave is passed in**, not found by the front, so
+  that the caller chooses it as for any other use (`detect()`, or the
+  software one by name). It holds the machine's identity key under a
+  reserved name. A member also seals its shares with it, so a member
+  whose enclave forgets its keys when the process ends is refused: that
+  is a confidential VM today, until its keys can outlast a restart.
+- **The combiner keeps the group's key records in its own store**, beside
+  its own keys and apart from them (each under a reserved prefix). They
+  are public. A combiner in a confidential VM therefore keeps them in
+  files even though its own keys are in memory only, and after a restart
+  it finds the group's keys again.
+- **Hexadecimal identity keys are long**: 5,184 characters each. A
+  shorter form would be a digest of the key, with the keys themselves
+  fetched from the machines; that needs the group and the channel to
+  work from digests, and is left until the file is found too unwieldy.
+
+Not in the file yet: roles, and reference values for the members
+themselves, which do not show evidence yet (7.11).
 
 - **`VirtualEnclave`** implements `KeyEnclave`. `capabilities()` reports the
   threshold, the party count and which modes are available.
@@ -1252,15 +1307,13 @@ reference values of the combiner that parties will release shares to.
   The parties see versions and digests, never the state. Detailed design
   to follow with the milestone.
 
-What exists so far is narrower than this sketch. A group is the threshold
-and the parties' identity keys (7.10); addresses, roles and reference
-values are not in it yet, and there is no `group.toml`. The long-running
-party is `enclaveme_mpc::member::Member`: it holds a share of each of the
-group's keys, sealed by its machine's own enclave, and answers its
-combiner (7.11). The virtual enclave is
-`enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave` built from the
-pieces by hand; the `enclaveme::mpc` front in the sketch above is not
-written yet. There is no `Transport` trait: with two sides to every
+What exists so far is narrower than the rest of this sketch. The
+long-running party is `enclaveme_mpc::member::Member`: it holds a share
+of each of the group's keys, sealed by its machine's own enclave, and
+answers its combiner (7.11). The virtual enclave is
+`enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave`; the
+`enclaveme::mpc` front above puts both together from the file, behind
+the facade's `mpc` cargo feature. There is no `Transport` trait: with two sides to every
 exchange, the channel of 7.5 over any byte stream is enough, and the
 combiner is given a function that opens a connection to a member.
 `capabilities()` does not report the threshold or the party count.
@@ -1918,9 +1971,11 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    machine, who launched the place, firmware version and later
    measurements (5.6), and a member's checks see the caller's identity
    key, address and evidence (7.11).
-   *Next:* the `enclaveme::mpc` front and `group.toml` (7.4).
-   *Then:* refresh, reshare, party roles with per-use approval, backup,
-   and rollback-proof state kept by a quorum (7.4).
+   The `enclaveme::mpc` front and `group.toml` (7.4): one file sets up
+   the members and the combiner, and a policy can name the machine.
+   *Next:* refresh and reshare.
+   *Then:* party roles with per-use approval, backup, and rollback-proof
+   state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2016,8 +2071,10 @@ PQ Threshold mode.
 | 59 | Deleting a group's key | The members are told to forget; the key is deleted once *n* − *t* + 1 confirm (7.11) |
 | 60 | Identity keys vouched for by evidence | The side that opens a channel sends an attestation of its identity key whose nonce is the channel's standard TLS binding (RFC 9266). One piece of evidence for each channel (7.5) |
 | 61 | A member with no combiner key | Refused unless its policy asks for a level above none on both axes and names the code (7.11) |
-| 62 | What else evidence says | The verifier reports which machine, who launched the place, its launch configuration, firmware version and later measurements under one set of names, each as the hardware gives it. A policy does not judge them yet; which it can require is decided with the configuration file (5.6) |
+| 62 | What else evidence says | The verifier reports which machine, who launched the place, its launch configuration, firmware version and later measurements under one set of names, each as the hardware gives it. What a policy can require of them is decision 65 (5.6) |
 | 63 | Context in a member's checks | A member's checks see the caller's identity key, the address its connection came from and what its evidence showed. The check on the caller is asked about every request. Checks only narrow who the combiner is, and an address is never proof (7.11) |
+| 64 | The group file | One `group.toml`, the same on every machine: threshold, each member's address and identity key, and what the combiner must be (level, measurements, optionally machines and identity key). Unknown settings are errors. Each machine's own enclave is passed in; a member whose enclave forgets its keys is refused (7.4) |
+| 65 | What a policy can require beyond the code | The machine, as an exact match. Firmware version, later measurements, launcher and configuration stay reported and unjudged until each can be required properly (5.6) |
 
 ## 15. Open questions
 
