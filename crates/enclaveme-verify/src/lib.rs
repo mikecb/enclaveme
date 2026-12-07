@@ -38,15 +38,31 @@
 //!   hypervisor protects, shows [`Level::Operator`]. A place launched with
 //!   debugging enabled counts as [`Level::None`].
 //!
+//! # What else the evidence says
+//!
+//! Hardware signs more about a place than its code. [`Verified`] gives
+//! what was found, for the caller to judge; a [`Policy`] does not look at
+//! any of it.
+//!
+//! | | SEV-SNP | TDX | Nitro |
+//! |---|---|---|---|
+//! | [`machine`](Verified::machine) | chip id, unless the host hid it | not given | PCR4: the parent instance's id |
+//! | [`launcher`](Verified::launcher) | digest of the key that signed the launch (ID key) | the owner the host named (MROWNER) | PCR3: the parent instance's IAM role |
+//! | [`configuration`](Verified::configuration) | HOST_DATA | MRCONFIGID | not given |
+//! | [`firmware`](Verified::firmware) | REPORTED_TCB | TEE_TCB_SVN | not given |
+//! | [`later_measurements`](Verified::later_measurements) | none | RTMR0 to RTMR3 | none |
+//!
 //! # Limits of this version
 //!
 //! - **AMD SEV-SNP, Intel TDX and AWS Nitro Enclaves only.**
 //! - No firmware-version (TCB) policy and no certificate revocation checks:
-//!   evidence from a platform with out-of-date firmware is accepted.
+//!   evidence from a platform with out-of-date firmware is accepted. The
+//!   version is reported ([`Verified::firmware`]) for the caller to judge.
 //! - The measurement is the one taken when the place was started: the
 //!   SEV-SNP launch measurement, TDX's MRTD, a Nitro enclave's image
 //!   (PCR0). For a VM, depending on how it boots, that may cover only its
-//!   firmware. Later measurements (TDX's RTMRs) are not checked.
+//!   firmware. Later measurements (TDX's RTMRs) are reported
+//!   ([`Verified::later_measurements`]) and not checked.
 //! - SEV-SNP evidence must come with the certificate of the key that
 //!   signed it (hosts normally supply it); nothing is fetched from the
 //!   network. TDX and Nitro evidence carries its certificates itself.
@@ -66,7 +82,7 @@ use std::fmt;
 use std::time::SystemTime;
 
 use enclaveme_core::{
-    Attestation, Axis, DIGEST_LEN, EvidenceKind, KemAlgorithm, Level, Levels, TeeKind,
+    Attestation, Axis, DIGEST_LEN, EvidenceKind, KemAlgorithm, Level, Levels, SigAlgorithm, TeeKind,
 };
 
 use chain::Cert;
@@ -134,6 +150,23 @@ impl Policy {
         self.time = Some(time);
         self
     }
+
+    /// The least this policy accepts on each axis.
+    pub fn minimum(&self) -> Levels {
+        self.minimum
+    }
+
+    /// Whether nothing can meet this policy without evidence from
+    /// hardware: it asks for a level above none, or names a measurement.
+    pub fn requires_evidence(&self) -> bool {
+        self.minimum != Levels::both(Level::None) || !self.measurements.is_empty()
+    }
+
+    /// Whether this policy accepts only code whose measurement it was
+    /// given: it names at least one and does not accept any.
+    pub fn names_code(&self) -> bool {
+        !self.any_measurement && !self.measurements.is_empty()
+    }
 }
 
 /// Why an attestation was not accepted.
@@ -199,6 +232,7 @@ pub struct Verified {
     tee: Option<TeeKind>,
     levels: Levels,
     measurement: Vec<u8>,
+    details: Details,
 }
 
 impl Verified {
@@ -226,6 +260,66 @@ impl Verified {
     /// The measurement of the code that ran; empty if there was no evidence.
     pub fn measurement(&self) -> &[u8] {
         &self.measurement
+    }
+
+    /// Which machine the place is on, if the evidence says.
+    ///
+    /// - SEV-SNP: the chip's id (CHIP_ID, 64 bytes). `None` if the host
+    ///   is set to hide it.
+    /// - Nitro: PCR4, a digest of the id of the instance that started the
+    ///   enclave. A new instance is a new machine.
+    /// - TDX: not given in this version.
+    pub fn machine(&self) -> Option<&[u8]> {
+        self.details.machine.as_deref()
+    }
+
+    /// Who launched the place, if the evidence says.
+    ///
+    /// - SEV-SNP: the digest of the key that signed the identity the VM
+    ///   was launched with (ID_KEY_DIGEST). The hardware checked that
+    ///   signature. `None` for a VM launched without one.
+    /// - Nitro: PCR3, a digest of the IAM role of the instance that
+    ///   started the enclave. `None` if it has no role.
+    /// - TDX: the owner the host named when it made the VM (MROWNER), or
+    ///   `None` if it named none. The host can name anyone. This tells
+    ///   apart the VMs of a host that is honest about it, and is worth
+    ///   more where the measured code acts on it.
+    pub fn launcher(&self) -> Option<&[u8]> {
+        self.details.launcher.as_deref()
+    }
+
+    /// What the host gave the hardware to describe this launch, if
+    /// anything: SEV-SNP's HOST_DATA, TDX's MRCONFIGID.
+    ///
+    /// The host chooses it and cannot change it afterwards. It means what
+    /// the measured code makes of it: commonly the digest of a
+    /// configuration the code checks before it uses it.
+    pub fn configuration(&self) -> Option<&[u8]> {
+        self.details.configuration.as_deref()
+    }
+
+    /// The version of the hardware's own firmware, in the hardware's form.
+    ///
+    /// - SEV-SNP: the 8 bytes of REPORTED_TCB.
+    /// - TDX: the 16 bytes of TEE_TCB_SVN, the version of the TDX module.
+    ///   The processor's microcode version is not in it.
+    /// - Nitro: not given.
+    ///
+    /// Each byte is the version of one component and newer is higher, so
+    /// "at least as new" is every byte at least as high. Nothing here
+    /// judges it: say which versions you accept.
+    pub fn firmware(&self) -> Option<&[u8]> {
+        self.details.firmware.as_deref()
+    }
+
+    /// Measurements taken after the place was started: TDX's four runtime
+    /// registers, RTMR0 to RTMR3, in order. Empty for other hardware.
+    ///
+    /// For a TDX VM these cover what booted after the firmware: by
+    /// convention the boot loader, kernel and command line. A register
+    /// nothing was added to is all zero.
+    pub fn later_measurements(&self) -> &[Vec<u8>] {
+        &self.details.later
     }
 
     /// The nonce the attestation carries.
@@ -278,6 +372,19 @@ impl Verified {
             Err(Rejection::Mismatch)
         }
     }
+
+    /// Checks that this is the attestation of a signing key held in the
+    /// place: what `Place::signing_key` in the `enclaveme` crate makes.
+    ///
+    /// After this, a signature that verifies with `public_key` was made in
+    /// a place and by code the policy accepted.
+    pub fn signing_key(&self, algorithm: SigAlgorithm, public_key: &[u8]) -> Result<(), Rejection> {
+        if self.attestation.matches_signing_key(algorithm, public_key) {
+            Ok(())
+        } else {
+            Err(Rejection::Mismatch)
+        }
+    }
 }
 
 /// What verified evidence says, whichever hardware made it.
@@ -288,6 +395,24 @@ pub(crate) struct Claims {
     measurement: Vec<u8>,
     /// Whether the place was launched with debugging enabled.
     debug: bool,
+    details: Details,
+}
+
+/// What else evidence says about a place: see the accessors of
+/// [`Verified`] for what each is on each kind of hardware.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Details {
+    machine: Option<Vec<u8>>,
+    launcher: Option<Vec<u8>>,
+    configuration: Option<Vec<u8>>,
+    firmware: Option<Vec<u8>>,
+    later: Vec<Vec<u8>>,
+}
+
+/// A field as the hardware gave it, or nothing if it is all zero: that is
+/// how hardware says a field was not set.
+pub(crate) fn given(field: &[u8]) -> Option<Vec<u8>> {
+    field.iter().any(|&byte| byte != 0).then(|| field.to_vec())
 }
 
 impl Claims {
@@ -339,10 +464,15 @@ fn verify_with(
     trust: &Trust,
 ) -> Result<Verified, Rejection> {
     let time = policy.time.unwrap_or_else(SystemTime::now);
-    let (tee, levels, measurement) = match &attestation.evidence {
+    let (tee, levels, measurement, details) = match &attestation.evidence {
         // No evidence proves nothing, which is a fine answer to a policy
         // that asks for nothing.
-        None => (None, Levels::both(Level::None), Vec::new()),
+        None => (
+            None,
+            Levels::both(Level::None),
+            Vec::new(),
+            Details::default(),
+        ),
         Some(evidence) => {
             if evidence.kind != EvidenceKind::Environment {
                 return Err(Rejection::Unsupported(
@@ -361,7 +491,12 @@ fn verify_with(
                 return Err(Rejection::NotBound);
             }
             let levels = claims.levels(evidence.tee);
-            (Some(evidence.tee), levels, claims.measurement)
+            (
+                Some(evidence.tee),
+                levels,
+                claims.measurement,
+                claims.details,
+            )
         }
     };
 
@@ -397,6 +532,7 @@ fn verify_with(
         tee,
         levels,
         measurement,
+        details,
     })
 }
 
@@ -473,6 +609,22 @@ mod tests {
     }
 
     #[test]
+    fn a_real_report_says_which_chip_and_firmware() {
+        let details = real(&real_evidence(), test_time()).unwrap().details;
+        // AMD's certificate for the chip's key names the same chip.
+        let chip = details.machine.unwrap();
+        assert_eq!(chip.len(), 64);
+        assert!(REAL_VCEK.windows(64).any(|window| window == chip));
+        // And the same versions: boot loader 2, SNP firmware 5, microcode
+        // 0x44, as the certificate's own fields say.
+        assert_eq!(details.firmware.unwrap(), [2, 0, 0, 0, 0, 0, 5, 0x44]);
+        // Nobody signed this launch or gave it host data.
+        assert_eq!(details.launcher, None);
+        assert_eq!(details.configuration, None);
+        assert!(details.later.is_empty());
+    }
+
+    #[test]
     fn a_real_report_altered_anywhere_is_refused() {
         // Each of these is covered by the signature.
         for at in [0x00, 0x08, 0x50, 0x90, 0x1A0, 0x29F] {
@@ -546,6 +698,10 @@ mod tests {
     struct Report {
         debug: bool,
         measurement: [u8; 48],
+        host_data: [u8; 32],
+        id_key: [u8; 48],
+        tcb: [u8; 8],
+        chip: [u8; 64],
     }
 
     impl Default for Report {
@@ -553,6 +709,10 @@ mod tests {
             Report {
                 debug: false,
                 measurement: [0x4D; 48],
+                host_data: [0; 32],
+                id_key: [0; 48],
+                tcb: [3, 0, 0, 0, 0, 0, 8, 0x4A],
+                chip: [0xC1; 64],
             }
         }
     }
@@ -569,6 +729,10 @@ mod tests {
             report[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
             report[0x50..0x90].copy_from_slice(&attestation.report_data());
             report[0x90..0xC0].copy_from_slice(&self.measurement);
+            report[0xC0..0xE0].copy_from_slice(&self.host_data);
+            report[0xE0..0x110].copy_from_slice(&self.id_key);
+            report[0x180..0x188].copy_from_slice(&self.tcb);
+            report[0x1A0..0x1E0].copy_from_slice(&self.chip);
 
             let key = Sha384::digest(b"enclaveme test SEV-SNP signing key");
             let key = SigningKey::from_slice(&key).unwrap();
@@ -619,6 +783,35 @@ mod tests {
             verified.matches(b"double/v1", &[1, 2], &[2, 5]),
             Err(Rejection::Mismatch)
         );
+    }
+
+    #[test]
+    fn the_evidence_says_more_about_the_place() {
+        let plain = check(&Report::default().attest(b"challenge"), &hardware()).unwrap();
+        assert_eq!(plain.machine(), Some(&[0xC1; 64][..]));
+        assert_eq!(plain.firmware(), Some(&[3, 0, 0, 0, 0, 0, 8, 0x4A][..]));
+        // What the hardware leaves all zero was not set.
+        assert_eq!(plain.launcher(), None);
+        assert_eq!(plain.configuration(), None);
+        assert!(plain.later_measurements().is_empty());
+
+        let report = Report {
+            host_data: [0x0D; 32],
+            id_key: [0x1D; 48],
+            // A host set to hide which chip it is.
+            chip: [0; 64],
+            ..Report::default()
+        };
+        let verified = check(&report.attest(b"challenge"), &hardware()).unwrap();
+        assert_eq!(verified.machine(), None);
+        assert_eq!(verified.launcher(), Some(&[0x1D; 48][..]));
+        assert_eq!(verified.configuration(), Some(&[0x0D; 32][..]));
+
+        // "At least as new" is every component at least as high.
+        let newer = |have: &[u8], need: &[u8]| have.iter().zip(need).all(|(h, n)| h >= n);
+        let firmware = verified.firmware().unwrap();
+        assert!(newer(firmware, &[3, 0, 0, 0, 0, 0, 8, 0x40]));
+        assert!(!newer(firmware, &[3, 0, 0, 0, 0, 0, 9, 0x40]));
     }
 
     #[test]
@@ -780,6 +973,11 @@ mod tests {
         assert_eq!(verified.levels(), Levels::both(Level::None));
         assert_eq!(verified.tee(), None);
         assert!(verified.measurement().is_empty());
+        assert_eq!(verified.machine(), None);
+        assert_eq!(verified.launcher(), None);
+        assert_eq!(verified.configuration(), None);
+        assert_eq!(verified.firmware(), None);
+        assert!(verified.later_measurements().is_empty());
         verified.matches(b"double/v1", &[1, 2], &[2, 4]).unwrap();
 
         assert!(matches!(
@@ -816,6 +1014,42 @@ mod tests {
             verified.matches_digests(b"vote/v2", &input, &output),
             Err(Rejection::Mismatch)
         );
+    }
+
+    #[test]
+    fn a_signing_key_attestation_is_about_one_key() {
+        let key = [0x4B; 2592];
+        let attestation = Attestation::of_signing_key(SigAlgorithm::MlDsa87, &key, b"n");
+        let verified = verify(&attestation, &Policy::new().nonce(b"n")).unwrap();
+        verified.signing_key(SigAlgorithm::MlDsa87, &key).unwrap();
+        assert_eq!(
+            verified.signing_key(SigAlgorithm::MlDsa87, &[0x4C; 2592]),
+            Err(Rejection::Mismatch)
+        );
+        assert_eq!(
+            verified.signing_key(SigAlgorithm::MlDsa65, &key),
+            Err(Rejection::Mismatch)
+        );
+        // Nor is it a KEM key to encrypt to.
+        assert_eq!(
+            verified.kem_key(KemAlgorithm::MlKem1024, &key),
+            Err(Rejection::Mismatch)
+        );
+    }
+
+    #[test]
+    fn a_policy_says_what_it_insists_on() {
+        assert_eq!(Policy::new().minimum(), Levels::both(Level::None));
+        assert!(!Policy::new().requires_evidence());
+        assert!(!Policy::new().any_measurement().requires_evidence());
+        assert!(Policy::new().measurement(&[1; 48]).requires_evidence());
+        assert!(Policy::new().integrity(Level::Operator).requires_evidence());
+        let policy = Policy::at_least(Level::Hardware);
+        assert_eq!(policy.minimum(), Levels::both(Level::Hardware));
+        assert!(!policy.names_code());
+        assert!(policy.clone().measurement(&[1; 48]).names_code());
+        assert!(!policy.clone().any_measurement().names_code());
+        assert!(!policy.measurement(&[1; 48]).any_measurement().names_code());
     }
 
     #[test]

@@ -104,6 +104,26 @@ fn an_ordinary_process_attests_to_nothing() {
 }
 
 #[test]
+fn a_tee_binds_a_signing_key_into_its_evidence() {
+    let tee = Fake::new(TeeKind::SevSnp);
+    let enclave = enclave(Some(tee.clone()));
+    let attested = enclave
+        .at_least(Level::Hardware)
+        .unwrap()
+        .nonce(b"challenge")
+        .signing_key("identity")
+        .unwrap();
+    let key = &attested.output;
+    let attestation = &attested.attestation;
+    assert_eq!(key, &enclave.signing_key("identity").unwrap().public_key());
+    assert!(attestation.matches_signing_key(key.algorithm(), key.as_bytes()));
+    assert_eq!(attestation.nonce, b"challenge");
+    let evidence = attestation.evidence.as_ref().unwrap();
+    assert_eq!(evidence.raw, attestation.report_data());
+    assert_eq!(tee.attested.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_tee_binds_a_key_into_its_evidence() {
     let tee = Fake::new(TeeKind::SevSnp);
     let enclave = enclave(Some(tee.clone()));

@@ -82,7 +82,7 @@ use enclaveme_core::{
 use enclaveme_verify::{Policy, Rejection, Verified, verify};
 use sha2::{Digest, Sha512};
 
-use crate::channel::Channel;
+use crate::channel::{Caller, Channel};
 use crate::sharing::{Dealing, ID_LEN, Share};
 
 /// Length of a challenge, in bytes.
@@ -200,6 +200,7 @@ pub struct Asking<'a> {
     evidence: &'a Verified,
     payload: &'a [u8],
     dealing: &'a Dealing,
+    caller: Option<&'a Caller>,
 }
 
 impl Asking<'_> {
@@ -218,6 +219,17 @@ impl Asking<'_> {
     /// [`context`](Dealing::context) says what the secret is.
     pub fn dealing(&self) -> &Dealing {
         self.dealing
+    }
+
+    /// What is known of whoever sent the request, if it came over a
+    /// channel: the identity key it proved, the address its connection
+    /// came from, and what it vouched for itself with. `None` for a
+    /// request that was handed over some other way.
+    ///
+    /// [`evidence`](Self::evidence) is what this request showed. A
+    /// caller's own evidence is what it showed when it opened the channel.
+    pub fn caller(&self) -> Option<&Caller> {
+        self.caller
     }
 }
 
@@ -268,6 +280,7 @@ pub(crate) fn respond(
     share: &Share,
     policy: &Policy,
     check: Option<&Check>,
+    caller: Option<&Caller>,
 ) -> core::result::Result<Vec<u8>, Refusal> {
     let binding = binding_for(request.challenge, request.dealing_id, request.payload);
     let policy = policy.clone().nonce(&binding);
@@ -280,6 +293,7 @@ pub(crate) fn respond(
         evidence: &verified,
         payload: request.payload,
         dealing,
+        caller,
     };
     if check.is_some_and(|check| !check(&asking)) {
         return Err(Refusal::NotApproved);
@@ -374,6 +388,14 @@ impl Party {
     /// A [`Refusal`] saying which check failed. Nothing about the share is
     /// in it, so it can be sent back as it is.
     pub fn release(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, Refusal> {
+        self.release_to(None, request)
+    }
+
+    fn release_to(
+        &mut self,
+        caller: Option<&Caller>,
+        request: &[u8],
+    ) -> core::result::Result<Vec<u8>, Refusal> {
         let request = Request::read(request).ok_or(Refusal::Malformed)?;
 
         if !self.challenges.redeem(request.challenge) {
@@ -388,6 +410,7 @@ impl Party {
             &self.share,
             &self.policy,
             self.check.as_ref(),
+            caller,
         )
     }
 }
@@ -399,12 +422,16 @@ impl Party {
     /// A party that talks to several at once calls this itself, for each
     /// message as it arrives.
     pub fn answer(&mut self, request: &[u8]) -> Vec<u8> {
+        self.answer_to(None, request)
+    }
+
+    fn answer_to(&mut self, caller: Option<&Caller>, request: &[u8]) -> Vec<u8> {
         let answer = match request {
             [KIND_CHALLENGE] => self
                 .challenge()
                 .map(|challenge| challenge.to_vec())
                 .map_err(Refusal::Failed),
-            [KIND_RELEASE, request @ ..] => self.release(request),
+            [KIND_RELEASE, request @ ..] => self.release_to(caller, request),
             _ => Err(Refusal::Malformed),
         };
         match answer {
@@ -417,10 +444,12 @@ impl Party {
     ///
     /// The channel only carries the requests. Who may have the share is
     /// decided exactly as in [`release`](Self::release), on evidence, so it
-    /// does not matter whether the other side proved an identity.
+    /// does not matter whether the other side proved an identity. If it
+    /// did, the application's check can see which ([`Asking::caller`]).
     pub fn serve<S: Read + Write>(&mut self, channel: &mut Channel<S>) -> Result<()> {
+        let caller = Caller::of(channel);
         while let Some(request) = channel.receive()? {
-            channel.send(&self.answer(&request))?;
+            channel.send(&self.answer_to(Some(&caller), &request))?;
         }
         Ok(())
     }
@@ -1059,6 +1088,34 @@ mod tests {
         let stale = enclave.request(&challenge, &dealing, b"allowed");
         assert!(matches!(party.release(&stale), Err(Refusal::Challenge)));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_application_sees_who_asked() {
+        let (dealing, mut shares) = deal(&SECRET, 2, 3, b"").unwrap();
+        let known = identity();
+        let key = known.public_key().to_vec();
+        let mut party = Party::new(dealing.clone(), shares.remove(0), Policy::new())
+            .unwrap()
+            .approve(move |asking| asking.caller().and_then(Caller::key) == Some(&key[..]));
+        let enclave = Enclave::new(KemAlgorithm::MlKem768);
+
+        // Over a channel, the key the enclave proved in opening it.
+        for (initiator, welcome) in [(Some(&known), true), (None, false)] {
+            let (mut near, mut far) = pair(initiator, &identity());
+            std::thread::scope(|scope| {
+                let serving = scope.spawn(|| party.serve(&mut far));
+                let outcome = enclave.ask(&mut near, &dealing, b"");
+                assert_eq!(outcome.is_ok(), welcome);
+                drop(near);
+                serving.join().unwrap().unwrap();
+            });
+        }
+
+        // Handed over some other way, a request has no caller.
+        let challenge = party.challenge().unwrap();
+        let refusal = party.release(&enclave.request(&challenge, &dealing, b""));
+        assert!(matches!(refusal, Err(Refusal::NotApproved)));
     }
 
     #[test]

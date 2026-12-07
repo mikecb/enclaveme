@@ -8,7 +8,7 @@ use enclaveme_core::AttestationEvidence;
 use p384::ecdsa::Signature;
 
 use crate::chain::Cert;
-use crate::{Claims, Rejection};
+use crate::{Claims, Details, Rejection, given};
 
 const REPORT_LEN: usize = 0x4A0;
 /// The signature covers everything before it.
@@ -89,6 +89,17 @@ pub(crate) fn verify(
         report_data: report[0x50..0x90].to_vec(),
         measurement: report[0x90..0xC0].to_vec(),
         debug: policy & POLICY_DEBUG != 0,
+        details: Details {
+            // CHIP_ID: all zero when the host is set to hide it.
+            machine: given(&report[0x1A0..0x1E0]),
+            // ID_KEY_DIGEST: all zero for a launch nobody signed.
+            launcher: given(&report[0xE0..0x110]),
+            // HOST_DATA.
+            configuration: given(&report[0xC0..0xE0]),
+            // REPORTED_TCB: the version the signing key stands for.
+            firmware: Some(report[0x180..0x188].to_vec()),
+            later: Vec::new(),
+        },
     })
 }
 

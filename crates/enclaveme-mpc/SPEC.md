@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are six:
+implemented. So far there are seven:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -13,6 +13,8 @@ implemented. So far there are six:
 4. Release (2) carried over a channel (3).
 5. Groups of parties, getting each party its share, and their acceptances.
 6. A key held by a group: made, used and removed by a combiner.
+7. An identity key vouched for by the evidence of the enclave that holds
+   it.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -681,8 +683,7 @@ forged, so messages cannot be cut off the end without it showing.
 - **ML-DSA in TLS 1.3 is not yet an RFC.** The signature scheme is
   specified in an IETF draft that has been submitted for publication.
 - **An identity key says who, not what.** It does not show what code the
-  other side runs or where. Identity keys vouched for by hardware evidence
-  come later (DESIGN.md, 7.5).
+  other side runs or where. Section 7 adds that.
 - **It hides content only.** Message lengths, timing, and the fact that two
   machines are talking are visible.
 - **It does not protect an identity key.** Where the key lives is the
@@ -695,6 +696,16 @@ handshake, the key exchange and the record layer. Signatures are made by
 whatever holds the identity key and are verified by the provider. The
 crate's own code is the configuration above, the check that a key is the
 expected one, and the message lengths of 3.4.
+
+### 3.9 The channel's binding
+
+Each end of a channel can compute its **binding**: 32 bytes that both ends
+of this channel get and no other channel has. It is the `tls-exporter`
+channel binding of RFC 9266: the TLS exporter with the label
+`EXPORTER-Channel-Binding`, an empty context and a length of 32.
+
+Something signed over the binding was made for this channel, after it was
+opened, by someone at one of its ends.
 
 ## 4. Release over a channel, version 1
 
@@ -740,6 +751,10 @@ A response is `status` ‖ body:
 
 Statuses `01` to `05` follow the checks of 2.3, step 3, in order, and name
 the first that failed; `04` covers checks 4 and 5.
+
+The application's check (2.3, step 3, check 6) is also given what the
+party knows of the sender (6.2). On a channel by itself that is the
+identity key the enclave proved, if it proved one.
 
 ### 4.3 Rules for using it
 
@@ -934,27 +949,61 @@ This is the *SharedAtRest* protection mode (DESIGN.md, 6.3). The secret is
 in one place, the combiner, while it is made and while it is used. Section
 6.8 says what follows from that.
 
-The parties know the combiner two ways, and require both: by its identity
-key (3.2), and by the evidence it shows when it asks for a share
-(section 2).
+The parties know the combiner by its identity key (3.2), by the evidence
+of the enclave it runs in (section 7), or both. Whichever it is, a share
+is released only on evidence, as in section 2.
 
 ### 6.2 What a party holds and answers
 
 A party holds:
 
 - the group, its own identity key, and its number *i* in the group;
-- the **combiner's identity key**;
-- a **policy** for the combiner's evidence (2.3), and optionally an
-  application check;
+- a **policy** for the combiner's evidence (2.3), and optionally
+  application checks: one on the sender, one on each release;
+- optionally, the **combiner's identity key**;
 - any number of shares, at most one for each dealing, each kept with its
   dealing.
 
 The party is the responder of channels (section 3). On a channel it
 answers requests one after another, each one message, with one message.
 
-**The sender rule.** If the initiator of the channel did not prove the
-combiner's identity key, the party answers every request with the single
-byte `07` and does nothing else.
+**What a party knows of a sender.** For each channel a party keeps:
+
+- the identity key the initiator proved in opening it;
+- the network address the connection came from, if whatever accepted the
+  connection told the party;
+- what the initiator's evidence showed, once it has vouched (section 7):
+  its levels, the measurement of its code, and what else the hardware
+  says about the place, such as which machine it is on
+  (`enclaveme-verify`).
+
+The key and the evidence are proved. The address is not (6.6).
+
+**The sender rule.** A party answers only its combiner. It knows the
+combiner in one or both of these ways, and a sender must pass every one
+that applies:
+
+- **By key.** If the party holds the combiner's identity key, the
+  initiator of the channel must have proved that key.
+- **By evidence.** If the party's policy cannot be met without evidence,
+  because it asks for a level above none or names code, the initiator
+  must have vouched for its identity key on this channel (section 7),
+  with evidence that meets the policy.
+
+At least one must apply. A party with no combiner key must have a policy
+that asks for a level above none on both axes and names the code it
+accepts; otherwise anyone could be its combiner.
+
+A party may also have an **application check on the sender**. It is given
+what the party knows of the sender, and it is asked about every request
+other than `05` from a sender that passes the rules above. A sender it
+turns down has not passed. The check can only narrow who the combiner is:
+it is not one of the two ways, and a party cannot rely on it alone.
+
+To a request from a sender that does not pass, the answer is the single
+byte `07` and the party does nothing else. The one exception is the
+request by which a sender vouches (`05`), which is answered as section 7
+says, provided the sender passes the key check if that applies.
 
 Otherwise a request is `kind` ‖ body:
 
@@ -964,14 +1013,15 @@ Otherwise a request is `kind` ‖ body:
 | `02` | Release your share | the request of 2.3 | as 4.2 |
 | `03` | Take this share | the message of 5.3, step 2 | as 5.3, step 4 |
 | `04` | Forget your share | a dealing id (64 bytes) | below |
+| `05` | Here is the evidence for my identity key | the attestation of 7.2 | as 7.3 |
 
 Any other `kind` is answered with `01`.
 
 **Release (`02`).** The party decides as in 2.3, step 3, with one
 difference: "the dealing" is whichever of its dealings has the id in the
 request. If it holds none with that id the answer is `03`. The application
-check, if there is one, is given the verified evidence, the payload and
-that dealing.
+check on a release, if there is one, is given the verified evidence, the
+payload, that dealing, and what the party knows of the sender.
 
 **Take (`03`).** The party decides as in 5.3, step 3, with the combiner as
 its dealer. Before it answers `00` it stores the share and the dealing. If
@@ -997,7 +1047,8 @@ which key this is, and 32 random bytes, the secret.
 context.
 
 **3.** It gives each party its share: a channel to party *i*, expecting the
-group's *i*-th key and proving its own identity key, and a `03` request.
+group's *i*-th key and proving its own identity key; a `05` request first,
+if the combiner runs in an enclave; and a `03` request.
 
 **4.** When every party has accepted (5.4) the key exists. The combiner
 works out whatever is public about it, such as the public key, and then
@@ -1031,14 +1082,28 @@ Until then it keeps the dealing and may try again.
 
 ### 6.6 Rules for using it
 
-- **Every party must hold the group and the combiner's identity key from
-  somewhere it trusts.**
+- **Every party must hold the group from somewhere it trusts**, and the
+  combiner's identity key too if it has one.
 - **The policy is where a group says what the combiner must be.** It
   should name the code and a level above none (2.4). A group that wants a
-  combiner with no TEE says so by giving a policy that asks for no level.
-  Then the combiner's identity key is all that keeps the shares in, and
-  the key is no better protected in use than the machine the combiner
-  runs on.
+  combiner with no TEE says so by giving a policy that asks for no level,
+  and must then give the combiner's identity key. That key is all that
+  keeps the shares in, and the secret is no better protected in use than
+  the machine the combiner runs on.
+- **Key, evidence, or both.** By evidence alone, the combiner is any
+  machine that runs the named code in a good enough place, whoever
+  operates it: the code must decide for itself whom it serves. By key as
+  well, it is one machine, and a combiner whose keys do not outlast a
+  restart has to be made known to the parties again each time.
+- **A check on the sender can name the machine.** Where the hardware says
+  which machine a place is on, as SEV-SNP does with its chip id, a party's
+  check can hold the combiner to that one machine with no key to hand
+  round, and a restart changes nothing.
+- **An address narrows; it proves nothing.** The address a party sees is
+  the last hop's: a proxy's or a gateway's where there is one, and
+  whatever the network in between makes it. Use it to turn away what
+  should never have arrived, alongside the key or the evidence and never
+  in their place.
 - **The context must tell keys apart.** It names at least the key and its
   algorithm, so that what the combiner kept for one key cannot be passed
   off as another's.
@@ -1056,11 +1121,11 @@ and fewer than *t* shares say nothing about it (1.8). The combiner holds
 the dealing, which is public.
 
 **Only the combiner can collect shares.** A party answers nobody else (the
-sender rule), so the initiator of the channel holds the combiner's identity
-key. The party then releases only on evidence that meets its policy, to a
-key that evidence vouches for (2.5). Someone who steals the identity key
-still has to show the evidence; someone running the right code elsewhere
-still lacks the identity key.
+sender rule). It then releases only on evidence that meets its policy, to
+a key that evidence vouches for (2.5). Where a party knows its combiner by
+key and by evidence, someone who steals the identity key still has to show
+the evidence, and someone running the right code elsewhere still lacks
+the identity key.
 
 **The combiner gets the right secret.** Each share it accepts checks
 against the dealing it kept, and *t* such shares give back the secret that
@@ -1085,10 +1150,9 @@ forgotten their shares, the ones that remain say nothing about the secret.
 - **A party cannot tell one use from another.** The payload is empty, so a
   party approves a key, not each signature or decryption. Per-use approval
   comes with roles (DESIGN.md, 2.1).
-- **The combiner's identity key is long-lived and configured by hand.** An
-  enclave whose keys do not outlast a restart gets a new identity key each
-  time, and the parties have to be told. Identity keys vouched for by
-  evidence (DESIGN.md, 7.5) will remove this.
+- **By evidence alone, it does not say whose combiner it is.** Anyone who
+  can run the named code in a good enough place is the combiner, unless
+  the party's check on the sender narrows it (6.6).
 - **Nothing repairs or renews shares yet.** A share that is lost stays
   lost, and with *n* − *t* + 1 lost the key is lost. Shares stolen at
   different times add up. Refresh, resharing and backup come later.
@@ -1103,8 +1167,117 @@ forgotten their shares, the ones that remain say nothing about the secret.
 
 ### 6.9 Encodings
 
-This section adds one message, the `04` request; one status, `07`; and
-`06` as a possible answer to a `03` request.
+This section adds one message of its own, the `04` request; one status,
+`07`; and `06` as a possible answer to a `03` request. The `05` request is
+section 7's.
 What the combiner and the parties store is their own business and is not
 part of the protocol. This implementation's combiner keeps the encoded
 dealing (1.6) and nothing else.
+
+## 7. Identity keys vouched for by evidence, version 1
+
+### 7.1 What it does
+
+An identity key (3.2) says who is at the other end of a channel. It does
+not say what code they run or where. Here the initiator of a channel adds
+that: it shows the hardware's evidence that its identity key is held
+inside an enclave, made for this very channel.
+
+The responder can then know the initiator by what it is, with no need to
+have been told its key in advance. That is what an enclave needs whose
+keys last only as long as it runs.
+
+### 7.2 The statement
+
+An attestation **of a signing key** is `enclaveme-core`'s `Attestation`
+(2.2) with:
+
+| Field | Value |
+|---|---|
+| label | `enclaveme/v1/signing-key` |
+| input | the key's algorithm id, 2 bytes; `01 01` for ML-DSA-87 |
+| output | the public key |
+| nonce | chosen by the caller |
+
+To **vouch** for its identity key on a channel, the initiator makes an
+attestation of that key with the channel's binding (3.9) as the nonce. In
+a TEE it carries the hardware's evidence over all four fields.
+
+### 7.3 The exchange
+
+**1.** The initiator, having proved its identity key in opening the
+channel, sends the attestation as one request. How the request is marked
+is the business of the protocol that uses this one; 6.2 gives it the kind
+`05`.
+
+**2.** The responder refuses unless every one of these holds, in this
+order:
+
+1. The attestation can be read.
+2. It passes verification (`enclaveme-verify`) against the responder's
+   policy, with the policy's nonce set to the binding the responder
+   computes for itself from its end of the channel.
+3. It is of an ML-DSA-87 signing key, and that key is the identity key the
+   initiator proved in opening this channel.
+
+**3.** The responder answers with one byte:
+
+| `status` | Meaning |
+|---|---|
+| `00` | The initiator's identity key is vouched for on this channel |
+| `01` | The attestation could not be read |
+| `04` | The evidence does not meet the policy, or is not for this key and channel |
+
+Being vouched for lasts as long as the channel and applies to nothing
+else. For that long the responder keeps what the evidence showed, for
+whatever it decides later on the same channel.
+
+### 7.4 Rules for using it
+
+- **The code that vouches must keep the key inside.** The enclave makes
+  its identity key itself, holds it in its protected memory, and never
+  lets it out. The statement is only as true as the measured code makes
+  it. In `enclaveme` that is the case for keys of an enclave found by
+  `detect()` in a confidential VM.
+- **The policy must be worth passing.** It names a level above none and
+  the code. An attestation with no evidence passes a policy that asks for
+  nothing, and proves nothing.
+- **Vouch once on each channel**, before the requests that need it.
+
+### 7.5 Why it holds
+
+The hardware signs the measurement of the code together with a digest of
+the statement: the label, the key and the nonce. Evidence that verifies
+against the policy therefore shows that code the policy accepts, in a
+place the policy accepts, made this statement about this key (2.5).
+
+**It was made for this channel.** The nonce is the channel's binding,
+which no other channel has (3.9). Evidence copied from another channel,
+or kept from an earlier one, carries another nonce and is refused.
+
+**The other end is that code.** The initiator proved in the TLS handshake
+that it holds the private half of the identity key, and the code the
+evidence names keeps that half inside the enclave (7.4). So whatever
+arrives on this channel comes from that code, running in that place, now.
+
+Someone who took an identity key out of an enclave by some other means
+could open channels with it, but could not vouch: fresh evidence for the
+stolen key and a new channel's binding can only be made by the hardware,
+for code that asks, and the accepted code asks only for its own key.
+
+### 7.6 What it does not give
+
+- **It does not say whose enclave it is.** Any machine that runs the
+  accepted code in an accepted place passes. A protocol that cares which
+  one uses the identity key as well, looks at what else the evidence says
+  about the place (6.2), or has the code decide whom it serves.
+- **It is one-way.** Only the initiator vouches. A responder is still
+  known by its identity key alone.
+- **It inherits the verifier's limits**: no revocation checks, a firmware
+  version and later measurements that it reports but does not judge, and
+  a measurement that for a VM may cover only its firmware
+  (`enclaveme-verify`).
+- **It costs one piece of evidence for each channel.** Hardware makes
+  evidence slowly, and some hosts limit how often.
+- **It has not been run on real hardware.** The tests exercise the
+  messages with a process that has no evidence to give.

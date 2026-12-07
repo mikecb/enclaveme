@@ -37,8 +37,12 @@
 //! - The secret is in this process while a key is made and each time it is
 //!   used. Run the combiner in an attested enclave, and give the members a
 //!   policy that asks for it, unless the group has decided otherwise.
-//! - The members know the combiner by its identity key. Keep that key in
-//!   this machine's own enclave.
+//! - With a compute enclave, the combiner shows every member the evidence
+//!   for its identity key ([`vouch`]), and members set up
+//!   with [`Member::attested`](crate::member::Member::attested) need
+//!   nothing else to know it. Its keys must then live inside that enclave.
+//! - Without one, the members know the combiner by its identity key
+//!   alone. Keep that key in this machine's own enclave.
 //! - The store holds nothing secret, only what was dealt in public. Losing
 //!   it loses the keys all the same.
 //!
@@ -61,9 +65,10 @@ use zeroize::Zeroizing;
 
 use crate::channel::{Channel, Identity};
 use crate::group::Group;
-use crate::member::{KIND_FORGET, KIND_TAKE};
+use crate::member::{KIND_FORGET, KIND_TAKE, KIND_VOUCH};
 use crate::release;
 use crate::sharing::{Dealing, ID_LEN, Share, deal};
+use crate::vouch;
 
 /// A key enclave whose keys are held by a group: a [`Combiner`] and
 /// somewhere to keep what it deals in public.
@@ -93,6 +98,8 @@ pub struct Combiner {
     identity: Identity,
     keys: Arc<dyn KeyEnclave>,
     tee: Option<Arc<dyn ComputeEnclave>>,
+    /// Whether to vouch for the identity key on each channel (7.3).
+    vouches: bool,
     dial: Box<Dial>,
 }
 
@@ -100,9 +107,12 @@ impl Combiner {
     /// A combiner for `group`, known to its members by `identity`.
     ///
     /// `keys` is this machine's own enclave. `tee` is the compute enclave
-    /// this process runs in, if any; its evidence goes with every request
-    /// for a share. `dial` opens a connection to the member with the given
-    /// number, counting from 1.
+    /// this process runs in, if any. With one, the combiner vouches for its
+    /// identity key to every member, and its evidence goes with every
+    /// request for a share; `keys` must then hold its keys inside that
+    /// enclave and nowhere else, as an enclave that `enclaveme::detect()`
+    /// finds in a confidential VM does. `dial` opens a connection to the
+    /// member with the given number, counting from 1.
     pub fn new<S: Stream + 'static>(
         group: Group,
         identity: Identity,
@@ -114,6 +124,7 @@ impl Combiner {
             group,
             identity,
             keys,
+            vouches: tee.is_some(),
             tee,
             dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
         }
@@ -149,14 +160,21 @@ impl Combiner {
     }
 
     /// A channel to member `member`, which must prove the group's key for
-    /// that number.
+    /// that number. If this combiner runs in an enclave, the member is
+    /// shown the evidence for its identity key first.
     fn channel(&self, member: u8) -> Result<Channel<Box<dyn Stream>>> {
         let key = self
             .group
             .member(member)
             .ok_or(Error::InvalidInput("no such member"))?;
         let stream = (self.dial)(member).map_err(|error| Error::Backend(Box::new(error)))?;
-        Channel::connect(stream, key, Some(&self.identity))
+        let mut channel = Channel::connect(stream, key, Some(&self.identity))?;
+        if self.vouches {
+            let statement = vouch::statement(&channel, &self.identity, self.tee.as_deref())?;
+            let request = [&[KIND_VOUCH][..], &statement.to_bytes()].concat();
+            release::exchange(&mut channel, &request)?;
+        }
+        Ok(channel)
     }
 
     /// What was dealt for the secret with this context, from what was
@@ -368,6 +386,37 @@ mod tests {
     }
 
     fn setup_with(policy: Policy, configure: impl Fn(Member) -> Member) -> Setup {
+        setup_from(|group, machine, combiner| {
+            let member = Member::new(
+                group,
+                machine.identity.clone(),
+                combiner,
+                policy.clone(),
+                machine.keys.clone(),
+                machine.store.clone(),
+            );
+            configure(member.unwrap())
+        })
+    }
+
+    /// Members that know their combiner by its vouching alone. With no
+    /// hardware to give evidence, their policy asks for none; the messages
+    /// are the same.
+    fn setup_vouching() -> Setup {
+        setup_from(|group, machine, _| {
+            Member::vouched_for_tests(
+                group,
+                machine.identity.clone(),
+                Policy::new(),
+                machine.keys.clone(),
+                machine.store.clone(),
+            )
+        })
+    }
+
+    /// `make` is given the group, a member's machine and the combiner's
+    /// identity key.
+    fn setup_from(make: impl Fn(Group, &Machine, &[u8]) -> Member) -> Setup {
         let combiner = machine();
         let machines: Vec<Machine> = (0..3).map(|_| machine()).collect();
         let keys: Vec<&[u8]> = machines.iter().map(|m| m.identity.public_key()).collect();
@@ -376,16 +425,8 @@ mod tests {
         let mut members = Vec::new();
         let mut addresses = Vec::new();
         for machine in &machines {
-            let member = Member::new(
-                group.clone(),
-                machine.identity.clone(),
-                combiner.identity.public_key(),
-                policy.clone(),
-                machine.keys.clone(),
-                machine.store.clone(),
-            )
-            .unwrap();
-            let member = Arc::new(configure(member));
+            let member = make(group.clone(), machine, combiner.identity.public_key());
+            let member = Arc::new(member);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             addresses.push(listener.local_addr().unwrap());
             let serving = member.clone();
@@ -664,20 +705,90 @@ mod tests {
     #[test]
     fn the_members_policy_decides_who_combines() {
         // Members that insist on a hardware-protected combiner. This test
-        // process is not one.
+        // process is not one, so its identity key gets it nowhere.
         let hardware = Policy::at_least(enclaveme_core::Level::Hardware).any_measurement();
         let setup = setup_with(hardware, |member| member);
         let enclave = setup.enclave();
-
-        // Members take shares from their combiner on its identity key, but
-        // give none back without the evidence.
-        let key = name("key");
-        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
-        assert_eq!(setup.shares_held(), 3);
         assert!(matches!(
-            enclave.sign(&key, b"message"),
+            enclave.generate(&name("key"), SIG, &KeyPolicy::new()),
+            Err(Error::Refused { .. })
+        ));
+
+        // Nor does vouching with no evidence to show.
+        let mut combiner = setup.combiner_as(&setup.combiner);
+        combiner.vouches = true;
+        let enclave = VirtualEnclave::new(combiner, setup.records.clone());
+        assert!(matches!(
+            enclave.generate(&name("key"), SIG, &KeyPolicy::new()),
+            Err(Error::Refused { .. })
+        ));
+        assert_eq!(setup.shares_held(), 0);
+    }
+
+    #[test]
+    fn a_combiner_known_by_evidence_needs_no_key_set_up() {
+        let setup = setup_vouching();
+        let vouching = |machine: &Machine| {
+            let mut combiner = setup.combiner_as(machine);
+            combiner.vouches = true;
+            VirtualEnclave::new(combiner, setup.records.clone())
+        };
+        let key = name("key");
+        let enclave = vouching(&setup.combiner);
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let signature = enclave.sign(&key, b"message").unwrap();
+        soft::verify(
+            SigAlgorithm::MlDsa87,
+            &info.public_key,
+            b"message",
+            &signature,
+        )
+        .unwrap();
+
+        // The combiner starts again with new keys of its own, as an
+        // enclave whose keys live in its memory does. Nobody tells the
+        // members: it vouches for the new identity key itself.
+        let restarted = machine();
+        let enclave = vouching(&restarted);
+        let signature = enclave.sign(&key, b"again").unwrap();
+        soft::verify(
+            SigAlgorithm::MlDsa87,
+            &info.public_key,
+            b"again",
+            &signature,
+        )
+        .unwrap();
+        let blob = enclave.seal(b"api token", b"").unwrap();
+        assert_eq!(*enclave.unseal(&blob, b"").unwrap(), *b"api token");
+
+        // A combiner that does not vouch is nobody to these members.
+        let silent = VirtualEnclave::new(setup.combiner_as(&setup.combiner), setup.records.clone());
+        assert!(matches!(
+            silent.sign(&key, b"message"),
             Err(Error::QuorumUnavailable { have: 0, need: 2 })
         ));
+        assert!(matches!(
+            silent.generate(&name("other"), SIG, &KeyPolicy::new()),
+            Err(Error::Refused { .. })
+        ));
+
+        // What is left with the members is the key that seals.
+        enclave.delete(&key).unwrap();
+        assert_eq!(setup.shares_held(), 3);
+    }
+
+    #[test]
+    fn vouching_does_no_harm_where_the_key_is_enough() {
+        // Members that know their combiner by key, with a policy that
+        // asks for nothing. A combiner that vouches all the same is
+        // answered as before.
+        let setup = setup();
+        let mut combiner = setup.combiner_as(&setup.combiner);
+        combiner.vouches = true;
+        let enclave = VirtualEnclave::new(combiner, setup.records.clone());
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        enclave.sign(&key, b"message").unwrap();
     }
 
     #[test]
@@ -695,6 +806,32 @@ mod tests {
             enclave.sign(&other, b"message"),
             Err(Error::QuorumUnavailable { have: 0, need: 2 })
         ));
+    }
+
+    #[test]
+    fn a_member_that_listens_knows_where_a_caller_is() {
+        // The combiner in these tests connects from this machine.
+        let near = setup_with(Policy::new(), |member| {
+            member.admit(|caller| caller.address().is_some_and(|from| from.ip().is_loopback()))
+        });
+        let enclave = near.enclave();
+        enclave
+            .generate(&name("key"), SIG, &KeyPolicy::new())
+            .unwrap();
+        enclave.sign(&name("key"), b"message").unwrap();
+
+        // Members that answer only callers from somewhere else turn it
+        // away, and keep nothing of what it tried to give them.
+        let far = setup_with(Policy::new(), |member| {
+            member.admit(|caller| {
+                caller
+                    .address()
+                    .is_some_and(|from| !from.ip().is_loopback())
+            })
+        });
+        let refused = far.enclave().generate(&name("key"), SIG, &KeyPolicy::new());
+        assert!(matches!(refused, Err(Error::Refused { .. })));
+        assert_eq!(far.shares_held(), 0);
     }
 
     #[test]

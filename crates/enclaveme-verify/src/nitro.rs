@@ -14,7 +14,7 @@ use enclaveme_core::AttestationEvidence;
 use p384::ecdsa::Signature;
 
 use crate::chain::Cert;
-use crate::{Claims, Rejection};
+use crate::{Claims, Details, Rejection, given};
 
 /// AWS's root certificate for Nitro Enclaves, as published by AWS
 /// (aws-nitro-enclaves.amazonaws.com).
@@ -61,7 +61,7 @@ pub(crate) fn verify(
     let mut document = Cbor(payload);
     let mut certificate = None;
     let mut bundle = Vec::new();
-    let mut image = None;
+    let (mut image, mut role, mut instance) = (None, None, None);
     let mut user_data: &[u8] = &[];
     for _ in 0..document.expect(MAP)? {
         let field = document.text()?;
@@ -79,9 +79,13 @@ pub(crate) fn verify(
                 for _ in 0..document.expect(MAP)? {
                     let register = document.expect(UNSIGNED)?;
                     let value = document.bytes()?;
-                    if register == 0 {
-                        again |= image.replace(value).is_some();
-                    }
+                    let kept = match register {
+                        0 => &mut image,
+                        3 => &mut role,
+                        4 => &mut instance,
+                        _ => continue,
+                    };
+                    again |= kept.replace(value).is_some();
                 }
                 again
             }
@@ -133,6 +137,13 @@ pub(crate) fn verify(
         measurement: image.to_vec(),
         // An enclave started in debug mode has all-zero measurements.
         debug: image.iter().all(|&byte| byte == 0),
+        details: Details {
+            // PCR4: the id of the instance that started the enclave.
+            machine: instance.and_then(given),
+            // PCR3: that instance's IAM role.
+            launcher: role.and_then(given),
+            ..Details::default()
+        },
     })
 }
 
@@ -294,6 +305,24 @@ mod tests {
     }
 
     #[test]
+    fn a_real_document_says_which_instance_started_it() {
+        let details = real(REAL_DOCUMENT, at(REAL_TIME)).unwrap().details;
+        // PCR4 is one step of measuring the parent instance's id, which
+        // the document also gives in the clear as the start of its
+        // module id.
+        let instance = Sha384::new()
+            .chain_update([0; 48])
+            .chain_update(b"i-0918f6c55e3b61d89")
+            .finalize();
+        assert_eq!(details.machine.unwrap(), instance[..]);
+        // The instance had an IAM role.
+        assert_eq!(details.launcher.unwrap()[..4], [0x4a, 0x93, 0x29, 0xd6]);
+        assert_eq!(details.configuration, None);
+        assert_eq!(details.firmware, None);
+        assert!(details.later.is_empty());
+    }
+
+    #[test]
     fn a_real_document_altered_anywhere_is_refused() {
         for place in (0..REAL_DOCUMENT.len()).step_by(41) {
             let mut document = REAL_DOCUMENT.to_vec();
@@ -328,6 +357,8 @@ mod tests {
 
     struct Document {
         image: [u8; 48],
+        /// Registers after the image and the kernel: (number, value).
+        registers: Vec<(u64, [u8; 48])>,
         protected: Vec<u8>,
         bound: bool,
     }
@@ -336,6 +367,7 @@ mod tests {
         fn default() -> Self {
             Document {
                 image: [0x4D; 48],
+                registers: Vec::new(),
                 protected: PROTECTED_ES384.to_vec(),
                 bound: true,
             }
@@ -365,11 +397,15 @@ mod tests {
             payload.extend(text("timestamp"));
             payload.extend(head(UNSIGNED, 1_798_761_600_000));
             payload.extend(text("pcrs"));
-            payload.extend(head(MAP, 2));
+            payload.extend(head(MAP, 2 + self.registers.len() as u64));
             payload.extend(head(UNSIGNED, 0));
             payload.extend(bytes(&self.image));
             payload.extend(head(UNSIGNED, 1));
             payload.extend(bytes(&[0x11; 48]));
+            for (register, value) in &self.registers {
+                payload.extend(head(UNSIGNED, *register));
+                payload.extend(bytes(value));
+            }
             payload.extend(text("certificate"));
             payload.extend(bytes(TEST_ENCLAVE));
             payload.extend(text("cabundle"));
@@ -442,6 +478,36 @@ mod tests {
                 found: Level::Operator,
             }
         );
+    }
+
+    #[test]
+    fn the_evidence_says_more_about_the_place() {
+        // An enclave whose document carries neither register.
+        let plain = check(&Document::default().attest(b"challenge"), &operator()).unwrap();
+        assert_eq!(plain.machine(), None);
+        assert_eq!(plain.launcher(), None);
+        assert_eq!(plain.configuration(), None);
+        assert_eq!(plain.firmware(), None);
+        assert!(plain.later_measurements().is_empty());
+
+        let with = |registers: &[(u64, [u8; 48])]| {
+            let document = Document {
+                registers: registers.to_vec(),
+                ..Document::default()
+            };
+            check(&document.attest(b"challenge"), &operator())
+        };
+        let verified = with(&[(3, [0x33; 48]), (4, [0x44; 48]), (8, [0x88; 48])]).unwrap();
+        assert_eq!(verified.launcher(), Some(&[0x33; 48][..]));
+        assert_eq!(verified.machine(), Some(&[0x44; 48][..]));
+        // An instance with no role has an all-zero register.
+        let verified = with(&[(3, [0; 48]), (4, [0x44; 48])]).unwrap();
+        assert_eq!(verified.launcher(), None);
+        // A register given twice is ambiguous.
+        assert!(matches!(
+            with(&[(4, [0x44; 48]), (4, [0x45; 48])]),
+            Err(Rejection::Malformed(_))
+        ));
     }
 
     #[test]
