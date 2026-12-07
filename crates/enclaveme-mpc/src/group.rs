@@ -215,8 +215,8 @@ impl Group {
         ))?;
         match self.consider(&message, channel.peer(), dealer, party) {
             Ok((dealing, share)) => {
-                let signature =
-                    identity.sign(&[ACCEPT_LABEL, &self.id(), &dealing.id(), &[party]])?;
+                let signature = identity
+                    .sign(&[ACCEPT_LABEL, &self.id()[..], &dealing.id(), &[party]].concat())?;
                 channel.send(&[&[0][..], &signature].concat())?;
                 Ok((dealing, share))
             }

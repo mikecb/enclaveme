@@ -8,7 +8,8 @@ implemented. So far there are five:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
-3. An encrypted, authenticated channel between two programs.
+3. An encrypted, authenticated channel between two programs: a fixed
+   profile of TLS 1.3.
 4. Release (2) carried over a channel (3).
 5. Groups of parties, getting each party its share, and their acceptances.
 
@@ -557,105 +558,71 @@ depend on which parties answered (1.8).
 
 A **channel** carries messages between two programs over any connection
 that delivers bytes in order, such as TCP. Nobody else can read the
-messages, change them, replay them, reorder them or drop one from the
-middle without being noticed, and that stays true against an attacker who
-records the traffic now and has a quantum computer later.
+messages, change them, replay them, reorder them or drop any without
+being noticed, and that stays true against an attacker who records the
+traffic now and has a quantum computer later.
 
 The program that opens the connection is the **initiator**; the other is
 the **responder**. The responder always proves who it is. The initiator
 proves who it is if it has an identity, and otherwise stays anonymous.
 
-There is one version and nothing to negotiate.
+A channel is TLS 1.3 (RFC 8446) with every choice fixed in advance and
+the parties' identity keys used directly, without certificates. This
+section says which choices; it defines no cryptography of its own.
 
 ### 3.2 Notation
 
-- H, ‖ and labels are as in 1.2. Lengths written as "4 bytes" are
-  big-endian.
+- Lengths written as "4 bytes" are big-endian.
 - An **identity key** is an ML-DSA-87 key pair (FIPS 204). Its public key
-  is 2592 bytes and a signature is 4627 bytes. Signatures are over the
-  message as given, with an empty context string.
-- The **KEM** is `enclaveme-core`'s hybrid of P-384 and ML-KEM-1024
-  (algorithm id `0211`). Its public key and its ciphertext are 1665 bytes
-  each and its shared secret is 32 bytes. Reading the secret needs both
-  P-384 and ML-KEM-1024 to be broken.
-- HKDF is HKDF-SHA-512 (RFC 5869). The cipher is AES-256-GCM with a
-  12-byte nonce, a 16-byte tag and no associated data.
+  is 2592 bytes and a signature is 4627 bytes.
+- On the wire an identity public key is a SubjectPublicKeyInfo: the 22
+  bytes `30820a32300b060960864801650304031303820a2100`, which name the
+  algorithm id-ml-dsa-87, followed by the 2592 bytes of the key.
 
-### 3.3 Opening a channel
+### 3.3 The TLS profile
 
-The initiator must already know the responder's identity public key.
+The responder is the TLS server and the initiator is the TLS client. Both
+sides offer and accept exactly this, and nothing else:
 
-**1. Hello.** The initiator makes a fresh KEM key pair, which it uses for
-this channel only, and sends
+| | |
+|---|---|
+| Version | TLS 1.3 only |
+| Key exchange | `X25519MLKEM768` (RFC 10024): X25519 and ML-KEM-768 together |
+| Cipher suite | `TLS_AES_256_GCM_SHA384` |
+| Signatures | `mldsa87`, code point `0906` (draft-ietf-tls-mldsa), made with an empty context string |
+| Certificates | none: raw public keys (RFC 7250) in both directions, each an identity key as in 3.2 |
+| Application protocol (ALPN) | `enclaveme/1` |
+| Server name | not sent |
+| Resumption, session tickets, early data | not used |
 
-`hello` = `01` ‖ `auth` ‖ KEM public key (1665 bytes)
+**The initiator must already know the responder's identity public key.**
+It accepts the server's key only if it is byte for byte the key it
+expects, and then requires the TLS signature to verify under it. Nothing
+else about the key is examined: there are no names, dates or issuers.
 
-where `01` is the version, and `auth` is `01` if the initiator will prove
-an identity and `00` if not. The responder refuses any other version or
-`auth` value.
+**The responder asks for the initiator's key but does not require one.**
+An initiator with an identity presents its key and signs, as a TLS
+client. The responder accepts any well-formed identity key whose
+signature verifies, and learns from it which key the initiator holds;
+whether that key is welcome is for the responder's application to decide.
+An initiator without an identity presents nothing.
 
-**2. Reply.** The responder encapsulates to the KEM public key, giving a
-ciphertext and a shared secret, and sends the ciphertext (1665 bytes).
+The channel is open when the TLS handshake has completed on both sides.
 
-Both sides now compute the **transcript digest**
+### 3.4 Messages
 
-th = H("enclaveme/v1/channel/handshake" ‖ `hello` ‖ ciphertext ‖ responder's identity public key)
-
-and two keys of 32 bytes each:
-
-- *k*<sub>I</sub> = HKDF(salt = th, input = shared secret, info = "enclaveme/v1/channel/key/initiator")
-- *k*<sub>R</sub> = HKDF(salt = th, input = shared secret, info = "enclaveme/v1/channel/key/responder")
-
-The initiator computes th with the identity key it *expects* the responder
-to have. Everything the initiator sends from here on is encrypted under
-*k*<sub>I</sub>, and everything the responder sends under *k*<sub>R</sub>,
-as records (3.4).
-
-**3. The responder proves itself.** It sends one record holding its
-signature, with its identity key, over
-
-"enclaveme/v1/channel/responder" ‖ th
-
-The initiator opens the record and verifies the signature with the
-identity key it expects. If either fails it gives up.
-
-**4. The initiator proves itself**, if `auth` was `01`. It sends one record
-holding
-
-its identity public key (2592 bytes) ‖ its signature over ("enclaveme/v1/channel/initiator" ‖ th ‖ its identity public key)
-
-The responder opens the record and verifies the signature with the key in
-it. If either fails it gives up. It now knows which key the initiator
-holds; whether that key is welcome is for the responder's application to
-decide.
-
-If `auth` was `00`, step 4 is skipped.
-
-The channel is now open. The KEM private key and the shared secret are
-wiped.
-
-### 3.4 Records
-
-Every message, in either direction, travels as one **record**:
+Inside the TLS connection, each message in either direction is sent as:
 
 | Field | Bytes |
 |---|---|
-| length of the ciphertext | 4 |
-| ciphertext | as given |
+| length of the message | 4 |
+| message | as given |
 
-The ciphertext is the message encrypted with AES-256-GCM under the
-sender's key. The nonce is 4 zero bytes followed by an 8-byte counter. Each
-direction has its own counter, which starts at 0 and goes up by one with
-every record sent in that direction, the records of steps 3 and 4 included.
-
-- A message is at most 2<sup>20</sup> bytes, so a ciphertext is 16 to
-  2<sup>20</sup> + 16 bytes. A longer or shorter length is an error.
-- A direction carries at most 2<sup>16</sup> records. Neither side sends
-  or accepts more.
-- A connection that ends exactly between two records ends the channel.
-  A connection that ends anywhere else, a length out of range, or a
-  record that does not open is an error, and the channel is not used
-  again.
+- A message is at most 2<sup>20</sup> bytes. A longer length is an error.
+- A side that has finished sends TLS's closing alert (`close_notify`). A
+  channel that ends with that alert, between two messages, has ended. A
+  connection that ends in any other way or place is an error.
+- After any error the channel is not used again.
 
 ### 3.5 Rules for using it
 
@@ -663,121 +630,70 @@ every record sent in that direction, the records of steps 3 and 4 included.
   trusts**: a group (section 5), or its own measured image.
 - **The responder decides what an initiator may do** from the identity key
   it proved, or from the fact that it proved none.
-- **An identity key signs nothing but this specification's messages.**
-  Each of them starts with a label of its own, so one cannot be passed off
-  as another. A key that also signed other things could be led into
-  signing something that reads as one of these.
-- **The end of a channel means nothing.** There is no closing message, so
-  a connection that was cut looks the same as one that was closed. A
-  protocol on top must never treat "no more messages" as an answer.
+- **An identity key signs nothing but TLS handshakes of this profile and
+  the messages of section 5.** Each starts with a fixed text of its own,
+  so one cannot be passed off as another. A key that also signed other
+  things could be led into signing something that reads as one of these.
 - **Time limits are the caller's.** The channel waits as long as the
   connection underneath lets it.
 
 ### 3.6 Why it holds
 
-The shape is that of SIGMA-I (Krawczyk, CRYPTO 2003). Each side signs the
-transcript, and the proofs travel encrypted under keys that only the two
-ends hold, which does the work of SIGMA's MAC. A KEM stands where SIGMA
-has Diffie–Hellman.
+Because TLS 1.3 holds. Its handshake and record protection have been
+analysed and reviewed far more than anything written for this crate could
+be, and the profile above removes choices rather than adding mechanisms.
+What the profile contributes:
 
-**Only the two ends hold the keys.** The shared secret is encapsulated to a
-KEM key whose private half exists only in the initiator, for the length of
-the handshake. Someone in the middle who swaps the KEM key or the
-ciphertext for their own changes th. The responder's signature is over th,
-and the responder only ever signs a th that contains a ciphertext it made
-itself. So when the initiator accepts the signature, the holder of the
-responder's identity key made the ciphertext for exactly the KEM key the
-initiator sent, and no one else knows the secret inside it.
+**The initiator talks to the holder of the key it expects, or to nobody.**
+The server's key must equal the expected key exactly, and TLS requires
+the server to sign the handshake with it.
 
-**The initiator's proof cannot be moved or borrowed.** Its signature covers
-th, so it is good for this handshake only, and covers its own public key.
-It travels encrypted under *k*<sub>I</sub>, which someone in the middle
-does not have, so they cannot replace it with a signature of their own and
-have the responder believe it is talking to them while the keys belong to
-someone else.
+**The responder knows which key the initiator holds**, when it presented
+one: TLS requires the client to sign the handshake with it. An anonymous
+initiator is one consistent stranger for the life of the channel.
 
-**An anonymous initiator is one consistent stranger.** The responder
-learns nothing about who it is, only that every record came from whoever
-sent the hello.
+**Recorded traffic stays secret from a quantum computer.** The only key
+exchange allowed is a hybrid: reading the traffic needs both X25519 and
+ML-KEM-768 to be broken. Its keys are fresh for each channel, so stealing
+an identity key later opens no past traffic.
 
-**Messages cannot be changed, replayed, reordered or dropped from the
-middle.** Each record is authenticated, and its nonce is its position in
-the stream. A record in the wrong place does not open. The two directions
-use different keys, so a record cannot be turned around and sent back.
+**Nobody can pose as a party, even with a quantum computer**, short of
+breaking ML-DSA-87: it is the only signature either side accepts.
 
-**Old traffic stays secret.** The KEM key pair is used once and wiped.
-Identity keys only sign. Someone who steals an identity key later can pose
-as its owner from then on, but learns nothing about channels already
-closed.
+**No downgrade.** Each list above has one entry, so there is nothing
+weaker to be talked down to.
 
-**No downgrade.** There is one version and one choice of algorithms, and
-the version and `auth` bytes are inside th.
-
-**How much one key encrypts.** At most 2<sup>16</sup> records of at most
-2<sup>20</sup> bytes: 2<sup>32</sup> cipher blocks under one key, with
-nonces that never repeat. TLS 1.3 allows AES-GCM about 2<sup>34.5</sup>
-blocks under one key (RFC 8446, 5.5); this is well inside that.
+**The end of a channel is authenticated.** TLS's closing alert cannot be
+forged, so messages cannot be cut off the end without it showing.
 
 ### 3.7 What it does not give
 
-- **It has not been analysed by anyone else.** It was designed for this
-  crate. The pieces are standard and the shape is a well-studied one, but
-  nobody has proved or reviewed this exact protocol.
+- **The key exchange is one step below the rest of the project.**
+  ML-KEM-768 with X25519 is security category 3; elsewhere the default is
+  category 5 (ML-KEM-1024 with P-384). RFC 10024 defines the category 5
+  group, but the TLS library used does not offer it yet. A share on its
+  way to an attested enclave is not affected: it is also encrypted to the
+  enclave's own key (section 2). A share on its way from the dealer to a
+  party (section 5) has the channel's protection only.
 - **Authentication is post-quantum but not hybrid.** It rests on ML-DSA-87
-  and SHA-512 alone. Secrecy is hybrid.
+  alone. Secrecy is hybrid.
+- **ML-DSA in TLS 1.3 is not yet an RFC.** The signature scheme is
+  specified in an IETF draft that has been submitted for publication.
 - **An identity key says who, not what.** It does not show what code the
   other side runs or where. Identity keys vouched for by hardware evidence
   come later (DESIGN.md, 7.5).
 - **It hides content only.** Message lengths, timing, and the fact that two
   machines are talking are visible.
-- **No closing message** (3.5), no resuming a channel, no changing keys
-  part way.
 - **It does not protect an identity key.** Where the key lives is the
   owner's choice; the implementation asks only for something that signs.
 
-### 3.8 Test vector
+### 3.8 Implementation
 
-The handshake uses fresh randomness on both sides, so the vector covers
-what both sides must compute alike: the transcript digest, the keys and
-the records. `reference/party_v1.py` is a second, independent
-implementation that prints it.
-
-The inputs are taken, in this order, from the byte stream
-H("enclaveme/v1/channel/test" ‖ *k*) for *k* = 0, 1, 2, … (*k* as 8
-bytes): a KEM public key (1665 bytes), a ciphertext (1665), a responder
-identity public key (2592) and a shared secret (32). They are not valid
-keys; nothing here needs them to be. `auth` is `00`.
-
-Transcript digest th:
-
-```
-ea8f7e675d7287c96eea2c18805e5a46b640dbaf28a3fdcbf27e2549df236b3c
-ed64ecc07baa75b8b890f2711d81676de1cf4d8d9309c8ab62a85bbe0761de3e
-```
-
-Initiator's key:
-
-```
-96f5574035c75c53ee787feb1eaa7d7b45189745ce6bc65a42d1aa002c19a370
-```
-
-Responder's key:
-
-```
-e7750fe84b4aec7b36fdba102ac348a947ebc21ac9e01d1c7e65c080b9a043d0
-```
-
-The initiator's first record, carrying "enclaveme" (ASCII):
-
-```
-000000199f41981ac2200e7d9506d45455aa966c673e4eef024a63af92
-```
-
-The responder's second record, carrying an empty message:
-
-```
-0000001069ec98bdcecb6556bd93c9097eff4ee8
-```
+`enclaveme_mpc::channel` uses rustls with the aws-lc-rs provider for the
+handshake, the key exchange and the record layer. Signatures are made by
+whatever holds the identity key and are verified by the provider. The
+crate's own code is the configuration above, the check that a key is the
+expected one, and the message lengths of 3.4.
 
 ## 4. Release over a channel, version 1
 
@@ -988,7 +904,9 @@ and shares that pass lie on one polynomial (1.8).
 ### 5.8 Test vector
 
 For the group with *t* = 2, *n* = 3 and, as its three keys, 2592 bytes of
-`01`, of `02` and of `03` (not valid keys; nothing here needs them to be):
+`01`, of `02` and of `03` (not valid keys; nothing here needs them to be).
+`reference/party_v1.py` is a second, independent implementation that
+prints it.
 
 Group id:
 

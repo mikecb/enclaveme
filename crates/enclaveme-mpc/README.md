@@ -87,10 +87,16 @@ channel.send(b"hello")?;
 ```
 
 It runs over anything that carries bytes in order, such as a `TcpStream`.
-Keys are agreed with ML-KEM-1024 and P-384 together, both sides sign with
-ML-DSA-87, and messages are encrypted with AES-256-GCM. **The protocol is our
-own design** (section 3 of [SPEC.md](SPEC.md)), built from standard parts in a
-well-studied shape, and nobody else has analysed it.
+It is TLS 1.3, through `rustls`, with every choice fixed (section 3 of
+[SPEC.md](SPEC.md)): keys are agreed with ML-KEM-768 and X25519 together,
+identity keys are ML-DSA-87 and are used directly in place of certificates,
+and messages are encrypted with AES-256-GCM. Two things to know:
+
+- The key exchange is one security category below the project's default
+  (ML-KEM-768 where the rest uses ML-KEM-1024), because that is what the TLS
+  library offers today.
+- `rustls` gets its cryptography from `aws-lc-rs`, which is C and assembly.
+  This is the one crate in the project that needs a C compiler to build.
 
 ## Getting shares to the parties
 

@@ -6,6 +6,12 @@
 //! replay or reorder them, including someone who records the traffic now
 //! and has a quantum computer later.
 //!
+//! It is TLS 1.3, by `rustls`, with every choice fixed: X25519 and
+//! ML-KEM-768 together for the keys, ML-DSA-87 identity keys used directly
+//! in place of certificates, and AES-256-GCM. This module is the
+//! configuration and the check that the other side holds the expected key;
+//! the cryptography is the library's.
+//!
 //! The side that opens the connection calls [`Channel::connect`] with the
 //! identity key it expects the other side to have. The other side calls
 //! [`Channel::accept`] with its [`Identity`]. The side that connects may
@@ -35,18 +41,26 @@
 //! # Rules for using it
 //!
 //! - Get the other side's identity key from somewhere you trust.
-//! - The end of a channel means nothing: a cut connection looks the same as
-//!   a closed one. Never treat "no more messages" as an answer.
+//! - Use an identity key for nothing else.
 //! - Time limits are yours to set, on the connection underneath.
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
+use std::sync::Arc;
 
-use aes_gcm::aead::{Aead as _, KeyInit as _};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use enclaveme_core::{Algorithm, Error, KemAlgorithm, Result, SigAlgorithm, soft};
-use hkdf::Hkdf;
-use sha2::{Digest as _, Sha512};
+use enclaveme_core::{Error, Result};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{AlwaysResolvesClientRawPublicKeys, ResolvesClientCert, Resumption};
+use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
+use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
+use rustls::sign::{CertifiedKey, Signer, SigningKey};
+use rustls::{
+    CertificateError, ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct,
+    DistinguishedName, NamedGroup, PeerMisbehaved, ServerConfig, ServerConnection,
+    SignatureAlgorithm, SignatureScheme, StreamOwned,
+};
 use zeroize::Zeroizing;
 
 /// Length of an identity public key (ML-DSA-87), in bytes.
@@ -56,28 +70,23 @@ pub const SIGNATURE_LEN: usize = 4627;
 /// The longest message a channel carries, in bytes.
 pub const MAX_MESSAGE_LEN: usize = 1 << 20;
 
-const VERSION: u8 = 1;
-const SIGNATURE: SigAlgorithm = SigAlgorithm::MlDsa87;
-const KEM: KemAlgorithm = KemAlgorithm::HybridP384MlKem1024;
-const KEM_LEN: usize = 1665; // public key and ciphertext alike
-const HELLO_LEN: usize = 2 + KEM_LEN;
-const TAG_LEN: usize = 16;
-const MAX_RECORDS: u64 = 1 << 16;
+/// What comes before an ML-DSA-87 public key in its SubjectPublicKeyInfo.
+const SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+];
+const SCHEME: SignatureScheme = SignatureScheme::ML_DSA_87;
+const GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
+const ALPN: &[u8] = b"enclaveme/1";
 
-const HANDSHAKE_LABEL: &[u8] = b"enclaveme/v1/channel/handshake";
-const INITIATOR_KEY_LABEL: &[u8] = b"enclaveme/v1/channel/key/initiator";
-const RESPONDER_KEY_LABEL: &[u8] = b"enclaveme/v1/channel/key/responder";
-const INITIATOR_LABEL: &[u8] = b"enclaveme/v1/channel/initiator";
-const RESPONDER_LABEL: &[u8] = b"enclaveme/v1/channel/responder";
-
-type Signer = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
+type Sign = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
 
 /// A long-term identity: an ML-DSA-87 public key and something that signs
 /// with its private half.
 ///
-/// Use the key for nothing else. Everything this crate signs with it starts
-/// with a label of its own; a key that also signs other things could be
-/// led into signing something that reads as one of these messages.
+/// Use the key for nothing else. Everything this crate has it sign starts
+/// with a fixed text of its own; a key that also signs other things could
+/// be led into signing something that reads as one of these messages.
 ///
 /// The private key can live anywhere, for example in the machine's own
 /// enclave:
@@ -86,26 +95,26 @@ type Signer = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
 /// let key = enclaveme::detect()?.signing_key("identity")?; // ML-DSA-87
 /// let identity = Identity::new(key.public_key().as_bytes(), move |message| key.sign(message))?;
 /// ```
+#[derive(Clone)]
 pub struct Identity {
-    public_key: Vec<u8>,
-    sign: Box<Signer>,
+    public_key: Arc<[u8]>,
+    sign: Arc<Sign>,
 }
 
 impl Identity {
     /// An identity with this ML-DSA-87 public key, whose signatures `sign`
-    /// makes.
+    /// makes. Signatures are over the message as given, with an empty
+    /// context string.
     pub fn new(
         public_key: &[u8],
         sign: impl Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<Self> {
         if public_key.len() != IDENTITY_KEY_LEN {
-            return Err(Error::InvalidInput(
-                "an identity key is an ML-DSA-87 public key",
-            ));
+            return Err(NOT_A_KEY);
         }
         Ok(Identity {
-            public_key: public_key.to_vec(),
-            sign: Box::new(sign),
+            public_key: public_key.into(),
+            sign: Arc::new(sign),
         })
     }
 
@@ -114,14 +123,20 @@ impl Identity {
         &self.public_key
     }
 
-    pub(crate) fn sign(&self, parts: &[&[u8]]) -> Result<Vec<u8>> {
-        let signature = (self.sign)(&parts.concat())?;
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let signature = (self.sign)(message)?;
         if signature.len() != SIGNATURE_LEN {
             return Err(Error::InvalidInput(
                 "the identity did not make an ML-DSA-87 signature",
             ));
         }
         Ok(signature)
+    }
+
+    /// The identity as TLS presents it: its key, and the means to sign.
+    fn certified(&self) -> Arc<CertifiedKey> {
+        let key = CertificateDer::from(spki(&self.public_key));
+        Arc::new(CertifiedKey::new(vec![key], Arc::new(TlsKey(self.clone()))))
     }
 }
 
@@ -131,101 +146,326 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// Checks a signature made by the identity with this public key.
+const NOT_A_KEY: Error = Error::InvalidInput("an identity key is an ML-DSA-87 public key");
+
+/// An identity public key as it travels in TLS (3.2).
+fn spki(public_key: &[u8]) -> Vec<u8> {
+    [&SPKI_PREFIX[..], public_key].concat()
+}
+
+/// The identity public key in what a TLS peer presented, if that is what
+/// it is.
+fn identity_key(presented: &[u8]) -> Option<&[u8]> {
+    let key = presented.strip_prefix(&SPKI_PREFIX)?;
+    (key.len() == IDENTITY_KEY_LEN).then_some(key)
+}
+
+/// An [`Identity`] signing a TLS handshake.
+#[derive(Debug)]
+struct TlsKey(Identity);
+
+impl SigningKey for TlsKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        offered
+            .contains(&SCHEME)
+            .then(|| Box::new(TlsKey(self.0.clone())) as Box<dyn Signer>)
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        Some(SubjectPublicKeyInfoDer::from(spki(&self.0.public_key)))
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::Unknown(0) // as rustls's own ML-DSA keys report
+    }
+}
+
+impl Signer for TlsKey {
+    fn sign(&self, message: &[u8]) -> core::result::Result<Vec<u8>, rustls::Error> {
+        self.0
+            .sign(message)
+            .map_err(|error| rustls::Error::General(error.to_string()))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SCHEME
+    }
+}
+
+/// Checks a signature made by the identity with this public key over the
+/// concatenation of `parts`.
 pub(crate) fn verify(public_key: &[u8], parts: &[&[u8]], signature: &[u8]) -> Result<()> {
-    soft::verify(SIGNATURE, public_key, &parts.concat(), signature)
+    enclaveme_core::soft::verify(
+        enclaveme_core::SigAlgorithm::MlDsa87,
+        public_key,
+        &parts.concat(),
+        signature,
+    )
 }
 
-/// One direction of a channel: its key and how many records it has carried.
-struct Half {
-    cipher: Aes256Gcm,
-    records: u64,
-}
-
-impl Half {
-    fn new(key: &[u8; 32]) -> Self {
-        Half {
-            cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key)),
-            records: 0,
-        }
-    }
-
-    /// The nonce of the next record, which is then counted as used.
-    fn next(&mut self) -> Result<[u8; 12]> {
-        if self.records >= MAX_RECORDS {
-            return Err(Error::InvalidInput(
-                "the channel has carried all the messages it may",
-            ));
-        }
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&self.records.to_be_bytes());
-        self.records += 1;
-        Ok(nonce)
-    }
-
-    fn seal(&mut self, message: &[u8]) -> Result<Vec<u8>> {
-        if message.len() > MAX_MESSAGE_LEN {
-            return Err(Error::InvalidInput("the message is too long for a channel"));
-        }
-        let nonce = self.next()?;
-        let ciphertext = self
-            .cipher
-            .encrypt(&Nonce::from(nonce), message)
-            .map_err(|_| Error::InvalidInput("the message could not be encrypted"))?;
-        let mut record = Vec::with_capacity(4 + ciphertext.len());
-        record.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
-        record.extend_from_slice(&ciphertext);
-        Ok(record)
-    }
-
-    fn open(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let nonce = self.next()?;
-        self.cipher
-            .decrypt(&Nonce::from(nonce), ciphertext)
-            .map(Zeroizing::new)
-            .map_err(|_| BROKEN)
-    }
-}
-
-const BROKEN: Error = Error::InvalidInput("a channel record did not open");
-const CLOSED: Error = Error::InvalidInput("the channel has failed and cannot be used");
-
-/// The transcript digest of a handshake (3.3).
-fn transcript(hello: &[u8], ciphertext: &[u8], responder: &[u8]) -> [u8; 64] {
-    let mut hash = Sha512::new();
-    hash.update(HANDSHAKE_LABEL);
-    hash.update(hello);
-    hash.update(ciphertext);
-    hash.update(responder);
-    hash.finalize().into()
-}
-
-/// The two directions' keys: the initiator's, then the responder's.
-fn keys(th: &[u8; 64], shared: &[u8; 32]) -> [Zeroizing<[u8; 32]>; 2] {
-    let kdf = Hkdf::<Sha512>::new(Some(th), shared);
-    [INITIATOR_KEY_LABEL, RESPONDER_KEY_LABEL].map(|label| {
-        let mut key = Zeroizing::new([0u8; 32]);
-        kdf.expand(label, key.as_mut_slice())
-            .expect("32 bytes is far below the HKDF length limit");
-        key
+/// The one choice of algorithms a channel allows (3.3).
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
     })
 }
 
-/// The two directions: the initiator's, then the responder's.
-fn halves(th: &[u8; 64], shared: &[u8; 32]) -> (Half, Half) {
-    let [initiator, responder] = keys(th, shared);
-    (Half::new(&initiator), Half::new(&responder))
+/// Verifies a TLS 1.3 handshake signature made with an identity key.
+fn handshake_signature(
+    message: &[u8],
+    key: &CertificateDer<'_>,
+    signature: &DigitallySignedStruct,
+) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+    if signature.scheme != SCHEME {
+        return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+    verify_tls13_signature_with_raw_key(
+        message,
+        &SubjectPublicKeyInfoDer::from(key.as_ref()),
+        signature,
+        &aws_lc_rs::default_provider().signature_verification_algorithms,
+    )
 }
 
+fn no_tls12() -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+    Err(rustls::Error::General("TLS 1.2 is not used".into()))
+}
+
+/// The initiator's check of the responder: it presents exactly the key the
+/// initiator expects.
+#[derive(Debug)]
+struct ExpectedResponder(Vec<u8>);
+
+impl ServerCertVerifier for ExpectedResponder {
+    fn verify_server_cert(
+        &self,
+        presented: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> core::result::Result<ServerCertVerified, rustls::Error> {
+        if presented.as_ref() != self.0 || !others.is_empty() {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        no_tls12()
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        key: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        handshake_signature(message, key, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SCHEME]
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// The responder's check of an initiator that presents a key: it is an
+/// identity key, and (by the signature TLS then requires) the initiator
+/// holds it. Whose key it is, is for the application.
+#[derive(Debug)]
+struct AnyInitiator;
+
+impl ClientCertVerifier for AnyInitiator {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        presented: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> core::result::Result<ClientCertVerified, rustls::Error> {
+        if identity_key(presented).is_none() || !others.is_empty() {
+            return Err(CertificateError::BadEncoding.into());
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        no_tls12()
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        key: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        handshake_signature(message, key, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SCHEME]
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// An initiator with no identity. It still says that a raw public key is
+/// the only kind it could present, as the responder requires, and then
+/// presents none.
+#[derive(Debug)]
+struct Anonymous;
+
+impl ResolvesClientCert for Anonymous {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+
+    fn has_certs(&self) -> bool {
+        false
+    }
+}
+
+fn client_config(responder: &[u8], identity: Option<&Identity>) -> Result<ClientConfig> {
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
+        .dangerous() // "dangerous" because the check of the server is ours: see ExpectedResponder
+        .with_custom_certificate_verifier(Arc::new(ExpectedResponder(spki(responder))));
+    let mut config = match identity {
+        Some(identity) => config.with_client_cert_resolver(Arc::new(
+            AlwaysResolvesClientRawPublicKeys::new(identity.certified()),
+        )),
+        None => config.with_client_cert_resolver(Arc::new(Anonymous)),
+    };
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.enable_sni = false;
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+fn server_config(identity: &Identity) -> Result<ServerConfig> {
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
+        .with_client_cert_verifier(Arc::new(AnyInitiator))
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
+            identity.certified(),
+        )));
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.send_tls13_tickets = 0;
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    Ok(config)
+}
+
+/// Runs the TLS handshake to its end and checks that it settled on what
+/// the profile says.
+fn handshake<D>(connection: &mut ConnectionCommon<D>, stream: &mut impl ReadWrite) -> Result<()> {
+    while connection.is_handshaking() {
+        connection.complete_io(stream).map_err(io)?;
+    }
+    while connection.wants_write() {
+        connection.write_tls(stream).map_err(io)?;
+    }
+    stream.flush().map_err(io)?;
+
+    let group = connection
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
+    if group != Some(GROUP) || connection.alpn_protocol() != Some(ALPN) {
+        return Err(Error::InvalidInput(
+            "the other side is not speaking this channel's protocol",
+        ));
+    }
+    Ok(())
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// Something rustls or the connection under it reported.
 fn io(error: std::io::Error) -> Error {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<rustls::Error>())
+    {
+        let inner = error.into_inner().expect("checked just above");
+        return tls(*inner.downcast().expect("checked just above"));
+    }
     Error::Backend(Box::new(error))
 }
 
+fn tls(error: rustls::Error) -> Error {
+    match error {
+        // The other side is not who it should be, or cannot prove it.
+        rustls::Error::InvalidCertificate(_) => Error::VerificationFailed,
+        other => Error::Backend(Box::new(other)),
+    }
+}
+
+/// The TLS connection of either side.
+enum Tls<S: Read + Write> {
+    Initiator(StreamOwned<ClientConnection, S>),
+    Responder(StreamOwned<ServerConnection, S>),
+}
+
+impl<S: Read + Write> Tls<S> {
+    fn stream(&mut self) -> &mut dyn ReadWrite {
+        match self {
+            Tls::Initiator(stream) => stream,
+            Tls::Responder(stream) => stream,
+        }
+    }
+
+    /// Says goodbye, without waiting for an answer.
+    fn close(&mut self) {
+        fn close<D>(connection: &mut ConnectionCommon<D>, stream: &mut impl ReadWrite) {
+            connection.send_close_notify();
+            while connection.wants_write() && connection.write_tls(stream).is_ok() {}
+            let _ = stream.flush();
+        }
+        match self {
+            Tls::Initiator(stream) => close(&mut stream.conn, &mut stream.sock),
+            Tls::Responder(stream) => close(&mut stream.conn, &mut stream.sock),
+        }
+    }
+}
+
+const CLOSED: Error = Error::InvalidInput("the channel has failed and cannot be used");
+
 /// An open channel over the connection `S`.
-pub struct Channel<S> {
-    stream: S,
-    sending: Half,
-    receiving: Half,
+///
+/// Dropping it tells the other side that it has ended.
+pub struct Channel<S: Read + Write> {
+    tls: Tls<S>,
     peer: Option<Vec<u8>>,
     failed: bool,
 }
@@ -238,41 +478,19 @@ impl<S: Read + Write> Channel<S> {
     /// the holder of that key.
     pub fn connect(mut stream: S, responder: &[u8], identity: Option<&Identity>) -> Result<Self> {
         if responder.len() != IDENTITY_KEY_LEN {
-            return Err(Error::InvalidInput(
-                "an identity key is an ML-DSA-87 public key",
-            ));
+            return Err(NOT_A_KEY);
         }
-        let seed = soft::random_seed()?;
-        let mut hello = Vec::with_capacity(HELLO_LEN);
-        hello.push(VERSION);
-        hello.push(u8::from(identity.is_some()));
-        hello.extend_from_slice(&soft::public_key(Algorithm::Kem(KEM), &seed)?);
-        stream.write_all(&hello).map_err(io)?;
-        stream.flush().map_err(io)?;
-
-        let mut ciphertext = [0u8; KEM_LEN];
-        stream.read_exact(&mut ciphertext).map_err(io)?;
-        // A ciphertext that cannot be used did not come from the responder.
-        let shared =
-            soft::decapsulate(KEM, &seed, &ciphertext).map_err(|_| Error::VerificationFailed)?;
-        let th = transcript(&hello, &ciphertext, responder);
-        let (sending, receiving) = halves(&th, shared.as_bytes());
-        let mut channel = Channel {
-            stream,
-            sending,
-            receiving,
+        let config = client_config(responder, identity)?;
+        // TLS wants a name for the server. None is sent or checked: the
+        // server is known by its key.
+        let name = ServerName::try_from("responder.invalid").expect("a valid DNS name");
+        let mut connection = ClientConnection::new(Arc::new(config), name).map_err(tls)?;
+        handshake(&mut connection, &mut stream)?;
+        Ok(Channel {
+            tls: Tls::Initiator(StreamOwned::new(connection, stream)),
             peer: Some(responder.to_vec()),
             failed: false,
-        };
-
-        let signature = channel.proof()?;
-        verify(responder, &[RESPONDER_LABEL, &th], &signature)?;
-
-        if let Some(identity) = identity {
-            let signature = identity.sign(&[INITIATOR_LABEL, &th, identity.public_key()])?;
-            channel.send(&[identity.public_key(), &signature].concat())?;
-        }
-        Ok(channel)
+        })
     }
 
     /// Answers a channel opened over `stream`, proving `identity` to the
@@ -282,40 +500,18 @@ impl<S: Read + Write> Channel<S> {
     /// proved, if any. Whether that one is welcome is for the caller to
     /// decide.
     pub fn accept(mut stream: S, identity: &Identity) -> Result<Self> {
-        let mut hello = [0u8; HELLO_LEN];
-        stream.read_exact(&mut hello).map_err(io)?;
-        if hello[0] != VERSION {
-            return Err(Error::InvalidInput("unknown channel version"));
-        }
-        let proves = match hello[1] {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::InvalidInput("malformed channel hello")),
-        };
-        let (ciphertext, shared) = soft::encapsulate(KEM, &hello[2..])?;
-        let th = transcript(&hello, &ciphertext, identity.public_key());
-        let (receiving, sending) = halves(&th, shared.as_bytes());
-        let signature = identity.sign(&[RESPONDER_LABEL, &th])?;
-
-        stream.write_all(&ciphertext).map_err(io)?;
-        let mut channel = Channel {
-            stream,
-            sending,
-            receiving,
-            peer: None,
+        let config = server_config(identity)?;
+        let mut connection = ServerConnection::new(Arc::new(config)).map_err(tls)?;
+        handshake(&mut connection, &mut stream)?;
+        let peer = connection
+            .peer_certificates()
+            .and_then(|presented| identity_key(presented.first()?))
+            .map(<[u8]>::to_vec);
+        Ok(Channel {
+            tls: Tls::Responder(StreamOwned::new(connection, stream)),
+            peer,
             failed: false,
-        };
-        channel.send(&signature)?;
-
-        if proves {
-            let proof = channel.proof()?;
-            let (key, signature) = proof
-                .split_at_checked(IDENTITY_KEY_LEN)
-                .ok_or(Error::VerificationFailed)?;
-            verify(key, &[INITIATOR_LABEL, &th, key], signature)?;
-            channel.peer = Some(key.to_vec());
-        }
-        Ok(channel)
+        })
     }
 
     /// The identity key the other side proved. Always present on the side
@@ -330,45 +526,39 @@ impl<S: Read + Write> Channel<S> {
         if self.failed {
             return Err(CLOSED);
         }
-        let record = self.sending.seal(message)?;
-        let sent = self
-            .stream
-            .write_all(&record)
-            .and_then(|()| self.stream.flush());
+        if message.len() > MAX_MESSAGE_LEN {
+            return Err(Error::InvalidInput("the message is too long for a channel"));
+        }
+        let stream = self.tls.stream();
+        let sent = stream
+            .write_all(&(message.len() as u32).to_be_bytes())
+            .and_then(|()| stream.write_all(message))
+            .and_then(|()| stream.flush());
         sent.map_err(|error| {
             self.failed = true;
             io(error)
         })
     }
 
-    /// Waits for the next message. `None` means the connection ended
-    /// between messages, which says nothing about why.
+    /// Waits for the next message. `None` means the other side ended the
+    /// channel. A connection that is cut instead is an error.
     pub fn receive(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
         if self.failed {
             return Err(CLOSED);
         }
-        let received = self.read_record();
+        let received = self.read_message();
         if received.is_err() {
             self.failed = true;
         }
         received
     }
 
-    /// A record of the handshake. If it is missing or does not open, the
-    /// other side is not who it should be.
-    fn proof(&mut self) -> Result<Zeroizing<Vec<u8>>> {
-        match self.receive() {
-            Ok(Some(proof)) => Ok(proof),
-            Ok(None) | Err(Error::InvalidInput(_)) => Err(Error::VerificationFailed),
-            Err(other) => Err(other),
-        }
-    }
-
-    fn read_record(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    fn read_message(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let stream = self.tls.stream();
         let mut length = [0u8; 4];
         let mut have = 0;
         while have < length.len() {
-            match self.stream.read(&mut length[have..]) {
+            match stream.read(&mut length[have..]) {
                 Ok(0) if have == 0 => return Ok(None),
                 Ok(0) => return Err(io(ErrorKind::UnexpectedEof.into())),
                 Ok(count) => have += count,
@@ -377,16 +567,24 @@ impl<S: Read + Write> Channel<S> {
             }
         }
         let length = u32::from_be_bytes(length) as usize;
-        if !(TAG_LEN..=MAX_MESSAGE_LEN + TAG_LEN).contains(&length) {
-            return Err(BROKEN);
+        if length > MAX_MESSAGE_LEN {
+            return Err(Error::InvalidInput("a channel message is too long"));
         }
-        let mut ciphertext = vec![0u8; length];
-        self.stream.read_exact(&mut ciphertext).map_err(io)?;
-        self.receiving.open(&ciphertext).map(Some)
+        let mut message = Zeroizing::new(vec![0u8; length]);
+        stream.read_exact(&mut message).map_err(io)?;
+        Ok(Some(message))
     }
 }
 
-impl<S> fmt::Debug for Channel<S> {
+impl<S: Read + Write> Drop for Channel<S> {
+    fn drop(&mut self) {
+        if !self.failed {
+            self.tls.close();
+        }
+    }
+}
+
+impl<S: Read + Write> fmt::Debug for Channel<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Channel")
             .field("authenticated_peer", &self.peer.is_some())
@@ -401,14 +599,16 @@ pub(crate) mod testing {
     use std::io;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
+    use enclaveme_core::{SigAlgorithm, soft};
+
     use super::*;
 
     /// A fresh identity whose private key is in this process.
     pub(crate) fn identity() -> Identity {
         let seed = soft::random_seed().unwrap();
-        let public_key = soft::public_key(SIGNATURE.into(), &seed).unwrap();
+        let public_key = soft::public_key(SigAlgorithm::MlDsa87.into(), &seed).unwrap();
         Identity::new(&public_key, move |message| {
-            soft::sign(SIGNATURE, &seed, message)
+            soft::sign(SigAlgorithm::MlDsa87, &seed, message)
         })
         .unwrap()
     }
@@ -427,7 +627,8 @@ pub(crate) mod testing {
     impl End {
         /// Changes what this end writes on its way to the other. The
         /// function is given the number of each write, from 0, and its
-        /// bytes.
+        /// bytes. Writing nothing looks, to the other end, like the
+        /// connection being cut.
         pub(crate) fn meddling(
             mut self,
             meddle: impl FnMut(usize, &mut Vec<u8>) + Send + 'static,
@@ -513,69 +714,53 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::testing::{connection, identity, open_over, pair};
+    use super::testing::{End, connection, identity, open_over, pair};
     use super::*;
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    /// The byte stream of SPEC.md, 3.8.
-    fn stream(mut length: usize) -> impl FnMut(usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut block = 0u64;
-        while bytes.len() < length {
-            let mut hash = Sha512::new();
-            hash.update(b"enclaveme/v1/channel/test");
-            hash.update(block.to_be_bytes());
-            bytes.extend_from_slice(&hash.finalize());
-            block += 1;
-        }
-        length = 0;
-        move |count| {
-            length += count;
-            bytes[length - count..length].to_vec()
+    fn common(channel: &Channel<End>) -> &rustls::CommonState {
+        match &channel.tls {
+            Tls::Initiator(stream) => &stream.conn,
+            Tls::Responder(stream) => &stream.conn,
         }
     }
 
     #[test]
-    fn matches_the_specification_vector() {
-        let mut take = stream(2 * KEM_LEN + IDENTITY_KEY_LEN + 32);
-        let (kem_key, ciphertext, responder) =
-            (take(KEM_LEN), take(KEM_LEN), take(IDENTITY_KEY_LEN));
-        let shared: [u8; 32] = take(32).try_into().unwrap();
+    fn a_key_travels_as_the_specification_says() {
+        let hex: String = SPKI_PREFIX.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "30820a32300b060960864801650304031303820a2100");
+        let key = [7u8; IDENTITY_KEY_LEN];
+        let presented = spki(&key);
+        // The two lengths inside the prefix are those of what follows them.
+        assert_eq!(presented.len() - 4, 0x0a32);
+        assert_eq!(key.len() + 1, 0x0a21);
+        assert_eq!(identity_key(&presented), Some(&key[..]));
+        assert_eq!(identity_key(&presented[1..]), None);
+        assert_eq!(identity_key(&presented[..presented.len() - 1]), None);
+        assert_eq!(identity_key(&[&presented[..], &[0]].concat()), None);
+    }
 
-        let hello = [&[VERSION, 0][..], &kem_key].concat();
-        let th = transcript(&hello, &ciphertext, &responder);
-        assert_eq!(
-            hex(&th),
-            "ea8f7e675d7287c96eea2c18805e5a46b640dbaf28a3fdcbf27e2549df236b3c\
-             ed64ecc07baa75b8b890f2711d81676de1cf4d8d9309c8ab62a85bbe0761de3e"
-        );
-
-        let [initiator, responder] = keys(&th, &shared);
-        assert_eq!(
-            hex(initiator.as_slice()),
-            "96f5574035c75c53ee787feb1eaa7d7b45189745ce6bc65a42d1aa002c19a370"
-        );
-        assert_eq!(
-            hex(responder.as_slice()),
-            "e7750fe84b4aec7b36fdba102ac348a947ebc21ac9e01d1c7e65c080b9a043d0"
-        );
-
-        let mut initiator = Half::new(&initiator);
-        assert_eq!(
-            hex(&initiator.seal(b"enclaveme").unwrap()),
-            "000000199f41981ac2200e7d9506d45455aa966c673e4eef024a63af92"
-        );
-        let mut responder = Half::new(&responder);
-        responder.records = 1;
-        assert_eq!(
-            hex(&responder.seal(b"").unwrap()),
-            "0000001069ec98bdcecb6556bd93c9097eff4ee8"
-        );
+    #[test]
+    fn a_channel_is_what_the_profile_says() {
+        let party = identity();
+        let (near, far) = pair(None, &party);
+        for side in [&near, &far] {
+            let side = common(side);
+            assert_eq!(
+                side.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                side.negotiated_key_exchange_group().unwrap().name(),
+                NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                side.negotiated_cipher_suite().unwrap().suite(),
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            );
+            assert_eq!(side.alpn_protocol(), Some(&b"enclaveme/1"[..]));
+        }
     }
 
     #[test]
@@ -593,8 +778,10 @@ mod tests {
         assert_eq!(**near.receive().unwrap().unwrap(), *b"two");
 
         let longest = vec![0xa5; MAX_MESSAGE_LEN];
-        far.send(&longest).unwrap();
-        assert_eq!(**near.receive().unwrap().unwrap(), *longest);
+        std::thread::scope(|scope| {
+            scope.spawn(|| far.send(&longest).unwrap());
+            assert_eq!(**near.receive().unwrap().unwrap(), *longest);
+        });
         assert!(far.send(&[0; MAX_MESSAGE_LEN + 1]).is_err());
 
         drop(near);
@@ -613,14 +800,15 @@ mod tests {
     #[test]
     fn another_responder_is_caught() {
         let (expected, actual) = (identity(), identity());
-        let (near, _) = open_over(connection(), expected.public_key(), None, &actual);
+        let (near, far) = open_over(connection(), expected.public_key(), None, &actual);
         assert!(matches!(near, Err(Error::VerificationFailed)));
+        assert!(far.is_err());
     }
 
     /// Claims `claimed`'s public key and signs with its own.
     fn impostor(claimed: &Identity) -> Identity {
         let own = identity();
-        Identity::new(claimed.public_key(), move |message| own.sign(&[message])).unwrap()
+        Identity::new(claimed.public_key(), move |message| own.sign(message)).unwrap()
     }
 
     #[test]
@@ -633,227 +821,192 @@ mod tests {
     #[test]
     fn an_initiator_without_the_private_key_is_caught() {
         let (dealer, party) = (identity(), identity());
-        let (_, far) = open_over(
+        let (near, far) = open_over(
             connection(),
             party.public_key(),
             Some(&impostor(&dealer)),
             &party,
         );
         assert!(matches!(far, Err(Error::VerificationFailed)));
+        // The initiator finds out when it next listens.
+        assert!(near.is_err() || near.unwrap().receive().is_err());
     }
 
     #[test]
-    fn a_hello_changed_on_the_way_is_caught() {
+    fn a_handshake_changed_on_the_way_fails() {
         let party = identity();
+        // The first thing each side sends, changed in its last byte.
+        for from_initiator in [true, false] {
+            let (near, far) = connection();
+            let change = |write: usize, bytes: &mut Vec<u8>| {
+                if write == 0 {
+                    *bytes.last_mut().unwrap() ^= 1;
+                }
+            };
+            let ends = if from_initiator {
+                (near.meddling(change), far)
+            } else {
+                (near, far.meddling(change))
+            };
+            let (near, far) = open_over(ends, party.public_key(), None, &party);
+            assert!(near.is_err(), "from the initiator: {from_initiator}");
+            assert!(far.is_err(), "from the initiator: {from_initiator}");
+        }
+    }
+
+    /// A channel whose near end changes what it writes once `armed` is set.
+    fn meddled(
+        change: impl Fn(&mut Vec<u8>) + Send + 'static,
+    ) -> (Channel<End>, Channel<End>, Arc<AtomicBool>) {
+        let party = identity();
+        let armed = Arc::new(AtomicBool::new(false));
+        let now = armed.clone();
         let (near, far) = connection();
-        // Someone in between claims the initiator will prove an identity.
-        let near = near.meddling(|write, bytes| {
-            if write == 0 {
-                bytes[1] = 1;
+        let near = near.meddling(move |_, bytes| {
+            if now.load(Ordering::Relaxed) {
+                change(bytes);
             }
         });
         let (near, far) = open_over((near, far), party.public_key(), None, &party);
-        assert!(matches!(near, Err(Error::VerificationFailed)));
-        assert!(matches!(far, Err(Error::VerificationFailed)));
+        (near.unwrap(), far.unwrap(), armed)
     }
 
     #[test]
-    fn a_ciphertext_changed_on_the_way_is_caught() {
-        let party = identity();
-        // One byte in each half of the hybrid ciphertext.
-        for index in [1, KEM_LEN - 1] {
-            let (near, far) = connection();
-            let far = far.meddling(move |write, bytes| {
-                if write == 0 {
-                    bytes[index] ^= 1;
-                }
-            });
-            let (near, _) = open_over((near, far), party.public_key(), None, &party);
-            assert!(matches!(near, Err(Error::VerificationFailed)));
-        }
+    fn a_message_changed_on_the_way_ends_the_channel() {
+        let (mut near, mut far, armed) = meddled(|bytes| *bytes.last_mut().unwrap() ^= 1);
+        near.send(b"intact").unwrap();
+        assert_eq!(**far.receive().unwrap().unwrap(), *b"intact");
+
+        armed.store(true, Ordering::Relaxed);
+        near.send(b"changed").unwrap();
+        assert!(far.receive().is_err());
+        assert!(far.receive().is_err());
+        assert!(far.send(b"anything").is_err());
     }
 
     #[test]
-    fn an_unknown_hello_is_refused() {
-        let party = identity();
-        for (index, value) in [(0, 2), (1, 2)] {
-            let (mut near, far) = connection();
-            let mut hello = [0u8; HELLO_LEN];
-            hello[0] = VERSION;
-            hello[index] = value;
-            near.write_all(&hello).unwrap();
-            assert!(matches!(
-                Channel::accept(far, &party),
-                Err(Error::InvalidInput(_))
-            ));
-        }
-        // And one that ends early.
-        let (mut near, far) = connection();
-        near.write_all(&[VERSION, 0, 0]).unwrap();
+    fn a_cut_connection_is_not_a_clean_end() {
+        // Everything after the handshake is lost, the goodbye included.
+        let (mut near, mut far, armed) = meddled(Vec::clear);
+        armed.store(true, Ordering::Relaxed);
+        near.send(b"lost").unwrap();
         drop(near);
+        assert!(far.receive().is_err());
+    }
+
+    /// Writes bytes into the channel as they are, with no length before
+    /// them.
+    fn write_raw(channel: &mut Channel<End>, bytes: &[u8]) {
+        let stream = channel.tls.stream();
+        stream.write_all(bytes).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn a_message_too_long_or_cut_short_is_refused() {
+        let party = identity();
+        for length in [MAX_MESSAGE_LEN as u32 + 1, u32::MAX] {
+            let (mut near, mut far) = pair(None, &party);
+            write_raw(&mut near, &length.to_be_bytes());
+            assert!(matches!(far.receive(), Err(Error::InvalidInput(_))));
+        }
+        // An ending in the middle of a message, however politely.
+        for sent in [&[0u8, 0][..], &[0, 0, 0, 9, 1, 2, 3]] {
+            let (mut near, mut far) = pair(None, &party);
+            write_raw(&mut near, sent);
+            drop(near);
+            assert!(far.receive().is_err());
+        }
+    }
+
+    /// An initiator like ours in every way but what `change` does to its
+    /// configuration.
+    fn other_initiator(
+        party: &Identity,
+        change: impl FnOnce(&mut ClientConfig),
+    ) -> (bool, Result<Channel<End>>) {
+        let (mut near, far) = connection();
+        let mut config = client_config(party.public_key(), None).unwrap();
+        change(&mut config);
+        std::thread::scope(|scope| {
+            let accepting = scope.spawn(move || Channel::accept(far, party));
+            let name = ServerName::try_from("responder.invalid").unwrap();
+            let mut connection = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut opened = true;
+            while connection.is_handshaking() {
+                if connection.complete_io(&mut near).is_err() {
+                    opened = false;
+                    break;
+                }
+            }
+            drop(near);
+            (opened, accepting.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn only_this_profile_is_answered() {
+        let party = identity();
+        // The same configuration is answered: the helper is sound.
+        let (opened, far) = other_initiator(&party, |_| {});
+        assert!(opened && far.is_ok());
+
+        // Another application protocol, or none.
+        let (_, far) = other_initiator(&party, |config| {
+            config.alpn_protocols = vec![b"h2".to_vec()];
+        });
+        assert!(far.is_err());
+        let (_, far) = other_initiator(&party, |config| config.alpn_protocols.clear());
+        assert!(far.is_err());
+    }
+
+    #[test]
+    fn a_classical_key_exchange_is_not_answered() {
+        let party = identity();
+        let (mut near, far) = connection();
+        let classical = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP384R1],
+            ..aws_lc_rs::default_provider()
+        };
+        let mut config = ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ExpectedResponder(spki(party.public_key()))))
+            .with_client_cert_resolver(Arc::new(Anonymous));
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        std::thread::scope(|scope| {
+            let accepting = scope.spawn(|| Channel::accept(far, &party));
+            let name = ServerName::try_from("responder.invalid").unwrap();
+            let mut connection = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut failed = false;
+            while connection.is_handshaking() && !failed {
+                failed = connection.complete_io(&mut near).is_err();
+            }
+            assert!(failed);
+            drop(near);
+            assert!(accepting.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn what_is_not_tls_is_refused() {
+        let party = identity();
+        let (mut near, far) = connection();
+        near.write_all(&[0x5a; 64]).unwrap();
         assert!(Channel::accept(far, &party).is_err());
     }
 
     #[test]
     fn identities_are_checked() {
         assert!(Identity::new(&[0; 32], |_| Ok(Vec::new())).is_err());
-        assert!(Channel::connect(Cursor::new(Vec::new()), &[0; 32], None).is_err());
+        let (near, _) = connection();
+        assert!(Channel::connect(near, &[0; 32], None).is_err());
 
         // An identity that cannot sign properly opens no channel.
         let party = identity();
         let broken = Identity::new(party.public_key(), |_| Ok(vec![0; 3])).unwrap();
         let (near, far) = open_over(connection(), party.public_key(), None, &broken);
         assert!(near.is_err() && far.is_err());
-    }
-
-    /// A connection that plays back what it was given and keeps what is
-    /// written to it.
-    struct Wire {
-        incoming: Cursor<Vec<u8>>,
-        outgoing: Vec<u8>,
-    }
-
-    impl Read for Wire {
-        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-            self.incoming.read(out)
-        }
-    }
-
-    impl Write for Wire {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.outgoing.write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// The two sides of an open channel, with nothing between them: what
-    /// one wrote is handed to the other with `carry`.
-    fn sides() -> (Channel<Wire>, Channel<Wire>) {
-        let side = |flip: bool| {
-            let (a, b) = halves(&[7; 64], &[9; 32]);
-            let (sending, receiving) = if flip { (b, a) } else { (a, b) };
-            Channel {
-                stream: Wire {
-                    incoming: Cursor::new(Vec::new()),
-                    outgoing: Vec::new(),
-                },
-                sending,
-                receiving,
-                peer: None,
-                failed: false,
-            }
-        };
-        (side(false), side(true))
-    }
-
-    /// The records `from` has written, one by one.
-    fn written(from: &mut Channel<Wire>) -> Vec<Vec<u8>> {
-        let bytes = std::mem::take(&mut from.stream.outgoing);
-        let mut rest = bytes.as_slice();
-        let mut records = Vec::new();
-        while !rest.is_empty() {
-            let length = 4 + u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-            records.push(rest[..length].to_vec());
-            rest = &rest[length..];
-        }
-        records
-    }
-
-    fn give(to: &mut Channel<Wire>, bytes: &[u8]) {
-        to.stream.incoming = Cursor::new(bytes.to_vec());
-    }
-
-    fn three_records() -> (Channel<Wire>, Channel<Wire>, Vec<Vec<u8>>) {
-        let (mut near, far) = sides();
-        for message in [&b"first"[..], b"second", b"third"] {
-            near.send(message).unwrap();
-        }
-        let records = written(&mut near);
-        (near, far, records)
-    }
-
-    #[test]
-    fn records_arrive_in_order() {
-        let (_, mut far, records) = three_records();
-        give(&mut far, &records.concat());
-        for message in [&b"first"[..], b"second", b"third"] {
-            assert_eq!(**far.receive().unwrap().unwrap(), *message);
-        }
-        assert!(far.receive().unwrap().is_none());
-    }
-
-    #[test]
-    fn a_record_out_of_place_does_not_open() {
-        // Reordered.
-        let (_, mut far, records) = three_records();
-        give(&mut far, &[&records[1][..], &records[0]].concat());
-        assert!(far.receive().is_err());
-
-        // Replayed.
-        let (_, mut far, records) = three_records();
-        give(&mut far, &[&records[0][..], &records[0]].concat());
-        assert!(far.receive().unwrap().is_some());
-        assert!(far.receive().is_err());
-
-        // One dropped from the middle.
-        let (_, mut far, records) = three_records();
-        give(&mut far, &[&records[0][..], &records[2]].concat());
-        assert!(far.receive().unwrap().is_some());
-        assert!(far.receive().is_err());
-
-        // Sent back the way it came.
-        let (mut near, _, records) = three_records();
-        give(&mut near, &records[0]);
-        assert!(near.receive().is_err());
-    }
-
-    #[test]
-    fn a_changed_record_does_not_open_and_ends_the_channel() {
-        let (_, _, records) = three_records();
-        for index in 4..records[0].len() {
-            let (_, mut far, mut records) = three_records();
-            records[0][index] ^= 1;
-            give(&mut far, &records.concat());
-            assert!(far.receive().is_err(), "byte {index}");
-            // The records after it are good, but the channel is finished.
-            assert!(far.receive().is_err());
-            assert!(far.send(b"anything").is_err());
-        }
-    }
-
-    #[test]
-    fn a_record_cut_short_is_an_error() {
-        let (_, _, records) = three_records();
-        for length in 1..records[0].len() {
-            let (_, mut far, records) = three_records();
-            give(&mut far, &records[0][..length]);
-            assert!(far.receive().is_err(), "{length} bytes");
-        }
-    }
-
-    #[test]
-    fn a_length_out_of_range_is_refused_before_reading_on() {
-        for length in [0u32, 15, (MAX_MESSAGE_LEN + TAG_LEN + 1) as u32, u32::MAX] {
-            let (_, mut far) = sides();
-            give(&mut far, &length.to_be_bytes());
-            assert!(matches!(far.receive(), Err(Error::InvalidInput(_))));
-        }
-    }
-
-    #[test]
-    fn a_channel_carries_only_so_many_records() {
-        let (mut near, mut far) = sides();
-        near.sending.records = MAX_RECORDS - 1;
-        far.receiving.records = MAX_RECORDS - 1;
-        near.send(b"the last").unwrap();
-        let records = written(&mut near);
-        assert!(near.send(b"one too many").is_err());
-
-        give(&mut far, &[&records[0][..], &records[0]].concat());
-        assert_eq!(**far.receive().unwrap().unwrap(), *b"the last");
-        assert!(far.receive().is_err());
     }
 }
