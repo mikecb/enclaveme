@@ -39,6 +39,8 @@ impl Enclave {
     }
 
     /// Says where this application's records are kept on this machine.
+    // Used by the backends that keep records, where there is one.
+    #[cfg_attr(not(any(feature = "software", target_os = "linux")), allow(dead_code))]
     pub(crate) fn with_store(mut self, store: Option<Arc<dyn KeyStore>>) -> Self {
         self.store = store;
         self
