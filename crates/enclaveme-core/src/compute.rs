@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
-use crate::{Algorithm, Error, KemAlgorithm, Levels, Result};
+use crate::{Algorithm, Error, KemAlgorithm, Levels, Result, SigAlgorithm};
 
 /// The kind of compute enclave a process is running in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,6 +167,10 @@ pub struct Attestation {
 /// place attested. Its input is the key's algorithm; its output is the key.
 const KEM_KEY_LABEL: &[u8] = b"enclaveme/v1/kem-key";
 
+/// The label of an attestation that a signing key is held in the place
+/// attested. Its input is the key's algorithm; its output is the key.
+const SIGNING_KEY_LABEL: &[u8] = b"enclaveme/v1/signing-key";
+
 const MAGIC: &[u8; 4] = b"EMAT";
 const VERSION: u8 = 1;
 
@@ -243,6 +247,28 @@ impl Attestation {
     pub fn matches_kem_key(&self, algorithm: KemAlgorithm, public_key: &[u8]) -> bool {
         let algorithm = Algorithm::from(algorithm).id().to_be_bytes();
         self.matches(KEM_KEY_LABEL, &algorithm, public_key)
+    }
+
+    /// The statement that the signing key `public_key` is held in the
+    /// place this was made. Once someone has verified it, with its
+    /// evidence, a signature by the key is the word of that place and the
+    /// code in it.
+    pub fn of_signing_key(algorithm: SigAlgorithm, public_key: &[u8], nonce: &[u8]) -> Self {
+        let algorithm = Algorithm::from(algorithm).id().to_be_bytes();
+        Self::new(
+            SIGNING_KEY_LABEL,
+            digest(&algorithm),
+            digest(public_key),
+            nonce,
+        )
+    }
+
+    /// Whether this is the statement
+    /// [`of_signing_key`](Self::of_signing_key) makes about this key. Says
+    /// nothing about the evidence, which needs a verifier.
+    pub fn matches_signing_key(&self, algorithm: SigAlgorithm, public_key: &[u8]) -> bool {
+        let algorithm = Algorithm::from(algorithm).id().to_be_bytes();
+        self.matches(SIGNING_KEY_LABEL, &algorithm, public_key)
     }
 
     /// The attestation as bytes, for sending.
@@ -382,6 +408,20 @@ mod tests {
         assert!(!attestation.matches(b"resize/v2", b"input", b"output"));
         assert!(!attestation.matches(b"resize/v1", b"other", b"output"));
         assert!(!attestation.matches(b"resize/v1", b"input", b"other"));
+    }
+
+    #[test]
+    fn a_key_statement_is_about_one_key_of_one_kind() {
+        let key = [0x4B; 2592];
+        let signing = Attestation::of_signing_key(SigAlgorithm::MlDsa87, &key, b"n");
+        assert!(signing.matches_signing_key(SigAlgorithm::MlDsa87, &key));
+        assert!(!signing.matches_signing_key(SigAlgorithm::MlDsa65, &key));
+        assert!(!signing.matches_signing_key(SigAlgorithm::MlDsa87, &[0x4C; 2592]));
+        // A signing key is not a KEM key, whatever its bytes.
+        assert!(!signing.matches_kem_key(KemAlgorithm::MlKem1024, &key));
+        let kem = Attestation::of_kem_key(KemAlgorithm::MlKem1024, &key, b"n");
+        assert!(!kem.matches_signing_key(SigAlgorithm::MlDsa87, &key));
+        assert_ne!(signing.report_data(), kem.report_data());
     }
 
     #[test]

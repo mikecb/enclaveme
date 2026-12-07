@@ -1,6 +1,6 @@
 use enclaveme_core::{Attestation, Axis, Error, Level, Levels, Result, digest};
 
-use crate::{EncapsulationKey, Enclave};
+use crate::{EncapsulationKey, Enclave, VerifyingKey};
 
 /// The place this process runs in, checked to be at least as good as the
 /// caller asked. Made by [`Enclave::at_least`] and its relatives.
@@ -156,6 +156,21 @@ impl Place<'_> {
     pub fn kem_key(&self, name: &str) -> Result<Attested<EncapsulationKey>> {
         let key = self.enclave.kem_key(name)?.public_key();
         let attestation = Attestation::of_kem_key(key.algorithm(), key.as_bytes(), &self.nonce);
+        Ok(Attested {
+            output: key,
+            attestation: self.evidence(attestation)?,
+        })
+    }
+
+    /// Attests that the signing key called `name` is held here, creating
+    /// the key if it does not exist yet.
+    ///
+    /// Someone who verifies the attestation then knows that what the key
+    /// signs comes from this place and the code in it: they check it with
+    /// `Verified::signing_key` in `enclaveme-verify`.
+    pub fn signing_key(&self, name: &str) -> Result<Attested<VerifyingKey>> {
+        let key = self.enclave.signing_key(name)?.public_key();
+        let attestation = Attestation::of_signing_key(key.algorithm(), key.as_bytes(), &self.nonce);
         Ok(Attested {
             output: key,
             attestation: self.evidence(attestation)?,

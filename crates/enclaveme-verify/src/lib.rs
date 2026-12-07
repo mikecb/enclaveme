@@ -66,7 +66,7 @@ use std::fmt;
 use std::time::SystemTime;
 
 use enclaveme_core::{
-    Attestation, Axis, DIGEST_LEN, EvidenceKind, KemAlgorithm, Level, Levels, TeeKind,
+    Attestation, Axis, DIGEST_LEN, EvidenceKind, KemAlgorithm, Level, Levels, SigAlgorithm, TeeKind,
 };
 
 use chain::Cert;
@@ -133,6 +133,23 @@ impl Policy {
     pub fn at_time(mut self, time: SystemTime) -> Self {
         self.time = Some(time);
         self
+    }
+
+    /// The least this policy accepts on each axis.
+    pub fn minimum(&self) -> Levels {
+        self.minimum
+    }
+
+    /// Whether nothing can meet this policy without evidence from
+    /// hardware: it asks for a level above none, or names a measurement.
+    pub fn requires_evidence(&self) -> bool {
+        self.minimum != Levels::both(Level::None) || !self.measurements.is_empty()
+    }
+
+    /// Whether this policy accepts only code whose measurement it was
+    /// given: it names at least one and does not accept any.
+    pub fn names_code(&self) -> bool {
+        !self.any_measurement && !self.measurements.is_empty()
     }
 }
 
@@ -273,6 +290,19 @@ impl Verified {
     /// encrypt to an attested enclave.
     pub fn kem_key(&self, algorithm: KemAlgorithm, public_key: &[u8]) -> Result<(), Rejection> {
         if self.attestation.matches_kem_key(algorithm, public_key) {
+            Ok(())
+        } else {
+            Err(Rejection::Mismatch)
+        }
+    }
+
+    /// Checks that this is the attestation of a signing key held in the
+    /// place: what `Place::signing_key` in the `enclaveme` crate makes.
+    ///
+    /// After this, a signature that verifies with `public_key` was made in
+    /// a place and by code the policy accepted.
+    pub fn signing_key(&self, algorithm: SigAlgorithm, public_key: &[u8]) -> Result<(), Rejection> {
+        if self.attestation.matches_signing_key(algorithm, public_key) {
             Ok(())
         } else {
             Err(Rejection::Mismatch)
@@ -816,6 +846,42 @@ mod tests {
             verified.matches_digests(b"vote/v2", &input, &output),
             Err(Rejection::Mismatch)
         );
+    }
+
+    #[test]
+    fn a_signing_key_attestation_is_about_one_key() {
+        let key = [0x4B; 2592];
+        let attestation = Attestation::of_signing_key(SigAlgorithm::MlDsa87, &key, b"n");
+        let verified = verify(&attestation, &Policy::new().nonce(b"n")).unwrap();
+        verified.signing_key(SigAlgorithm::MlDsa87, &key).unwrap();
+        assert_eq!(
+            verified.signing_key(SigAlgorithm::MlDsa87, &[0x4C; 2592]),
+            Err(Rejection::Mismatch)
+        );
+        assert_eq!(
+            verified.signing_key(SigAlgorithm::MlDsa65, &key),
+            Err(Rejection::Mismatch)
+        );
+        // Nor is it a KEM key to encrypt to.
+        assert_eq!(
+            verified.kem_key(KemAlgorithm::MlKem1024, &key),
+            Err(Rejection::Mismatch)
+        );
+    }
+
+    #[test]
+    fn a_policy_says_what_it_insists_on() {
+        assert_eq!(Policy::new().minimum(), Levels::both(Level::None));
+        assert!(!Policy::new().requires_evidence());
+        assert!(!Policy::new().any_measurement().requires_evidence());
+        assert!(Policy::new().measurement(&[1; 48]).requires_evidence());
+        assert!(Policy::new().integrity(Level::Operator).requires_evidence());
+        let policy = Policy::at_least(Level::Hardware);
+        assert_eq!(policy.minimum(), Levels::both(Level::Hardware));
+        assert!(!policy.names_code());
+        assert!(policy.clone().measurement(&[1; 48]).names_code());
+        assert!(!policy.clone().any_measurement().names_code());
+        assert!(!policy.measurement(&[1; 48]).any_measurement().names_code());
     }
 
     #[test]

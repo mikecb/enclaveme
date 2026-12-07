@@ -15,6 +15,8 @@
 //!   accepts.
 //! - [`channel`] carries all of this between machines, encrypted and
 //!   authenticated with post-quantum algorithms.
+//! - [`vouch`] lets an enclave show, on a channel, that its identity key is
+//!   held by the code the other side expects.
 //! - [`member`] is a machine that holds a share of each of a group's keys.
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
@@ -32,3 +34,4 @@ pub mod group;
 pub mod member;
 pub mod release;
 pub mod sharing;
+pub mod vouch;

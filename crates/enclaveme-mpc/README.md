@@ -146,10 +146,15 @@ releases one only when the combiner's evidence meets its policy.
 use enclaveme_mpc::member::Member;
 
 let identity = Identity::from_key(keys.clone(), &KeyName::new("identity")?)?;
+// The combiner is whatever hardware-protected enclave runs this code.
 let policy = Policy::at_least(Level::Hardware).measurement(&combiner_code);
-let member = Member::new(group, identity, &combiner_key, policy, keys, store)?;
+let member = Member::attested(group, identity, policy, keys, store)?;
 member.listen(&TcpListener::bind("0.0.0.0:7000")?);
 ```
+
+A group with no TEE for its combiner names the combiner's identity key
+instead, and says so with a policy that asks for nothing:
+`Member::new(group, identity, &combiner_key, Policy::new(), keys, store)`.
 
 The machine that uses the keys has a key enclave like any other:
 
@@ -174,11 +179,15 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   being signed.
 - **Nothing repairs shares yet.** Making a key needs every member; using it
   needs *t*; a member that loses its storage has lost its shares.
-- **The combiner's identity key is set up by hand** on every member.
+- **Known by evidence alone, the combiner is any machine that runs the
+  named code** in a good enough place, whoever operates it. A combiner in
+  an enclave shows each member the evidence for its identity key on every
+  connection (section 7 of [SPEC.md](SPEC.md)), so it can restart with new
+  keys and still be the combiner.
 - Tested with processes that have no hardware evidence only.
 
 ## Not here yet
 
-Identity keys vouched for by hardware evidence, roles and per-use approval,
-refresh, reshare and backup, and a configuration file in place of the
-set-up code above. See the project's DESIGN.md, section 7.
+Roles and per-use approval, refresh, reshare and backup, members that show
+their own evidence, and a configuration file in place of the set-up code
+above. See the project's DESIGN.md, section 7.

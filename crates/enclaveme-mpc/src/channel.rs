@@ -69,6 +69,8 @@ pub const IDENTITY_KEY_LEN: usize = 2592;
 pub const SIGNATURE_LEN: usize = 4627;
 /// The longest message a channel carries, in bytes.
 pub const MAX_MESSAGE_LEN: usize = 1 << 20;
+/// Length of a channel's binding, in bytes.
+pub const BINDING_LEN: usize = 32;
 
 /// What comes before an ML-DSA-87 public key in its SubjectPublicKeyInfo.
 const SPKI_PREFIX: [u8; 22] = [
@@ -432,6 +434,13 @@ fn handshake<D>(connection: &mut ConnectionCommon<D>, stream: &mut impl ReadWrit
     Ok(())
 }
 
+/// The `tls-exporter` channel binding of RFC 9266 (3.9).
+fn binding<D>(connection: &ConnectionCommon<D>) -> Result<[u8; BINDING_LEN]> {
+    connection
+        .export_keying_material([0; BINDING_LEN], b"EXPORTER-Channel-Binding", Some(&[]))
+        .map_err(tls)
+}
+
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
@@ -491,6 +500,7 @@ const CLOSED: Error = Error::InvalidInput("the channel has failed and cannot be 
 pub struct Channel<S: Read + Write> {
     tls: Tls<S>,
     peer: Option<Vec<u8>>,
+    binding: [u8; BINDING_LEN],
     failed: bool,
 }
 
@@ -511,6 +521,7 @@ impl<S: Read + Write> Channel<S> {
         let mut connection = ClientConnection::new(Arc::new(config), name).map_err(tls)?;
         handshake(&mut connection, &mut stream)?;
         Ok(Channel {
+            binding: binding(&connection)?,
             tls: Tls::Initiator(StreamOwned::new(connection, stream)),
             peer: Some(responder.to_vec()),
             failed: false,
@@ -532,6 +543,7 @@ impl<S: Read + Write> Channel<S> {
             .and_then(|presented| identity_key(presented.first()?))
             .map(<[u8]>::to_vec);
         Ok(Channel {
+            binding: binding(&connection)?,
             tls: Tls::Responder(StreamOwned::new(connection, stream)),
             peer,
             failed: false,
@@ -543,6 +555,15 @@ impl<S: Read + Write> Channel<S> {
     /// side is anonymous.
     pub fn peer(&self) -> Option<&[u8]> {
         self.peer.as_deref()
+    }
+
+    /// The channel's binding: bytes that both ends of this channel get and
+    /// no other channel has (`SPEC.md`, 3.9).
+    ///
+    /// Something signed over it was made for this channel, after it was
+    /// opened.
+    pub fn binding(&self) -> &[u8; BINDING_LEN] {
+        &self.binding
     }
 
     /// Sends one message of at most [`MAX_MESSAGE_LEN`] bytes.
@@ -810,6 +831,18 @@ mod tests {
 
         drop(near);
         assert!(far.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_channel_has_a_binding_of_its_own() {
+        let (initiator, responder) = (identity(), identity());
+        let (near, far) = pair(Some(&initiator), &responder);
+        assert_eq!(near.binding(), far.binding());
+        assert_ne!(near.binding(), &[0; BINDING_LEN]);
+
+        // The same two, a second time.
+        let (again, _) = pair(Some(&initiator), &responder);
+        assert_ne!(again.binding(), near.binding());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 28** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 29** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -1301,10 +1301,24 @@ check that a key is the expected one. Three costs, all accepted:
 - ML-DSA in TLS 1.3 is specified by an IETF draft that has been submitted
   for publication but is not yet an RFC.
 
-Not built yet: when a party runs in a TEE, its attestation evidence should
-carry its identity key, binding the session to the measured code (the Oak
-Session pattern, section 3). Until then an identity key says who, not what
-code.
+**Identity keys vouched for by evidence.** Specified in `SPEC.md`,
+section 7, and built as `enclaveme_mpc::vouch`. An identity key says who,
+not what code. The side that opens a channel can add that: it sends an
+attestation that its identity key is held in the enclave it runs in, with
+the hardware's evidence, made for that channel. The other side checks the
+evidence against its policy and that the key is the one the TLS handshake
+proved. From then on it knows the caller by what it is, without having
+been told its key beforehand. This is the Oak Session pattern (section 3)
+over TLS.
+
+Decision: **the evidence is tied to the channel with the standard TLS
+channel binding** (`tls-exporter`, RFC 9266), used as the attestation's
+nonce. Evidence for one channel is refused on any other, and nothing of
+our own is added to TLS. The cost is one piece of evidence from the
+hardware for each channel.
+
+Only the side that opens a channel vouches so far. The side that answers,
+a member of a group, is still known by its identity key alone.
 
 ### 7.6 Implementation: our own MPC library
 
@@ -1536,14 +1550,28 @@ by its own machine's enclave and kept in its key store. It answers one
 caller only, the holder of the combiner's identity key, and will take a
 share, release one, or forget one.
 
-Decision: **a member requires both the combiner's identity key and its
-evidence.** The identity key says which machine is asking; the evidence,
-judged by the member's policy, says what it is running. A group that wants
-a combiner with no TEE says so by giving its members a policy that asks
-for no level, which is the explicit opt-in of 7.2; then the identity key is
-all that guards the shares. Requiring the identity key as well costs an
-attested combiner nothing today and closes the case where the right code
-runs somewhere the group did not intend.
+Decision: **a member knows its combiner by evidence, by key, or both.**
+
+- *By evidence* (`Member::attested`): the combiner vouches for its
+  identity key on every channel (7.5), and the member answers whoever
+  meets its policy. Nothing about the combiner is set up on the members,
+  so a confidential VM whose keys last only as long as the process is
+  still the combiner after a restart. This is the way to run the attested
+  combiner that 7.2 makes the default. The policy has to ask for a level
+  above none on both axes and name the code, or the member refuses to
+  start: otherwise anyone could be its combiner.
+- *By key* (`Member::new`): the member is given the combiner's identity
+  key and answers only its holder. With a policy that asks for nothing,
+  this is the explicit opt-in of 7.2 for a combiner with no TEE; the
+  identity key is then all that guards the shares.
+- *Both*: by key, with a policy that cannot be met without evidence. The
+  combiner must then hold the key and vouch for it. That pins the combiner
+  to one machine as well as to its code.
+
+By evidence alone, "the combiner" is any machine that runs the named code
+in a good enough place, whoever operates it. The code must decide for
+itself whom it serves; the group's keys are as available as that code
+makes them.
 
 Decision: **deleting a key means the members forget.** The combiner asks
 every member, and the key counts as deleted once *n* − *t* + 1 have
@@ -1561,11 +1589,11 @@ does not give":
   description of the operation, because `KeyEnclave::sign` has nowhere to
   take one from. A member's check can tell keys apart by the dealing's
   context. Per-use approval belongs with roles.
-- **The combiner's identity key is configured by hand.** A confidential VM
-  whose keys last only as long as the process (5.2) gets a new one at each
-  start. Identity keys vouched for by evidence (7.5) remove this, and are
-  the next step: until then the attested combiner that 7.2 makes the
-  default is awkward to run.
+- **Members do not vouch.** A member is known by its identity key, listed
+  in the group. Members that run in TEEs cannot yet show the combiner
+  their evidence.
+- **Vouching has not met real hardware.** The tests have no evidence to
+  give, so they exercise the messages with a policy that asks for none.
 - **No refresh, reshare or backup yet.** A lost share stays lost.
 - **One connection per member per use.** Nothing is kept open or done in
   parallel.
@@ -1844,11 +1872,12 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    members hold the shares, a combiner makes, uses and deletes the keys,
    and signing, decapsulation and sealing work through the facade's
    ordinary key types. Tested end to end over TCP.
-   *Next:* identity keys vouched for by evidence (7.5), which the attested
-   combiner needs to be practical.
-   *Then:* the `enclaveme::mpc` front and `group.toml` (7.4), refresh,
-   reshare, party roles with per-use approval, backup, and rollback-proof
-   state kept by a quorum (7.4).
+   Identity keys vouched for by evidence (7.5): a combiner in an enclave
+   shows each member the evidence for its identity key, so members need
+   no key of the combiner's set up and it can restart freely.
+   *Next:* the `enclaveme::mpc` front and `group.toml` (7.4).
+   *Then:* refresh, reshare, party roles with per-use approval, backup,
+   and rollback-proof state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -1940,8 +1969,10 @@ PQ Threshold mode.
 | 55 | Groups and acceptances | A group is the threshold and the parties' identity keys; a party accepts a dealing by signing the group's id, the dealing's id and its number, and takes shares only from the dealer it expects (7.10) |
 | 56 | Party roles | Moved from milestone 3 to milestone 4, where resharing gives a second operation for a role to tell apart (7.9) |
 | 57 | Virtual enclave keys | The combiner is a seed source under the same `SeededKeys` every software-crypto backend uses; a seed source is told when a secret is no longer wanted (7.11) |
-| 58 | Who a member answers | Only the holder of the combiner's identity key, and for a release also only on evidence that meets the member's policy. A policy that asks for no level is how a group allows a combiner with no TEE (7.11) |
+| 58 | Who a member answers | Its combiner, known by evidence, by identity key, or both; a release is always on evidence that meets the member's policy. By key with a policy that asks for nothing is how a group allows a combiner with no TEE (7.11) |
 | 59 | Deleting a group's key | The members are told to forget; the key is deleted once *n* − *t* + 1 confirm (7.11) |
+| 60 | Identity keys vouched for by evidence | The side that opens a channel sends an attestation of its identity key whose nonce is the channel's standard TLS binding (RFC 9266). One piece of evidence for each channel (7.5) |
+| 61 | A member with no combiner key | Refused unless its policy asks for a level above none on both axes and names the code (7.11) |
 
 ## 15. Open questions
 
