@@ -65,6 +65,26 @@
 //! # }
 //! ```
 //!
+//! # Refreshing the shares, and changing the group
+//!
+//! On the combiner, as often as the group has decided:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! enclaveme::mpc::refresh(&local, "group.toml")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`refresh`] gives every member a new share of every key and has the
+//! old ones forgotten. The keys stay the same. Old shares and new do not
+//! add up, so shares stolen before a refresh are of no use with shares
+//! stolen after it.
+//!
+//! [`reshare`] moves the keys to the group in another file: with a
+//! member added, removed or replaced, or another threshold.
+//!
 //! # The file
 //!
 //! - `threshold`: how many members are needed to use a key.
@@ -100,6 +120,11 @@
 //!   members.
 //! - At level `"none"` the key is whole, in an ordinary process, every
 //!   time it is used.
+//! - A refresh needs every member; a reshare needs `threshold` of the old
+//!   members and every one of the new.
+//! - Copy the combiner's records after a refresh or a reshare, not
+//!   before. A copy from before names shares the members have forgotten,
+//!   and putting it back loses the keys.
 //! - The name of a key held by a group is at most 61 characters.
 
 use std::convert::Infallible;
@@ -162,9 +187,74 @@ fn own_identity(local: &Enclave) -> Result<Identity> {
 /// cannot be: a combiner key that is not this machine's, or a level this
 /// process has no evidence for.
 pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
-    let file = GroupFile::read(group.as_ref())?;
-    let (keys, tee) = (local.keys(), local.tee());
+    let keys = VirtualEnclave::new(combiner(local, group.as_ref())?, records(local)?);
+    Ok(Enclave::from_parts(Arc::new(keys), None))
+}
+
+/// Gives every member a new share of each of the group's keys, and has
+/// the old shares forgotten. Run it on the combiner.
+///
+/// The keys do not change, and nothing that uses them notices. What
+/// changes is that shares from before the refresh are of no use with
+/// shares from after it: someone who has been taking them one machine at
+/// a time has to start again. How often to do it is for the group to
+/// decide.
+///
+/// It needs every member, as making a key does. If one cannot be
+/// reached, the keys stay as they were and the error says so; a member
+/// that is gone for good is replaced with [`reshare`]. It can be run
+/// again at any time, and picks up whatever an earlier run left undone.
+///
+/// # Errors
+///
+/// Fails as [`connect`] does, if a member refuses or cannot be reached,
+/// or if a key is still held by another group (see [`reshare`]).
+pub fn refresh(local: &Enclave, group: impl AsRef<Path>) -> Result<()> {
+    VirtualEnclave::new(combiner(local, group.as_ref())?, records(local)?).renew()
+}
+
+/// Moves the group's keys to another group: the one in the file at `to`
+/// takes over from the one in the file at `from`. Run it on the combiner.
+///
+/// This is how a member is added, removed or replaced, and how the
+/// threshold is changed. The keys do not change. First give the new file
+/// to every machine in it, and start the members with it: those that are
+/// new, and those that stay, again. Then:
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// let local = enclaveme::detect()?;
+/// enclaveme::mpc::reshare(&local, "old-group.toml", "group.toml")?;
+/// let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// It needs `threshold` of the old members and every one of the new. A
+/// member that left is asked to forget its shares, but nothing depends on
+/// its answer: wipe the machine. If it stops half-way, some keys have
+/// moved and some have not; run it again.
+///
+/// # Errors
+///
+/// Fails as [`connect`] does for either file, or if too few of the old
+/// members or not all of the new can be reached and agree.
+pub fn reshare(local: &Enclave, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let former = combiner(local, from.as_ref())?;
+    let combiner = combiner(local, to.as_ref())?.moving_from(former);
+    VirtualEnclave::new(combiner, records(local)?).renew()
+}
+
+/// Where this machine keeps the records of a group's keys.
+fn records(local: &Enclave) -> Result<Arc<GroupRecords>> {
     let store = local.store().ok_or(NO_STORE)?;
+    Ok(Arc::new(GroupRecords(store.clone())))
+}
+
+/// This machine as the combiner of the group in a file.
+fn combiner(local: &Enclave, group: &Path) -> Result<Combiner> {
+    let file = GroupFile::read(group)?;
+    let (keys, tee) = (local.keys(), local.tee());
     let identity = own_identity(local)?;
     if file
         .combiner
@@ -180,16 +270,13 @@ pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
             "the group file asks for a combiner in a TEE, and this process is not in one",
         ));
     }
-    let combiner = Combiner::tcp(
+    Combiner::tcp(
         file.group,
         identity,
         keys.clone(),
         tee.cloned(),
         &file.addresses,
-    )?;
-    let records = Arc::new(GroupRecords(store.clone()));
-    let keys = VirtualEnclave::new(combiner, records);
-    Ok(Enclave::from_parts(Arc::new(keys), None))
+    )
 }
 
 /// One of the machines that hold the shares of a group's keys.
@@ -483,6 +570,10 @@ impl KeyStore for GroupRecords {
 
     fn create(&self, name: &KeyName, record: &[u8]) -> Result<()> {
         self.0.create(&Self::beneath(name)?, record)
+    }
+
+    fn replace(&self, name: &KeyName, record: &[u8]) -> Result<()> {
+        self.0.replace(&Self::beneath(name)?, record)
     }
 
     fn delete(&self, name: &KeyName) -> Result<bool> {

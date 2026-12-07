@@ -51,6 +51,27 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    /// A name in the directory that no other file has.
+    fn temporary(&self) -> Result<PathBuf> {
+        let tag: String = soft::random::<8>()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(self.dir.join(format!("tmp-{tag}")))
+    }
+
+    /// Makes a change of names durable. Directories cannot be flushed this
+    /// way on Windows.
+    fn flush_dir(&self) -> Result<()> {
+        #[cfg(unix)]
+        fs::File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| failed("flush", &self.dir, e))?;
+        Ok(())
+    }
+}
+
 /// Writes a file that must not exist yet, and flushes it to disk.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
@@ -79,11 +100,7 @@ impl KeyStore for FileStore {
         // Write the record under a temporary name, then give it its real name
         // with a hard link: that fails if the name is taken and never shows a
         // reader half a record.
-        let tag: String = soft::random::<8>()?
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let temp = self.dir.join(format!("tmp-{tag}"));
+        let temp = self.temporary()?;
         write_new(&temp, record).map_err(|e| failed("write", &temp, e))?;
         let linked = match fs::hard_link(&temp, &path) {
             // A filesystem without hard links: create the file in place.
@@ -93,18 +110,28 @@ impl KeyStore for FileStore {
         let _ = fs::remove_file(&temp);
 
         match linked {
-            Ok(()) => {
-                // Make the new name durable. Directories cannot be flushed
-                // this way on Windows.
-                #[cfg(unix)]
-                fs::File::open(&self.dir)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|e| failed("flush", &self.dir, e))?;
-                Ok(())
-            }
+            Ok(()) => self.flush_dir(),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Error::KeyExists),
             Err(e) => Err(failed("create", &path, e)),
         }
+    }
+
+    fn replace(&self, name: &KeyName, record: &[u8]) -> Result<()> {
+        let path = self.path(name);
+        match fs::metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::KeyNotFound),
+            Err(e) => return Err(failed("read", &path, e)),
+        }
+        // Write the record under a temporary name and rename it over the
+        // old one: a reader sees one or the other, never half.
+        let temp = self.temporary()?;
+        let renamed = write_new(&temp, record).and_then(|()| fs::rename(&temp, &path));
+        if let Err(e) = renamed {
+            let _ = fs::remove_file(&temp);
+            return Err(failed("replace", &path, e));
+        }
+        self.flush_dir()
     }
 
     fn delete(&self, name: &KeyName) -> Result<bool> {
@@ -173,6 +200,16 @@ impl KeyStore for MemoryStore {
         Ok(())
     }
 
+    fn replace(&self, name: &KeyName, record: &[u8]) -> Result<()> {
+        match self.records().get_mut(name) {
+            Some(held) => {
+                *held = Zeroizing::new(record.to_vec());
+                Ok(())
+            }
+            None => Err(Error::KeyNotFound),
+        }
+    }
+
     fn delete(&self, name: &KeyName) -> Result<bool> {
         Ok(self.records().remove(name).is_some())
     }
@@ -221,6 +258,24 @@ mod tests {
         assert_eq!(store.list().unwrap(), [name("_internal"), name("b")]);
         store.create(&name("a"), b"again").unwrap();
         assert_eq!(store.get(&name("a")).unwrap().unwrap().as_slice(), b"again");
+
+        // A record is replaced whole, and only if it is there.
+        store.replace(&name("a"), b"a longer record").unwrap();
+        assert_eq!(
+            store.get(&name("a")).unwrap().unwrap().as_slice(),
+            b"a longer record"
+        );
+        store.replace(&name("a"), b"").unwrap();
+        assert_eq!(store.get(&name("a")).unwrap().unwrap().as_slice(), b"");
+        assert!(matches!(
+            store.replace(&name("c"), b"three"),
+            Err(Error::KeyNotFound)
+        ));
+        assert!(store.get(&name("c")).unwrap().is_none());
+        assert_eq!(
+            store.list().unwrap(),
+            [name("_internal"), name("a"), name("b")]
+        );
     }
 
     #[test]

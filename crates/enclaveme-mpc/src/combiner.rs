@@ -45,6 +45,11 @@
 //!   alone. Keep that key in this machine's own enclave.
 //! - The store holds nothing secret, only what was dealt in public. Losing
 //!   it loses the keys all the same.
+//! - [`renew`](SeededKeys::renew) deals every key again, which gives each
+//!   member a new share and has the old ones forgotten (section 8). It
+//!   needs every member. Afterwards a copy of the store from before it is
+//!   as good as lost: it names shares that are gone.
+//! - One process deals a key again at a time.
 //!
 //! [`Member`]: crate::member::Member
 //! [`Protection::SharedAtRest`]: enclaveme_core::Protection::SharedAtRest
@@ -89,18 +94,85 @@ const RELEASE_ALGORITHMS: [KemAlgorithm; 2] =
 /// How long a member may take to connect or to answer.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Makes, uses and removes the secrets a group holds.
+/// Version of the record kept for each key (8.8).
+const RECORD_VERSION: u8 = 1;
+
+/// A group, and how to reach its members.
+struct Holders {
+    group: Group,
+    id: [u8; ID_LEN],
+    dial: Box<Dial>,
+}
+
+/// What is kept for a key (8.2). None of it is secret.
+struct Record {
+    /// The id of the group that holds the key.
+    group: [u8; ID_LEN],
+    /// The dealing in use.
+    dealing: Dealing,
+    /// Dealings of the same secret that are not in use, and of which a
+    /// member may still hold a share.
+    retired: Vec<[u8; ID_LEN]>,
+}
+
+impl Record {
+    fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let dealing = self.dealing.to_bytes();
+        let len = u16::try_from(dealing.len())
+            .map_err(|_| Error::InvalidInput("the dealing is too long"))?;
+        let mut bytes = vec![RECORD_VERSION];
+        bytes.extend_from_slice(&self.group);
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&dealing);
+        bytes.extend(self.retired.iter().flatten());
+        Ok(Zeroizing::new(bytes))
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&RECORD_VERSION, rest) = bytes.split_first()? else {
+            return None;
+        };
+        let (group, rest) = rest.split_first_chunk::<ID_LEN>()?;
+        let (len, rest) = rest.split_first_chunk::<2>()?;
+        let (dealing, retired) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+        let (retired, []) = retired.as_chunks::<ID_LEN>() else {
+            return None;
+        };
+        Some(Record {
+            group: *group,
+            dealing: Dealing::from_bytes(dealing).ok()?,
+            retired: retired.to_vec(),
+        })
+    }
+}
+
+/// Makes, uses and removes the secrets a group holds, and deals them
+/// again.
 ///
 /// It is the [`SeedSource`] of a [`VirtualEnclave`], and is rarely used
 /// any other way.
+///
+/// # Refresh and reshare
+///
+/// [`VirtualEnclave::renew`](SeededKeys::renew) deals every key again
+/// (`SPEC.md`, section 8). The keys stay the same; every member gets a new
+/// share and forgets its old one, and old shares and new do not add up.
+/// That is a **refresh**. It needs every member.
+///
+/// A combiner that is [`moving_from`](Self::moving_from) another group
+/// deals to its own group the keys the other holds: a **reshare**, which
+/// adds, removes or replaces members or changes how many are needed. It
+/// needs the threshold of the old members and every one of the new.
 pub struct Combiner {
-    group: Group,
+    /// The group keys are dealt to.
+    now: Holders,
+    /// A group whose keys are being moved to this one.
+    former: Option<Holders>,
     identity: Identity,
     keys: Arc<dyn KeyEnclave>,
     tee: Option<Arc<dyn ComputeEnclave>>,
     /// Whether to vouch for the identity key on each channel (7.3).
     vouches: bool,
-    dial: Box<Dial>,
 }
 
 impl Combiner {
@@ -121,12 +193,16 @@ impl Combiner {
         dial: impl Fn(u8) -> io::Result<S> + Send + Sync + 'static,
     ) -> Self {
         Combiner {
-            group,
+            now: Holders {
+                id: group.id(),
+                group,
+                dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
+            },
+            former: None,
             identity,
             keys,
             vouches: tee.is_some(),
             tee,
-            dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
         }
     }
 
@@ -154,20 +230,42 @@ impl Combiner {
         Ok(Self::new(group, identity, keys, tee, dial))
     }
 
-    /// The group whose members hold the shares.
-    pub fn group(&self) -> &Group {
-        &self.group
+    /// This combiner, also reaching the group that `former` was for: the
+    /// one its keys are held by until they are moved.
+    ///
+    /// Keys the former group holds can still be used.
+    /// [`VirtualEnclave::renew`](SeededKeys::renew) deals each of them to
+    /// this combiner's group and has the former group forget it. New keys
+    /// go to this combiner's group.
+    ///
+    /// Members that are in both groups must be running with the new group
+    /// before a key is moved: a member takes shares only for the group it
+    /// was started with. It goes on giving out the shares it already has.
+    #[must_use]
+    pub fn moving_from(mut self, former: Combiner) -> Self {
+        self.former = Some(former.now);
+        self
     }
 
-    /// A channel to member `member`, which must prove the group's key for
-    /// that number. If this combiner runs in an enclave, the member is
-    /// shown the evidence for its identity key first.
-    fn channel(&self, member: u8) -> Result<Channel<Box<dyn Stream>>> {
-        let key = self
+    /// The group whose members new shares go to.
+    pub fn group(&self) -> &Group {
+        &self.now.group
+    }
+
+    /// The groups this combiner reaches.
+    fn everyone(&self) -> impl Iterator<Item = &Holders> {
+        core::iter::once(&self.now).chain(&self.former)
+    }
+
+    /// A channel to member `member` of a group, which must prove that
+    /// group's key for the number. If this combiner runs in an enclave,
+    /// the member is shown the evidence for its identity key first.
+    fn channel(&self, holders: &Holders, member: u8) -> Result<Channel<Box<dyn Stream>>> {
+        let key = holders
             .group
             .member(member)
             .ok_or(Error::InvalidInput("no such member"))?;
-        let stream = (self.dial)(member).map_err(|error| Error::Backend(Box::new(error)))?;
+        let stream = (holders.dial)(member).map_err(|error| Error::Backend(Box::new(error)))?;
         let mut channel = Channel::connect(stream, key, Some(&self.identity))?;
         if self.vouches {
             let statement = vouch::statement(&channel, &self.identity, self.tee.as_deref())?;
@@ -177,19 +275,27 @@ impl Combiner {
         Ok(channel)
     }
 
-    /// What was dealt for the secret with this context, from what was
-    /// stored for it (6.4, step 1).
-    fn dealing(&self, context: &[u8], stored: &[u8]) -> Result<Dealing> {
+    /// The record of the secret with this context, from what was stored
+    /// for it, and the group that holds it (6.4, step 1).
+    fn held(&self, context: &[u8], stored: &[u8]) -> Result<(Record, &Holders)> {
         let wrong = |what: &str| Error::Store(what.to_owned());
-        let dealing =
-            Dealing::from_bytes(stored).map_err(|_| wrong("a stored key record is corrupt"))?;
-        if self.group.fits(&dealing).is_err() {
-            return Err(wrong("a stored key record is for another group"));
+        let mut record =
+            Record::from_bytes(stored).ok_or_else(|| wrong("a stored key record is corrupt"))?;
+        // Whatever the record says, the dealing in use is not one to have
+        // forgotten (8.5).
+        let in_use = record.dealing.id();
+        record.retired.retain(|id| *id != in_use);
+        let holders = self
+            .everyone()
+            .find(|holders| holders.id == record.group)
+            .ok_or_else(|| wrong("a stored key record is for a key another group holds"))?;
+        if holders.group.fits(&record.dealing).is_err() {
+            return Err(wrong("a stored key record is corrupt"));
         }
-        if dealing.context() != context {
+        if record.dealing.context() != context {
             return Err(wrong("a stored key record is for another key"));
         }
-        Ok(dealing)
+        Ok((record, holders))
     }
 
     /// This machine's key for receiving shares, made on first use.
@@ -220,9 +326,9 @@ impl Combiner {
     }
 
     /// Asks one member for its share (6.4, step 2).
-    fn ask(&self, member: u8, dealing: &Dealing) -> Result<Share> {
+    fn ask(&self, holders: &Holders, member: u8, dealing: &Dealing) -> Result<Share> {
         let (name, algorithm, public_key) = self.release_key()?;
-        let mut channel = self.channel(member)?;
+        let mut channel = self.channel(holders, member)?;
         let share = release::ask(
             &mut channel,
             dealing,
@@ -244,17 +350,79 @@ impl Combiner {
         Ok(share)
     }
 
-    /// Tells every member to forget its share of a dealing. Returns how
-    /// many now hold none.
-    fn forget_everywhere(&self, dealing: &[u8; ID_LEN]) -> u8 {
-        let request = [&[KIND_FORGET][..], dealing].concat();
-        (1..=self.group.parties())
-            .filter(|member| {
-                self.channel(*member)
-                    .and_then(|mut channel| release::exchange(&mut channel, &request))
-                    .is_ok()
-            })
-            .count() as u8
+    /// Collects enough shares to put a secret back together (6.4, steps 2
+    /// and 3).
+    fn collect(&self, holders: &Holders, dealing: &Dealing) -> Result<Seed> {
+        let need = holders.group.threshold();
+        let mut shares = Vec::with_capacity(usize::from(need));
+        for member in 1..=holders.group.parties() {
+            if shares.len() == usize::from(need) {
+                break;
+            }
+            if let Ok(share) = self.ask(holders, member, dealing) {
+                shares.push(share);
+            }
+        }
+        if shares.len() < usize::from(need) {
+            return Err(Error::QuorumUnavailable {
+                have: shares.len() as u8,
+                need,
+            });
+        }
+        dealing.combine(&shares)
+    }
+
+    /// Gives every member of this combiner's group its share (6.3, step
+    /// 3). The error is that of the first member that did not take one.
+    fn deliver(&self, dealing: &Dealing, shares: &[Share]) -> Result<()> {
+        shares.iter().try_for_each(|share| {
+            let mut channel = self.channel(&self.now, share.party())?;
+            self.now
+                .group
+                .deliver_as(&mut channel, dealing, share, &[KIND_TAKE])
+                .map(drop)
+        })
+    }
+
+    /// Tells every member of a group to forget its shares of these
+    /// dealings. Returns, for each dealing, how many members now hold
+    /// none.
+    fn forget_among(&self, holders: &Holders, dealings: &[[u8; ID_LEN]]) -> Vec<u8> {
+        let mut gone = vec![0; dealings.len()];
+        if dealings.is_empty() {
+            return gone;
+        }
+        for member in 1..=holders.group.parties() {
+            let Ok(mut channel) = self.channel(holders, member) else {
+                continue;
+            };
+            for (dealing, gone) in dealings.iter().zip(&mut gone) {
+                let request = [&[KIND_FORGET][..], dealing].concat();
+                if release::exchange(&mut channel, &request).is_ok() {
+                    *gone += 1;
+                }
+            }
+        }
+        gone
+    }
+
+    /// Has every member this combiner reaches forget the retired dealings
+    /// of a record, and strikes off the ones that they all did (8.4).
+    /// Returns whether the record changed.
+    fn clear_up(&self, record: &mut Record) -> bool {
+        let mut everywhere = vec![true; record.retired.len()];
+        for holders in self.everyone() {
+            let gone = self.forget_among(holders, &record.retired);
+            for (everywhere, gone) in everywhere.iter_mut().zip(gone) {
+                *everywhere &= gone == holders.group.parties();
+            }
+        }
+        let before = record.retired.len();
+        let mut everywhere = everywhere.into_iter();
+        record
+            .retired
+            .retain(|_| !everywhere.next().unwrap_or(false));
+        record.retired.len() != before
     }
 }
 
@@ -268,25 +436,27 @@ impl SeedSource for Combiner {
     }
 
     /// Makes a secret and deals it to the group (6.3). What is stored is
-    /// the dealing.
+    /// the record of 8.8: the group, the dealing, and nothing secret.
     ///
     /// Every member has to take its share. If one refuses or cannot be
     /// reached, the error is that member's, and the others are told to
     /// forget theirs.
     fn create(&self, context: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Seed)> {
         let seed = soft::random_seed()?;
-        let (dealing, shares) = deal(&seed, self.group.threshold(), self.group.parties(), context)?;
-        let delivered = shares.iter().try_for_each(|share| {
-            let mut channel = self.channel(share.party())?;
-            self.group
-                .deliver_as(&mut channel, &dealing, share, &[KIND_TAKE])
-                .map(drop)
-        });
-        if let Err(error) = delivered {
-            self.forget_everywhere(&dealing.id());
+        let group = &self.now.group;
+        let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
+        if let Err(error) = self.deliver(&dealing, &shares) {
+            // Nobody will use this secret, so what is left of it is no
+            // one's key.
+            self.forget_among(&self.now, &[dealing.id()]);
             return Err(error);
         }
-        Ok((Zeroizing::new(dealing.to_bytes()), seed))
+        let record = Record {
+            group: self.now.id,
+            dealing,
+            retired: Vec::new(),
+        };
+        Ok((record.to_bytes()?, seed))
     }
 
     /// Collects enough shares to put the secret back together (6.4).
@@ -294,24 +464,8 @@ impl SeedSource for Combiner {
     /// Fails with [`Error::QuorumUnavailable`] if too few members give
     /// theirs.
     fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed> {
-        let dealing = self.dealing(context, stored)?;
-        let need = self.group.threshold();
-        let mut shares = Vec::with_capacity(usize::from(need));
-        for member in 1..=self.group.parties() {
-            if shares.len() == usize::from(need) {
-                break;
-            }
-            if let Ok(share) = self.ask(member, &dealing) {
-                shares.push(share);
-            }
-        }
-        if shares.len() < usize::from(need) {
-            return Err(Error::QuorumUnavailable {
-                have: shares.len() as u8,
-                need,
-            });
-        }
-        dealing.combine(&shares)
+        let (record, holders) = self.held(context, stored)?;
+        self.collect(holders, &record.dealing)
     }
 
     /// Has the members forget their shares (6.5).
@@ -319,20 +473,64 @@ impl SeedSource for Combiner {
     /// Fails with [`Error::QuorumUnavailable`] unless so many did that
     /// fewer than the threshold are left.
     fn forget(&self, context: &[u8], stored: &[u8]) -> Result<()> {
-        let dealing = self.dealing(context, stored)?;
-        let have = self.forget_everywhere(&dealing.id());
-        let need = self.group.parties() - self.group.threshold() + 1;
+        let (mut record, holders) = self.held(context, stored)?;
+        let have = self.forget_among(holders, &[record.dealing.id()])[0];
+        let need = holders.group.parties() - holders.group.threshold() + 1;
         if have < need {
             return Err(Error::QuorumUnavailable { have, need });
         }
+        // Whatever an earlier refresh left behind goes too, as far as the
+        // members can be reached.
+        self.clear_up(&mut record);
         Ok(())
+    }
+
+    /// Deals the secret again, to this combiner's group (8.3): a refresh
+    /// if that group holds it already, a reshare if the group this
+    /// combiner is [`moving_from`](Combiner::moving_from) does.
+    ///
+    /// Every member of the group has to take its new share. If one refuses
+    /// or cannot be reached, the error is that member's and the key stays
+    /// as it was. Old shares that a member could not be told to forget are
+    /// kept on the record, and it is asked again next time.
+    fn renew(
+        &self,
+        context: &[u8],
+        stored: &[u8],
+        save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (mut record, holders) = self.held(context, stored)?;
+        let seed = self.collect(holders, &record.dealing)?;
+        let group = &self.now.group;
+        let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
+        drop(seed);
+
+        // Written down before any share of it leaves.
+        record.retired.push(dealing.id());
+        save(&record.to_bytes()?)?;
+
+        let delivered = self.deliver(&dealing, &shares);
+        drop(shares);
+        if delivered.is_ok() {
+            let new = dealing.id();
+            let old = core::mem::replace(&mut record.dealing, dealing).id();
+            record.group = self.now.id;
+            record.retired.retain(|id| *id != new);
+            record.retired.push(old);
+            save(&record.to_bytes()?)?;
+        }
+        if self.clear_up(&mut record) {
+            save(&record.to_bytes()?)?;
+        }
+        delivered
     }
 }
 
 impl fmt::Debug for Combiner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Combiner")
-            .field("group", &self.group)
+            .field("group", &self.now.group)
+            .field("moving", &self.former.is_some())
             .field("attested", &self.tee.is_some())
             .finish_non_exhaustive()
     }
@@ -356,7 +554,7 @@ fn connect(address: &str) -> io::Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::Mutex;
 
@@ -377,6 +575,9 @@ mod tests {
         combiner: Machine,
         /// Members the combiner cannot reach, by number.
         down: Arc<Mutex<HashSet<u8>>>,
+        /// How many more connections a member takes before the combiner
+        /// can no longer reach it. No entry is no limit.
+        allowed: Arc<Mutex<HashMap<u8, usize>>>,
         /// What the combiner keeps: nothing secret.
         records: Arc<MemoryStore>,
     }
@@ -440,22 +641,122 @@ mod tests {
             addresses,
             combiner,
             down: Arc::default(),
+            allowed: Arc::default(),
             records: Arc::default(),
         }
     }
 
-    impl Setup {
-        fn combiner_as(&self, machine: &Machine) -> Combiner {
+    /// The same machine again: what a process that starts again finds.
+    fn same(machine: &Machine) -> Machine {
+        Machine {
+            keys: machine.keys.clone(),
+            store: machine.store.clone(),
+            identity: machine.identity.clone(),
+        }
+    }
+
+    /// Starts a member of the group on each machine, in the group's
+    /// order, each knowing its combiner by the identity key given.
+    fn start(threshold: u8, machines: &[Machine], combiner: &[u8]) -> Started {
+        let keys: Vec<&[u8]> = machines.iter().map(|m| m.identity.public_key()).collect();
+        let group = Group::new(threshold, &keys).unwrap();
+        let (members, addresses) = machines
+            .iter()
+            .map(|machine| serve(&group, machine, combiner))
+            .unzip();
+        Started {
+            group,
+            members,
+            addresses,
+        }
+    }
+
+    /// Starts this machine as a member of the group, and says where it
+    /// listens.
+    fn serve(group: &Group, machine: &Machine, combiner: &[u8]) -> (Arc<Member>, SocketAddr) {
+        let member = Member::new(
+            group.clone(),
+            machine.identity.clone(),
+            combiner,
+            Policy::new(),
+            machine.keys.clone(),
+            machine.store.clone(),
+        );
+        let member = Arc::new(member.unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = member.clone();
+        std::thread::spawn(move || serving.listen(&listener));
+        (member, address)
+    }
+
+    /// A group whose members are listening.
+    struct Started {
+        group: Group,
+        members: Vec<Arc<Member>>,
+        addresses: Vec<SocketAddr>,
+    }
+
+    impl Started {
+        /// A combiner on `machine` that reaches these members.
+        fn combiner(&self, machine: &Machine) -> Combiner {
             let addresses = self.addresses.clone();
-            let down = self.down.clone();
             Combiner::new(
                 self.group.clone(),
                 machine.identity.clone(),
                 machine.keys.clone(),
                 None,
+                move |member| TcpStream::connect(addresses[usize::from(member) - 1]),
+            )
+        }
+    }
+
+    /// Which of these members hold a share of the dealing, by number.
+    fn holding(members: &[Arc<Member>], dealing: &[u8; ID_LEN]) -> Vec<u8> {
+        members
+            .iter()
+            .filter(|member| member.holds(dealing).unwrap())
+            .map(|member| member.number())
+            .collect()
+    }
+
+    /// How many shares these machines hold between them, of anything.
+    fn shares_on(machines: &[Machine]) -> usize {
+        let shares = |machine: &Machine| {
+            let names = machine.store.list().unwrap();
+            names
+                .iter()
+                .filter(|name| name.as_str().starts_with("_share-"))
+                .count()
+        };
+        machines.iter().map(shares).sum()
+    }
+
+    impl Setup {
+        fn combiner_as(&self, machine: &Machine) -> Combiner {
+            self.combiner_for(self.group.clone(), machine)
+        }
+
+        /// A combiner on `machine` that takes these members for the
+        /// members of `group`.
+        fn combiner_for(&self, group: Group, machine: &Machine) -> Combiner {
+            let addresses = self.addresses.clone();
+            let down = self.down.clone();
+            let allowed = self.allowed.clone();
+            Combiner::new(
+                group,
+                machine.identity.clone(),
+                machine.keys.clone(),
+                None,
                 move |member| {
+                    let refused = Err(io::Error::from(io::ErrorKind::ConnectionRefused));
                     if down.lock().unwrap().contains(&member) {
-                        return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+                        return refused;
+                    }
+                    match allowed.lock().unwrap().get_mut(&member) {
+                        Some(0) => return refused,
+                        Some(left) => *left -= 1,
+                        None => {}
                     }
                     TcpStream::connect(addresses[usize::from(member) - 1])
                 },
@@ -472,31 +773,35 @@ mod tests {
             *self.down.lock().unwrap() = members.iter().copied().collect();
         }
 
-        /// The dealing behind a key, from the combiner's records.
-        fn dealing(&self, name: &KeyName) -> Dealing {
+        /// Lets the combiner reach a member `connections` more times and
+        /// then no more.
+        fn allow(&self, member: u8, connections: usize) {
+            self.allowed.lock().unwrap().insert(member, connections);
+        }
+
+        fn allow_all(&self) {
+            self.allowed.lock().unwrap().clear();
+        }
+
+        /// What the combiner keeps for a key.
+        fn record(&self, name: &KeyName) -> Record {
             let record = self.records.get(name).unwrap().unwrap();
             let record = enclaveme_core::record::KeyRecord::decode(&record).unwrap();
-            Dealing::from_bytes(&record.private).unwrap()
+            Record::from_bytes(&record.private).unwrap()
+        }
+
+        /// The dealing behind a key, from the combiner's records.
+        fn dealing(&self, name: &KeyName) -> Dealing {
+            self.record(name).dealing
         }
 
         /// How many shares the members hold between them, of anything.
         fn shares_held(&self) -> usize {
-            let shares = |machine: &Machine| {
-                let names = machine.store.list().unwrap();
-                names
-                    .iter()
-                    .filter(|name| name.as_str().starts_with("_share-"))
-                    .count()
-            };
-            self.machines.iter().map(shares).sum()
+            shares_on(&self.machines)
         }
 
         fn holders(&self, dealing: &Dealing) -> Vec<u8> {
-            self.members
-                .iter()
-                .filter(|member| member.holds(&dealing.id()).unwrap())
-                .map(|member| member.number())
-                .collect()
+            holding(&self.members, &dealing.id())
         }
     }
 
@@ -868,10 +1173,460 @@ mod tests {
         let keys: Vec<&[u8]> = (1..=3)
             .map(|member| setup.group.member(member).unwrap())
             .collect();
-        let mut combiner = setup.combiner_as(&setup.combiner);
-        combiner.group = Group::new(3, &keys).unwrap();
+        let combiner = setup.combiner_for(Group::new(3, &keys).unwrap(), &setup.combiner);
         let other = VirtualEnclave::new(combiner, setup.records.clone());
         assert!(matches!(other.sign(&key, b"message"), Err(Error::Store(_))));
+        assert!(matches!(other.renew(), Err(Error::Store(_))));
+        assert!(matches!(other.delete(&key), Err(Error::Store(_))));
+        assert_eq!(setup.holders(&setup.dealing(&key)), [1, 2, 3]);
+    }
+
+    fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) {
+        soft::verify(SigAlgorithm::MlDsa87, public_key, message, signature).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_gives_every_member_a_new_share_of_the_same_key() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, inbox) = (name("key"), name("inbox"));
+        let kem = KemAlgorithm::HybridP384MlKem1024;
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let inbox_info = enclave
+            .generate(&inbox, kem.into(), &KeyPolicy::new())
+            .unwrap();
+        let blob = enclave.seal(b"secret", b"label").unwrap();
+        let (ciphertext, sent) = soft::encapsulate(kem, &inbox_info.public_key).unwrap();
+        let before = setup.dealing(&key);
+        assert_eq!(setup.shares_held(), 9);
+
+        enclave.renew().unwrap();
+
+        // The keys are the same keys.
+        assert_eq!(enclave.load(&key).unwrap(), info);
+        assert_eq!(enclave.load(&inbox).unwrap(), inbox_info);
+        verify(
+            &info.public_key,
+            b"message",
+            &enclave.sign(&key, b"message").unwrap(),
+        );
+        let received = enclave.decapsulate(&inbox, &ciphertext).unwrap();
+        assert_eq!(sent.as_bytes(), received.as_bytes());
+        assert_eq!(
+            enclave.unseal(&blob, b"label").unwrap().as_slice(),
+            b"secret"
+        );
+
+        // Every share is a new one, of a new dealing with the same
+        // context, and the old ones are gone.
+        let record = setup.record(&key);
+        assert_ne!(record.dealing.id(), before.id());
+        assert_eq!(record.dealing.context(), before.context());
+        assert_eq!(record.group, setup.group.id());
+        assert!(record.retired.is_empty());
+        assert_eq!(setup.holders(&record.dealing), [1, 2, 3]);
+        assert_eq!(setup.holders(&before), [0u8; 0]);
+        assert_eq!(setup.shares_held(), 9);
+
+        // The combiner starts again and finds the refreshed keys, and
+        // they can be refreshed again.
+        let again = setup.enclave();
+        again.renew().unwrap();
+        assert_eq!(again.load(&key).unwrap(), info);
+        verify(
+            &info.public_key,
+            b"again",
+            &again.sign(&key, b"again").unwrap(),
+        );
+        assert_eq!(setup.holders(&record.dealing), [0u8; 0]);
+        assert_eq!(setup.shares_held(), 9);
+    }
+
+    #[test]
+    fn a_refresh_needs_every_member() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&key);
+
+        // One member cannot be reached: nothing changes.
+        setup.set_down(&[3]);
+        assert!(matches!(enclave.renew(), Err(Error::Backend(_))));
+        let record = setup.record(&key);
+        assert_eq!(record.dealing.id(), before.id());
+        verify(
+            &info.public_key,
+            b"message",
+            &enclave.sign(&key, b"message").unwrap(),
+        );
+        // The members that took a share of the dealing that came to
+        // nothing have forgotten it. The one that could not be asked
+        // stays on the record.
+        assert_eq!(setup.shares_held(), 3);
+        let [abandoned] = record.retired[..] else {
+            panic!("one dealing was abandoned");
+        };
+        assert_ne!(abandoned, before.id());
+
+        // With everyone back the refresh goes through, and the record is
+        // clean.
+        setup.set_down(&[]);
+        enclave.renew().unwrap();
+        let record = setup.record(&key);
+        assert_ne!(record.dealing.id(), before.id());
+        assert_ne!(record.dealing.id(), abandoned);
+        assert!(record.retired.is_empty());
+        assert_eq!(setup.holders(&record.dealing), [1, 2, 3]);
+        assert_eq!(setup.shares_held(), 3);
+        verify(
+            &info.public_key,
+            b"message",
+            &enclave.sign(&key, b"message").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_member_that_missed_the_forgetting_is_asked_again() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&key);
+
+        // Member 3 takes its new share and then cannot be reached. (The
+        // first two members give the old shares, so the one connection is
+        // the delivery.)
+        setup.allow(3, 1);
+        enclave.renew().unwrap();
+        let record = setup.record(&key);
+        assert_ne!(record.dealing.id(), before.id());
+        assert_eq!(record.retired, [before.id()]);
+        assert_eq!(setup.holders(&record.dealing), [1, 2, 3]);
+        assert_eq!(setup.holders(&before), [3]);
+        // The key is in use under the new dealing all the same.
+        verify(
+            &info.public_key,
+            b"message",
+            &enclave.sign(&key, b"message").unwrap(),
+        );
+
+        // The next refresh asks it again.
+        setup.allow_all();
+        enclave.renew().unwrap();
+        assert!(setup.record(&key).retired.is_empty());
+        assert_eq!(setup.holders(&before), [0u8; 0]);
+        assert_eq!(setup.shares_held(), 3);
+    }
+
+    #[test]
+    fn deleting_a_key_clears_up_what_a_refresh_left() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        setup.allow(3, 1);
+        enclave.renew().unwrap();
+        assert_eq!(setup.shares_held(), 4);
+
+        setup.allow_all();
+        enclave.delete(&key).unwrap();
+        assert_eq!(setup.shares_held(), 0);
+    }
+
+    #[test]
+    fn a_refresh_cut_short_is_cleared_up_by_the_next() {
+        let setup = setup();
+        let combiner = setup.combiner_as(&setup.combiner);
+        let (stored, seed) = combiner.create(b"context").unwrap();
+        let before = Record::from_bytes(&stored).unwrap().dealing.id();
+
+        // The combiner stops after the new shares are out and before its
+        // record says they are the ones in use.
+        let mut kept = stored.to_vec();
+        let mut writes = 0;
+        let stopped = combiner.renew(b"context", &stored, &mut |record| {
+            writes += 1;
+            if writes > 1 {
+                return Err(Error::Store("the combiner stopped".into()));
+            }
+            kept = record.to_vec();
+            Ok(())
+        });
+        assert!(matches!(stopped, Err(Error::Store(_))));
+        assert_eq!(setup.shares_held(), 6);
+
+        // What it finds when it starts again is the key as it was, and a
+        // note of the dealing it had begun.
+        let record = Record::from_bytes(&kept).unwrap();
+        assert_eq!(record.dealing.id(), before);
+        let [begun] = record.retired[..] else {
+            panic!("one dealing was begun");
+        };
+        assert_eq!(holding(&setup.members, &begun), [1, 2, 3]);
+        let again = setup.combiner_as(&setup.combiner);
+        assert_eq!(again.recover(b"context", &kept).unwrap(), seed);
+
+        // The next refresh leaves one share with each member, of the same
+        // secret.
+        let mut last = Vec::new();
+        again
+            .renew(b"context", &kept, &mut |record| {
+                last = record.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        let record = Record::from_bytes(&last).unwrap();
+        assert!(record.retired.is_empty());
+        assert_eq!(holding(&setup.members, &record.dealing.id()), [1, 2, 3]);
+        assert_eq!(setup.shares_held(), 3);
+        assert_eq!(again.recover(b"context", &last).unwrap(), seed);
+        // The record from before the refresh is of no use any more.
+        assert!(matches!(
+            again.recover(b"context", &kept),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+    }
+
+    #[test]
+    fn a_record_cannot_have_the_dealing_in_use_forgotten() {
+        let setup = setup();
+        let combiner = setup.combiner_as(&setup.combiner);
+        let (stored, seed) = combiner.create(b"context").unwrap();
+
+        // Someone who can write the combiner's storage lists the dealing
+        // in use among those to clear up, and a refresh then fails.
+        let mut record = Record::from_bytes(&stored).unwrap();
+        record.retired.push(record.dealing.id());
+        let tampered = record.to_bytes().unwrap();
+        setup.set_down(&[3]);
+        let mut kept = tampered.to_vec();
+        let failed = combiner.renew(b"context", &tampered, &mut |record| {
+            kept = record.to_vec();
+            Ok(())
+        });
+        assert!(failed.is_err());
+
+        // The members still hold the key.
+        setup.set_down(&[]);
+        assert_eq!(holding(&setup.members, &record.dealing.id()), [1, 2, 3]);
+        assert_eq!(combiner.recover(b"context", &kept).unwrap(), seed);
+        assert_eq!(combiner.recover(b"context", &tampered).unwrap(), seed);
+    }
+
+    #[test]
+    fn a_reshare_moves_keys_to_another_group() {
+        let setup = setup();
+        let old = setup.enclave();
+        let key = name("key");
+        let info = old.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let blob = old.seal(b"secret", b"label").unwrap();
+        let before = setup.dealing(&key);
+
+        // Member 3 leaves, two machines join, and three are now needed.
+        // The members that stay start again with the new group, under
+        // other numbers.
+        let joining = [machine(), machine()];
+        let machines = [
+            same(&joining[0]),
+            same(&setup.machines[1]),
+            same(&setup.machines[0]),
+            same(&joining[1]),
+        ];
+        let new = start(3, &machines, setup.combiner.identity.public_key());
+        let combiner = new
+            .combiner(&setup.combiner)
+            .moving_from(setup.combiner_as(&setup.combiner));
+        let moving = VirtualEnclave::new(combiner, setup.records.clone());
+
+        // Until a key is moved it is used where it is.
+        verify(
+            &info.public_key,
+            b"before",
+            &moving.sign(&key, b"before").unwrap(),
+        );
+        assert_eq!(setup.record(&key).group, setup.group.id());
+
+        moving.renew().unwrap();
+
+        // The same keys, now held by the new group and by nobody else.
+        assert_eq!(moving.load(&key).unwrap(), info);
+        let record = setup.record(&key);
+        assert_eq!(record.group, new.group.id());
+        assert_eq!(record.dealing.threshold(), 3);
+        assert_eq!(record.dealing.parties(), 4);
+        assert!(record.retired.is_empty());
+        assert_eq!(holding(&new.members, &record.dealing.id()), [1, 2, 3, 4]);
+        assert_eq!(setup.holders(&before), [0u8; 0]);
+        assert_eq!(holding(&new.members, &before.id()), [0u8; 0]);
+        assert_eq!(shares_on(&setup.machines[2..]), 0);
+        assert_eq!(shares_on(&machines), 8);
+
+        // A combiner that knows only the new group uses them. One that
+        // knows only the old group cannot.
+        let settled = VirtualEnclave::new(new.combiner(&setup.combiner), setup.records.clone());
+        verify(
+            &info.public_key,
+            b"after",
+            &settled.sign(&key, b"after").unwrap(),
+        );
+        assert_eq!(
+            settled.unseal(&blob, b"label").unwrap().as_slice(),
+            b"secret"
+        );
+        assert!(matches!(old.sign(&key, b"after"), Err(Error::Store(_))));
+
+        // Keys made while moving go to the new group.
+        let later = name("later");
+        moving.generate(&later, SIG, &KeyPolicy::new()).unwrap();
+        assert_eq!(setup.record(&later).group, new.group.id());
+        settled.sign(&later, b"message").unwrap();
+    }
+
+    #[test]
+    fn a_reshare_replaces_a_member_that_is_gone() {
+        let setup = setup();
+        let old = setup.enclave();
+        let key = name("key");
+        let info = old.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&key);
+
+        // Member 3 is gone for good, and a new machine takes its place.
+        setup.set_down(&[3]);
+        let machines = [
+            same(&setup.machines[0]),
+            same(&setup.machines[1]),
+            machine(),
+        ];
+        let new = start(2, &machines, setup.combiner.identity.public_key());
+        let combiner = new
+            .combiner(&setup.combiner)
+            .moving_from(setup.combiner_as(&setup.combiner));
+        let moving = VirtualEnclave::new(combiner, setup.records.clone());
+        moving.renew().unwrap();
+
+        let record = setup.record(&key);
+        assert_eq!(record.group, new.group.id());
+        assert_eq!(holding(&new.members, &record.dealing.id()), [1, 2, 3]);
+        verify(
+            &info.public_key,
+            b"message",
+            &moving.sign(&key, b"message").unwrap(),
+        );
+        // The members that stayed have forgotten their old shares. The
+        // one that is gone could not be asked, and what it holds is one
+        // share of a dealing that needs two.
+        assert_eq!(setup.holders(&before), [3]);
+        assert_eq!(record.retired, [before.id()]);
+
+        // From here on the group is the new one, and its next refresh
+        // has nobody left to ask about the old dealing.
+        let settled = VirtualEnclave::new(new.combiner(&setup.combiner), setup.records.clone());
+        settled.renew().unwrap();
+        assert!(setup.record(&key).retired.is_empty());
+        verify(
+            &info.public_key,
+            b"message",
+            &settled.sign(&key, b"message").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_member_takes_new_shares_only_for_the_group_it_runs_with() {
+        let setup = setup();
+        let old = setup.enclave();
+        let key = name("key");
+        let info = old.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&key);
+
+        // The same three machines, with all three needed from now on.
+        // Members 1 and 2 have started again with the new group; member
+        // 3 is still running with the old one.
+        let keys: Vec<&[u8]> = (1..=3)
+            .map(|member| setup.group.member(member).unwrap())
+            .collect();
+        let group = Group::new(3, &keys).unwrap();
+        let combiner = setup.combiner.identity.public_key();
+        let (members, mut addresses): (Vec<_>, Vec<_>) = setup.machines[..2]
+            .iter()
+            .map(|machine| serve(&group, machine, combiner))
+            .unzip();
+        addresses.push(setup.addresses[2]);
+        let new = Started {
+            group,
+            members,
+            addresses,
+        };
+        let combiner = new
+            .combiner(&setup.combiner)
+            .moving_from(setup.combiner_as(&setup.combiner));
+        let moving = VirtualEnclave::new(combiner, setup.records.clone());
+
+        assert!(matches!(moving.renew(), Err(Error::Refused { .. })));
+
+        // The key is where it was, and the shares that members 1 and 2
+        // took of the new dealing are forgotten.
+        let record = setup.record(&key);
+        assert_eq!(record.group, setup.group.id());
+        assert_eq!(record.dealing.id(), before.id());
+        assert!(record.retired.is_empty());
+        assert_eq!(setup.shares_held(), 3);
+        verify(
+            &info.public_key,
+            b"message",
+            &moving.sign(&key, b"message").unwrap(),
+        );
+    }
+
+    #[test]
+    fn only_the_groups_own_records_are_renewed() {
+        // The group's records are kept beside those of a software
+        // enclave, which has nothing to renew.
+        let setup = setup();
+        let enclave = setup.enclave();
+        let software = SeededKeys::new(crate::member::testing::Seeds, setup.records.clone());
+        software.renew().unwrap();
+        let (held, plain) = (name("held"), name("plain"));
+        let info = software.generate(&plain, SIG, &KeyPolicy::new()).unwrap();
+        let record = setup.records.get(&plain).unwrap().unwrap();
+        assert!(matches!(software.renew(), Err(Error::Unsupported { .. })));
+
+        enclave.generate(&held, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&held);
+        enclave.renew().unwrap();
+        assert_ne!(setup.dealing(&held).id(), before.id());
+        assert_eq!(setup.records.get(&plain).unwrap().unwrap(), record);
+        assert_eq!(software.load(&plain).unwrap(), info);
+    }
+
+    #[test]
+    fn the_record_of_a_key_reads_back() {
+        let (dealing, _) = deal(&[7; 32], 2, 3, b"context").unwrap();
+        let record = Record {
+            group: [1; ID_LEN],
+            dealing,
+            retired: vec![[2; ID_LEN], [3; ID_LEN]],
+        };
+        let bytes = record.to_bytes().unwrap();
+        let read = Record::from_bytes(&bytes).unwrap();
+        assert_eq!(read.group, record.group);
+        assert_eq!(read.dealing.id(), record.dealing.id());
+        assert_eq!(read.retired, record.retired);
+        assert_eq!(
+            bytes.len(),
+            1 + 64 + 2 + record.dealing.to_bytes().len() + 128
+        );
+
+        // Anything else is not a record: cut short, with bytes left
+        // over, of another version, or a bare dealing.
+        for cut in [0, 1, 64, 66, bytes.len() - 129, bytes.len() - 1] {
+            assert!(Record::from_bytes(&bytes[..cut]).is_none(), "{cut}");
+        }
+        assert!(Record::from_bytes(&[&bytes[..], &[0]].concat()).is_none());
+        let mut other = bytes.to_vec();
+        other[0] = 2;
+        assert!(Record::from_bytes(&other).is_none());
+        assert!(Record::from_bytes(&record.dealing.to_bytes()).is_none());
     }
 
     #[test]

@@ -10,7 +10,8 @@ crate is being built in steps. So far it does two things:
 
 - **Keys held by a group.** A signing or decryption key is split across
   machines and used through the ordinary EnclaveMe key API. The key is put
-  back together in one process, the combiner, for each use.
+  back together in one process, the combiner, for each use. The shares can
+  be refreshed, and the group changed, without changing the key.
 - **Attested secret release.** A secret is split among parties, and they
   give it back only to an enclave that proves what it is.
 
@@ -177,11 +178,17 @@ The machine that uses the keys has a key enclave like any other:
 use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
 
 let combiner = Combiner::tcp(group, identity, keys, tee, &["a:7000", "b:7000", "c:7000"])?;
-let enclave = Enclave::from_parts(Arc::new(VirtualEnclave::new(combiner, store)), None);
+let held = Arc::new(VirtualEnclave::new(combiner, store));
+let enclave = Enclave::from_parts(held.clone(), None);
 
 let key = enclave.signing_key("release")?;   // dealt to the members
 let signature = key.sign(b"message")?;       // any t of them are asked
 key.protection();                            // Protection::SharedAtRest
+
+// A refresh: every member gets a new share of each key and forgets the old.
+held.renew()?;
+// A reshare: a combiner for the new group deals itself the old group's keys.
+VirtualEnclave::new(new_combiner.moving_from(old_combiner), store).renew()?;
 ```
 
 What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
@@ -192,8 +199,13 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   level allow that.
 - **A member approves a key, not each signature.** It cannot see what is
   being signed.
-- **Nothing repairs shares yet.** Making a key needs every member; using it
-  needs *t*; a member that loses its storage has lost its shares.
+- **Making a key needs every member; using it needs *t*.** A refresh needs
+  every member too. It deals each key again, so old shares and new do not
+  add up, and a share that was lost is replaced. A reshare deals the keys
+  to another group and needs *t* of the old members and all of the new
+  (section 8 of [SPEC.md](SPEC.md)).
+- **The combiner's records must be the latest.** A copy from before a
+  refresh names shares the members have forgotten.
 - **Known by evidence alone, the combiner is any machine that runs the
   named code** in a good enough place, whoever operates it. A combiner in
   an enclave shows each member the evidence for its identity key on every
@@ -206,8 +218,8 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Roles and per-use approval, refresh, reshare and backup, and members that
-show their own evidence. See the project's DESIGN.md, section 7.
+Roles and per-use approval, backup, state that cannot be rolled back, and
+members that show their own evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.

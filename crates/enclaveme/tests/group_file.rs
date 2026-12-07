@@ -37,15 +37,9 @@ impl Machines {
 
     /// Writes the group's file with this `[combiner]` section.
     fn file(&self, combiner: &str) -> PathBuf {
-        let mut text = String::from("# Any two of the three.\nthreshold = 2\n\n");
-        for (local, listener) in self.members.iter().zip(&self.listeners) {
-            let address = listener.local_addr().unwrap();
-            let key = mpc::identity(local).unwrap();
-            text += &format!("[[member]]\naddress = \"{address}\"\nkey = \"{key}\"\n\n");
-        }
-        text += &format!("[combiner]\n{combiner}");
+        let members: Vec<_> = self.members.iter().zip(&self.listeners).collect();
         let path = self.dirs[4].path().join("group.toml");
-        std::fs::write(&path, text).unwrap();
+        write_file(&path, 2, &members, combiner);
         path
     }
 
@@ -68,6 +62,95 @@ impl Machines {
             std::thread::spawn(move || member.listen(&listener));
         }
     }
+}
+
+/// Writes a group's file: these members, each where its listener is, and
+/// this `[combiner]` section.
+fn write_file(path: &Path, threshold: u8, members: &[(&Enclave, &TcpListener)], combiner: &str) {
+    let mut text = format!("# Any {threshold} of these.\nthreshold = {threshold}\n\n");
+    for (local, listener) in members {
+        let address = listener.local_addr().unwrap();
+        let key = mpc::identity(local).unwrap();
+        text += &format!("[[member]]\naddress = \"{address}\"\nkey = \"{key}\"\n\n");
+    }
+    text += &format!("[combiner]\n{combiner}");
+    std::fs::write(path, text).unwrap();
+}
+
+/// How many shares a machine holds, from the files in its directory.
+fn shares_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("key-_share-")
+        })
+        .count()
+}
+
+#[test]
+fn a_group_is_refreshed_and_changed_from_its_files() {
+    let mut machines = Machines::new();
+    let file = machines.file(&machines.plain_combiner());
+    machines.serve(&file);
+    let enclave = mpc::connect(&machines.combiner, &file).unwrap();
+    let key = enclave.signing_key("release").unwrap();
+    let blob = enclave.seal(b"api token").unwrap();
+    let shares =
+        |dirs: &[TempDir]| -> Vec<usize> { dirs.iter().map(|dir| shares_in(dir.path())).collect() };
+    // One share of the key and one of what seals, with each member.
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 2]);
+
+    // A refresh: the same keys, used through the handles made before it.
+    mpc::refresh(&machines.combiner, &file).unwrap();
+    let signature = key.sign(b"message").unwrap();
+    key.public_key().verify(b"message", &signature).unwrap();
+    assert_eq!(*enclave.unseal(&blob).unwrap(), *b"api token");
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 2]);
+
+    // A new machine takes the third member's place, and all three are
+    // needed from now on. The members that stay start again with the new
+    // file; a test cannot stop the old ones, so they get new addresses.
+    let dir = tempfile::tempdir().unwrap();
+    let newcomer = machine(dir.path());
+    let locals = [&newcomer, &machines.members[0], &machines.members[1]];
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let members: Vec<_> = locals.into_iter().zip(&listeners).collect();
+    let new_file = machines.dirs[4].path().join("new-group.toml");
+    write_file(&new_file, 3, &members, &machines.plain_combiner());
+    for (local, listener) in locals.into_iter().zip(listeners) {
+        let member = mpc::Member::open(local, &new_file).unwrap();
+        std::thread::spawn(move || member.listen(&listener));
+    }
+
+    // Nothing has moved yet, and a refresh of the new group says so.
+    assert!(matches!(
+        mpc::refresh(&machines.combiner, &new_file),
+        Err(Error::Store(_))
+    ));
+
+    mpc::reshare(&machines.combiner, &file, &new_file).unwrap();
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 0]);
+    assert_eq!(shares_in(dir.path()), 2);
+
+    // The keys are the new group's now, and the same keys.
+    let moved = mpc::connect(&machines.combiner, &new_file).unwrap();
+    let again = moved.signing_key("release").unwrap();
+    assert_eq!(again.public_key().as_bytes(), key.public_key().as_bytes());
+    let signature = again.sign(b"moved").unwrap();
+    key.public_key().verify(b"moved", &signature).unwrap();
+    assert_eq!(*moved.unseal(&blob).unwrap(), *b"api token");
+    assert!(matches!(key.sign(b"message"), Err(Error::Store(_))));
+
+    // Doing it again does no harm: the keys are dealt to the new group
+    // once more. And the new group refreshes like any other.
+    mpc::reshare(&machines.combiner, &file, &new_file).unwrap();
+    mpc::refresh(&machines.combiner, &new_file).unwrap();
+    again.sign(b"message").unwrap();
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 0]);
+    assert_eq!(shares_in(dir.path()), 2);
 }
 
 #[test]

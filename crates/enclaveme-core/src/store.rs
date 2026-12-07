@@ -21,6 +21,13 @@ pub trait KeyStore: Send + Sync {
     /// and a reader sees the whole record or none of it.
     fn create(&self, name: &KeyName, record: &[u8]) -> Result<()>;
 
+    /// Puts a new record in place of the one under that name. Fails with
+    /// [`crate::Error::KeyNotFound`] if there is none.
+    ///
+    /// Must be atomic: a reader sees the old record or the new one, whole,
+    /// and so does whoever looks after a crash.
+    fn replace(&self, name: &KeyName, record: &[u8]) -> Result<()>;
+
     /// Removes a record. Returns whether one existed.
     fn delete(&self, name: &KeyName) -> Result<bool>;
 
