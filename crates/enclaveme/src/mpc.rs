@@ -89,6 +89,43 @@
 //! it was started with, or one it was told of with
 //! [`Member::moving_to`].
 //!
+//! # Backups
+//!
+//! A backup is a second set of shares of every key, held by a second
+//! group of machines with a file of its own. They are needed when the
+//! backup is made and when it is used, and are best switched off and kept
+//! somewhere else in between. On the combiner:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! enclaveme::mpc::backup(&local, "group.toml", "backup.toml")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The members of the group must know the backup's group
+//! ([`Member::moving_to`]), and every machine in `backup.toml` must be
+//! running as a member. Give them `role = "recovery"`, so that their
+//! shares are for bringing keys back and nothing else.
+//!
+//! If the group is lost, the keys are brought back to a new group with
+//! [`reshare`], from the backup's file:
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! let local = enclaveme::detect()?;
+//! enclaveme::mpc::reshare(&local, "backup.toml", "new-group.toml")?;
+//! let enclave = enclaveme::mpc::connect(&local, "new-group.toml")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! That needs `threshold` of the backup's members, started knowing the
+//! new group, every member of the new group, and the combiner's records
+//! of the keys (see the rules below). The backup is still a backup
+//! afterwards.
+//!
 //! # Approving each use
 //!
 //! Every time the combiner asks a member for a share it says what for:
@@ -132,9 +169,10 @@
 //!   - `role`: if `"recovery"`, the member gives its share only for keys
 //!     to be refreshed or moved to another group, never for them to be
 //!     used. It is a share kept for when another member is lost. Such
-//!     members do not count towards the `threshold` a use needs, so there
-//!     must be at least `threshold` others. `"full"`, the default, is a
-//!     member that gives its share for anything.
+//!     members do not count towards the `threshold` a use needs: a group
+//!     with fewer than `threshold` others can hold a backup, and no keys
+//!     of its own. `"full"`, the default, is a member that gives its
+//!     share for anything.
 //! - `[combiner]`: what a member requires of whoever asks for its shares.
 //!   - `level`: how well protected it must be. `"hardware"` is a
 //!     confidential VM (SEV-SNP, TDX), `"operator"` also accepts a Nitro
@@ -171,7 +209,17 @@
 //!   `threshold` shares give the key.
 //! - Copy the combiner's records after a refresh or a reshare, not
 //!   before. A copy from before names shares the members have forgotten,
-//!   and putting it back loses the keys.
+//!   and putting it back loses the keys unless they have a backup.
+//! - The combiner's records are the files named `key-_g-….bin` in its
+//!   enclave's store directory. None of them is secret. A backup is no
+//!   use without a copy of them, taken at any time after the backup was
+//!   made: keep one with the backup. Keys made after the copy are not in
+//!   it, and have no backup until [`backup`] is run again.
+//! - A backup is the key. Any `threshold` of its members, with a
+//!   combiner their file accepts, can bring every key back. Choose them
+//!   as carefully as the group itself.
+//! - A key that has a backup cannot be deleted until the backup has been
+//!   forgotten ([`forget_backup`]).
 //! - The name of a key held by a group is at most 61 characters.
 
 use std::convert::Infallible;
@@ -236,7 +284,7 @@ fn own_identity(local: &Enclave) -> Result<Identity> {
 /// cannot be: a combiner key that is not this machine's, or a level this
 /// process has no evidence for.
 pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
-    let keys = VirtualEnclave::new(combiner(local, group.as_ref())?, records(local)?);
+    let keys = VirtualEnclave::new(user(local, group.as_ref())?, records(local)?);
     Ok(Enclave::from_parts(Arc::new(keys), None))
 }
 
@@ -270,7 +318,7 @@ pub fn connect_with(
     group: impl AsRef<Path>,
     note: impl Fn(&Purpose<'_>) -> Vec<u8> + Send + Sync + 'static,
 ) -> Result<Enclave> {
-    let combiner = combiner(local, group.as_ref())?.noting(note);
+    let combiner = user(local, group.as_ref())?.noting(note);
     let keys = VirtualEnclave::new(combiner, records(local)?);
     Ok(Enclave::from_parts(Arc::new(keys), None))
 }
@@ -319,6 +367,18 @@ pub fn refresh(local: &Enclave, group: impl AsRef<Path>) -> Result<()> {
 /// its answer: wipe the machine. If it stops half-way, some keys have
 /// moved and some have not; run it again.
 ///
+/// # Restoring from a backup
+///
+/// If `from` is the file of a group that holds a [`backup`], the keys
+/// are brought back from it: dealt to the group in `to` from the
+/// backup's shares. This is for when the group that held the keys is
+/// lost. It needs `threshold` of the backup's members, each started
+/// knowing the new group ([`Member::moving_to`]), and every member of
+/// the new group. The backup stays a backup. Machines of the lost group
+/// are not asked to forget anything: wipe any that turn up. A key made
+/// since the backup is not in it: the others are brought back, and the
+/// error says that something was left.
+///
 /// # Errors
 ///
 /// Fails as [`connect`] does for either file, or if too few of the old
@@ -329,15 +389,94 @@ pub fn reshare(local: &Enclave, from: impl AsRef<Path>, to: impl AsRef<Path>) ->
     VirtualEnclave::new(combiner, records(local)?).renew()
 }
 
+/// Gives the group in the file at `backup` a backup of every key that the
+/// group in the file at `group` holds. Run it on the combiner.
+///
+/// A backup is a second set of shares of the same keys. They do not add
+/// up with the group's own, and a refresh or a reshare of the group
+/// leaves them good. The keys stay where they are and are used as
+/// before. If the group is lost, [`reshare`] brings the keys back from
+/// the backup.
+///
+/// The backup's members are ordinary members, started with their own
+/// file, and every one of them must be running when this is called.
+/// Afterwards they can be switched off until they are needed. The
+/// members of `group` must have been told of the backup's group
+/// ([`Member::moving_to`]): they give their shares for nothing else.
+///
+/// Running it again replaces the backup: its members get new shares,
+/// forget the old ones, and get shares of the keys made since.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// let local = enclaveme::detect()?;
+/// enclaveme::mpc::backup(&local, "group.toml", "backup.toml")?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Fails as [`connect`] does for either file, if the two files are of
+/// the same group, or if too few members of the group or not all of the
+/// backup's can be reached and agree. A key whose backup could not be
+/// made keeps the one it had.
+pub fn backup(local: &Enclave, group: impl AsRef<Path>, backup: impl AsRef<Path>) -> Result<()> {
+    let holding = combiner(local, group.as_ref())?;
+    let combiner = combiner(local, backup.as_ref())?.backing_up(holding);
+    VirtualEnclave::new(combiner, records(local)?).renew()
+}
+
+/// Has the group in the file at `backup` forget its backup of every key.
+/// Run it on the combiner, with the backup's members running.
+///
+/// A backup counts as gone once so many of its members have forgotten
+/// their shares that fewer than `threshold` are left. A key cannot be
+/// deleted while it has a backup.
+///
+/// # Errors
+///
+/// Fails as [`connect`] does, or with [`Error::QuorumUnavailable`] at
+/// the first key whose backup too few members could be told to forget.
+pub fn forget_backup(local: &Enclave, backup: impl AsRef<Path>) -> Result<()> {
+    let combiner = combiner(local, backup.as_ref())?.forgetting_backups();
+    VirtualEnclave::new(combiner, records(local)?).renew()
+}
+
 /// Where this machine keeps the records of a group's keys.
 fn records(local: &Enclave) -> Result<Arc<GroupRecords>> {
     let store = local.store().ok_or(NO_STORE)?;
     Ok(Arc::new(GroupRecords(store.clone())))
 }
 
+/// This machine as the combiner of the group in a file, to make keys and
+/// use them.
+fn user(local: &Enclave, group: &Path) -> Result<Combiner> {
+    let file = GroupFile::read(group)?;
+    let threshold = usize::from(file.group.threshold());
+    let full = file
+        .roles
+        .iter()
+        .filter(|role| **role == Role::Full)
+        .count();
+    if full < threshold {
+        return Err(problem(
+            group,
+            format!(
+                "`threshold` is {threshold} and only {full} members are not for recovery: \
+                 no key could be used"
+            ),
+        ));
+    }
+    combiner_of(local, file)
+}
+
 /// This machine as the combiner of the group in a file.
 fn combiner(local: &Enclave, group: &Path) -> Result<Combiner> {
-    let file = GroupFile::read(group)?;
+    combiner_of(local, GroupFile::read(group)?)
+}
+
+fn combiner_of(local: &Enclave, file: GroupFile) -> Result<Combiner> {
     let (keys, tee) = (local.keys(), local.tee());
     let identity = own_identity(local)?;
     if file
@@ -407,13 +546,18 @@ impl Member {
         Ok(Member { inner, port })
     }
 
-    /// Lets this member's keys be moved to the group in the file at
-    /// `group` ([`reshare`]), though this machine is not in it.
+    /// Lets this member's keys be dealt to the group in the file at
+    /// `group`, though this machine is not in it: moved there
+    /// ([`reshare`]) or backed up there ([`backup`]).
     ///
-    /// A member gives its share for a move only to a group it knows. One
-    /// that stays is started with the new file and needs nothing more.
-    /// This is for a member that is left out of the new group while its
-    /// share is still needed to make the move.
+    /// A member gives its share for that only to a group it knows. One
+    /// that stays through a move is started with the new file and needs
+    /// nothing more. This is for a member that is left out of the new
+    /// group while its share is still needed to make the move, for the
+    /// members of a group that is to have a backup, and for the members
+    /// of a backup when the keys are brought back to a new group.
+    ///
+    /// It can be called more than once, for more than one group.
     ///
     /// # Errors
     ///
@@ -503,15 +647,17 @@ impl fmt::Display for Problem {
 
 impl std::error::Error for Problem {}
 
+fn problem(path: &Path, what: String) -> Error {
+    Error::Backend(Box::new(Problem(format!("{}: {what}", path.display()))))
+}
+
 type Parsed<T> = core::result::Result<T, String>;
 
 impl GroupFile {
     fn read(path: &Path) -> Result<Self> {
-        let problem =
-            |what: String| Error::Backend(Box::new(Problem(format!("{}: {what}", path.display()))));
         let text = std::fs::read_to_string(path)
-            .map_err(|error| problem(format!("cannot read: {error}")))?;
-        Self::parse(&text).map_err(problem)
+            .map_err(|error| problem(path, format!("cannot read: {error}")))?;
+        Self::parse(&text).map_err(|what| problem(path, what))
     }
 
     fn parse(text: &str) -> Parsed<Self> {
@@ -550,13 +696,6 @@ impl GroupFile {
             });
         }
         let group = Group::new(threshold, &keys).map_err(|error| error.to_string())?;
-        let full = roles.iter().filter(|role| **role == Role::Full).count();
-        if full < usize::from(threshold) {
-            return Err(format!(
-                "`threshold` is {threshold} and only {full} members are not for recovery: \
-                 no key could be used"
-            ));
-        }
 
         const PLACE: &str = "[combiner]";
         let Some(Value::Table(combiner)) = file.get("combiner") else {
@@ -768,12 +907,11 @@ mod tests {
                 .contains("`role`")
         );
         assert!(roles(["role = 1", "", ""]).unwrap_err().contains("role"));
-        // Two are needed to use a key, so two must be there for that.
+        // A group of recovery members is one that holds backups.
         let recovery = "role = \"recovery\"";
-        assert!(
-            roles(["", recovery, recovery])
-                .unwrap_err()
-                .contains("no key could be used")
+        assert_eq!(
+            roles([recovery, recovery, recovery]).unwrap(),
+            [Role::Recovery; 3]
         );
     }
 

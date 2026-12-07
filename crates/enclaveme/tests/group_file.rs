@@ -193,6 +193,145 @@ fn a_group_is_refreshed_and_changed_from_its_files() {
     assert_eq!(shares_in(dir.path()), 2);
 }
 
+/// Machines listening as the members of a group written to `path`: any
+/// two of them, each with these further settings in the file. `open`
+/// starts a member from the file.
+fn start_group(
+    path: &Path,
+    locals: &[&Enclave],
+    settings: &str,
+    combiner: &str,
+    open: impl Fn(&Enclave) -> mpc::Member,
+) {
+    let listeners: Vec<TcpListener> = locals
+        .iter()
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let members: Vec<_> = locals
+        .iter()
+        .zip(&listeners)
+        .map(|(local, listener)| (*local, listener.local_addr().unwrap(), settings))
+        .collect();
+    write_file(path, 2, &members, combiner);
+    for (local, listener) in locals.iter().zip(listeners) {
+        let member = open(local);
+        std::thread::spawn(move || member.listen(&listener));
+    }
+}
+
+#[test]
+fn keys_are_backed_up_and_brought_back_from_files() {
+    let machines = Machines::new();
+    let files = machines.dirs[4].path();
+    let combiner = machines.plain_combiner();
+    let locals: Vec<&Enclave> = machines.members.iter().collect();
+
+    // Three machines that will hold the backup. Their shares are for
+    // bringing keys back and nothing else.
+    let backup_dirs: Vec<TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let backup_machines: Vec<Enclave> = backup_dirs.iter().map(|d| machine(d.path())).collect();
+    let backup_locals: Vec<&Enclave> = backup_machines.iter().collect();
+    let recovery = "role = \"recovery\"";
+    let backup = files.join("backup.toml");
+    start_group(&backup, &backup_locals, recovery, &combiner, |local| {
+        mpc::Member::open(local, &backup).unwrap()
+    });
+
+    // The group, whose members know where their keys may be backed up.
+    let file = files.join("group.toml");
+    start_group(&file, &locals, "", &combiner, |local| {
+        let member = mpc::Member::open(local, &file).unwrap();
+        member.moving_to(&backup).unwrap()
+    });
+    let enclave = mpc::connect(&machines.combiner, &file).unwrap();
+    let key = enclave.signing_key("release").unwrap();
+    let blob = enclave.seal(b"api token").unwrap();
+
+    // A group that only holds backups has no keys of its own.
+    let Err(error) = mpc::connect(&machines.combiner, &backup) else {
+        panic!("a backup's group should not be used");
+    };
+    assert!(
+        error.to_string().contains("no key could be used"),
+        "{error}"
+    );
+    // And a group is not its own backup.
+    assert!(matches!(
+        mpc::backup(&machines.combiner, &file, &file),
+        Err(Error::InvalidInput(_))
+    ));
+
+    mpc::backup(&machines.combiner, &file, &backup).unwrap();
+    let shares =
+        |dirs: &[TempDir]| -> Vec<usize> { dirs.iter().map(|dir| shares_in(dir.path())).collect() };
+    // One share of the key and one of what seals, with each machine.
+    assert_eq!(shares(&backup_dirs), [2, 2, 2]);
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 2]);
+    // The keys are used as before, and refreshed, and cannot be deleted
+    // while the backup is there.
+    mpc::refresh(&machines.combiner, &file).unwrap();
+    let signature = key.sign(b"message").unwrap();
+    key.public_key().verify(b"message", &signature).unwrap();
+    assert!(matches!(
+        enclave.delete_key("release"),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // The combiner's records are copied once the backup is made: public
+    // files, kept with the backup.
+    let kept = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(machines.dirs[3].path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("key-_g-") {
+            std::fs::copy(entry.path(), kept.path().join(entry.file_name())).unwrap();
+        }
+    }
+    mpc::refresh(&machines.combiner, &file).unwrap();
+
+    // Everything is lost but the backup: the group's machines and the
+    // combiner's. A new combiner starts from the copy of the records,
+    // and three new machines are to hold the keys.
+    let new_combiner = machine(kept.path());
+    let combiner = {
+        let key = mpc::identity(&new_combiner).unwrap();
+        format!("level = \"none\"\nkey = \"{key}\"\n")
+    };
+    let new_dirs: Vec<TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let new_machines: Vec<Enclave> = new_dirs.iter().map(|d| machine(d.path())).collect();
+    let new_locals: Vec<&Enclave> = new_machines.iter().collect();
+    let new_file = files.join("new-group.toml");
+    start_group(&new_file, &new_locals, "", &combiner, |local| {
+        mpc::Member::open(local, &new_file).unwrap()
+    });
+    // The backup's machines are switched on, with a file that names the
+    // new combiner, and told where the keys are to go.
+    let restore = files.join("restore.toml");
+    start_group(&restore, &backup_locals, recovery, &combiner, |local| {
+        let member = mpc::Member::open(local, &restore).unwrap();
+        member.moving_to(&new_file).unwrap()
+    });
+
+    mpc::reshare(&new_combiner, &restore, &new_file).unwrap();
+    assert_eq!(shares(&new_dirs), [2, 2, 2]);
+    assert_eq!(shares(&backup_dirs), [2, 2, 2]);
+
+    // The same keys, held by the new group.
+    let restored = mpc::connect(&new_combiner, &new_file).unwrap();
+    let again = restored.signing_key("release").unwrap();
+    assert_eq!(again.public_key().as_bytes(), key.public_key().as_bytes());
+    let signature = again.sign(b"restored").unwrap();
+    key.public_key().verify(b"restored", &signature).unwrap();
+    assert_eq!(*restored.unseal(&blob).unwrap(), *b"api token");
+    mpc::refresh(&new_combiner, &new_file).unwrap();
+    again.sign(b"message").unwrap();
+
+    // Once the backup is forgotten, a key can be deleted.
+    mpc::forget_backup(&new_combiner, &restore).unwrap();
+    assert_eq!(shares(&backup_dirs), [0, 0, 0]);
+    restored.delete_key("release").unwrap();
+    assert_eq!(shares(&new_dirs), [1, 1, 1]);
+}
+
 #[test]
 fn members_keep_to_their_roles_and_approve_each_use() {
     // Any two of three. The third member's share is for recovery only,
