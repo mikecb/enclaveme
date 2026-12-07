@@ -33,6 +33,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Splitting a secret among parties, with shares each party can check (`enclaveme-mpc`) | working; [specified](crates/enclaveme-mpc/SPEC.md) and compared with the paper it follows |
 | A party releasing its share only to an attested enclave | working; tested without hardware evidence only |
 | Post-quantum channel between machines (TLS 1.3); delivering shares to parties and collecting their signed acceptances | working; [specified](crates/enclaveme-mpc/SPEC.md); the TLS library needs a C compiler to build |
+| Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; no refresh, reshare or backup yet |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
 | Everything after v0.1 | not started |

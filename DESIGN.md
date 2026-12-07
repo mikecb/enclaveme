@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 27** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 28** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -1232,10 +1232,16 @@ reference values of the combiner that parties will release shares to.
 
 What exists so far is narrower than this sketch. A group is the threshold
 and the parties' identity keys (7.10); addresses, roles and reference
-values are not in it yet, and there is no `group.toml`. A `Party` holds one
-share and serves release requests (7.9). There is no `Transport` trait yet:
-with two sides to every exchange, the channel of 7.5 over any byte stream
-is enough.
+values are not in it yet, and there is no `group.toml`. The long-running
+party is `enclaveme_mpc::member::Member`: it holds a share of each of the
+group's keys, sealed by its machine's own enclave, and answers its
+combiner (7.11). The virtual enclave is
+`enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave` built from the
+pieces by hand; the `enclaveme::mpc` front in the sketch above is not
+written yet. There is no `Transport` trait: with two sides to every
+exchange, the channel of 7.5 over any byte stream is enough, and the
+combiner is given a function that opens a connection to a member.
+`capabilities()` does not report the threshold or the party count.
 
 Key lifecycle:
 
@@ -1503,6 +1509,66 @@ concrete.
 A party takes shares only from the dealer it was told to expect, so that
 nobody else can replace its share. Acceptances say that the parties hold
 consistent shares of one secret; they say nothing about which secret.
+
+### 7.11 Keys held by a group
+
+Specified in `crates/enclaveme-mpc/SPEC.md`, section 6, and built as
+`enclaveme_mpc::member` and `enclaveme_mpc::combiner`. This is the
+SharedAtRest mode of 7.2 behind the ordinary `KeyEnclave` API.
+
+**The combiner** makes a 32-byte secret, deals it to the group (7.8, 7.10)
+and forgets it. For every signature, decapsulation or seal it asks members
+for their shares (7.9) until it has *t*, puts the secret back together,
+uses it once and forgets it again. What it keeps for a key is the dealing,
+which is public, and the public key.
+
+Decision: **the combiner is a seed source.** Every backend that cannot run
+ML-DSA or ML-KEM in hardware already works the same way: something
+produces a 32-byte seed on demand, and `SeededKeys` in `enclaveme-core`
+does the records, the algorithms and the sealing. A TPM unseals the
+seed; the virtual enclave collects it from the group. So the virtual
+enclave is `SeededKeys<Combiner>` and adds no key-handling code of its
+own. The one change to the core is that a seed source is told when a
+secret is no longer wanted, so that deleting a key reaches the members.
+
+**A member** holds any number of shares, one for each dealing, each sealed
+by its own machine's enclave and kept in its key store. It answers one
+caller only, the holder of the combiner's identity key, and will take a
+share, release one, or forget one.
+
+Decision: **a member requires both the combiner's identity key and its
+evidence.** The identity key says which machine is asking; the evidence,
+judged by the member's policy, says what it is running. A group that wants
+a combiner with no TEE says so by giving its members a policy that asks
+for no level, which is the explicit opt-in of 7.2; then the identity key is
+all that guards the shares. Requiring the identity key as well costs an
+attested combiner nothing today and closes the case where the right code
+runs somewhere the group did not intend.
+
+Decision: **deleting a key means the members forget.** The combiner asks
+every member, and the key counts as deleted once *n* − *t* + 1 have
+confirmed, because fewer than *t* shares are then left. Until then the
+combiner keeps its record and the caller gets an error.
+
+Decision: **making a key needs every member; using it needs *t*.** If a
+member cannot be reached when a key is made, there is no key, and the
+members that did take a share are told to forget it (7.8).
+
+What this step leaves open, each written into the specification's "what it
+does not give":
+
+- **A member approves a key, not each use.** The request carries no
+  description of the operation, because `KeyEnclave::sign` has nowhere to
+  take one from. A member's check can tell keys apart by the dealing's
+  context. Per-use approval belongs with roles.
+- **The combiner's identity key is configured by hand.** A confidential VM
+  whose keys last only as long as the process (5.2) gets a new one at each
+  start. Identity keys vouched for by evidence (7.5) remove this, and are
+  the next step: until then the attested combiner that 7.2 makes the
+  default is awkward to run.
+- **No refresh, reshare or backup yet.** A lost share stays lost.
+- **One connection per member per use.** Nothing is kept open or done in
+  parallel.
 
 ## 8. Sealed blob format
 
@@ -1772,11 +1838,17 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    verifier has been checked against genuine SNP, TDX and Nitro evidence
    (milestone 2), but the two have not been run together on a real
    confidential VM.
-4. **Virtual enclave, engineering track (next)** — the rest of
-   `enclaveme-mpc` Track A (7.6): SharedAtRest keys behind the `KeyEnclave`
-   API with an attested combiner, refresh, reshare, party roles, backup,
-   identity keys vouched for by evidence (7.5), and rollback-proof state
-   kept by a quorum (7.4).
+4. **Virtual enclave, engineering track (in progress)** — the rest of
+   `enclaveme-mpc` Track A (7.6).
+   *Done:* SharedAtRest keys behind the `KeyEnclave` API (7.11): a group's
+   members hold the shares, a combiner makes, uses and deletes the keys,
+   and signing, decapsulation and sealing work through the facade's
+   ordinary key types. Tested end to end over TCP.
+   *Next:* identity keys vouched for by evidence (7.5), which the attested
+   combiner needs to be practical.
+   *Then:* the `enclaveme::mpc` front and `group.toml` (7.4), refresh,
+   reshare, party roles with per-use approval, backup, and rollback-proof
+   state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -1867,6 +1939,9 @@ PQ Threshold mode.
 | 54 | Party channel | TLS 1.3 through `rustls`, with every choice fixed: X25519 + ML-KEM-768, ML-DSA-87 identity keys as raw public keys, AES-256-GCM. Not a protocol of our own. Accepted costs: a C dependency (`aws-lc-rs`) in `enclaveme-mpc`, and a key exchange one category below the default until the library offers P-384 + ML-KEM-1024 (7.5) |
 | 55 | Groups and acceptances | A group is the threshold and the parties' identity keys; a party accepts a dealing by signing the group's id, the dealing's id and its number, and takes shares only from the dealer it expects (7.10) |
 | 56 | Party roles | Moved from milestone 3 to milestone 4, where resharing gives a second operation for a role to tell apart (7.9) |
+| 57 | Virtual enclave keys | The combiner is a seed source under the same `SeededKeys` every software-crypto backend uses; a seed source is told when a secret is no longer wanted (7.11) |
+| 58 | Who a member answers | Only the holder of the combiner's identity key, and for a release also only on evidence that meets the member's policy. A policy that asks for no level is how a group allows a combiner with no TEE (7.11) |
+| 59 | Deleting a group's key | The members are told to forget; the key is deleted once *n* − *t* + 1 confirm (7.11) |
 
 ## 15. Open questions
 

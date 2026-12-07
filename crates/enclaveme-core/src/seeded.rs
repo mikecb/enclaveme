@@ -45,6 +45,16 @@ pub trait SeedSource: Send + Sync {
     /// Produces a secret again from the bytes [`create`](Self::create)
     /// returned for the same `context`.
     fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed>;
+
+    /// Destroys whatever this source keeps elsewhere for a secret, given
+    /// what [`create`](Self::create) returned for it. Called when a key is
+    /// deleted, and when a new secret turns out not to be needed.
+    ///
+    /// Most sources keep nothing but the stored bytes and have nothing to
+    /// do, which is the default.
+    fn forget(&self, _context: &[u8], _stored: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A key enclave over a [`SeedSource`] and a [`KeyStore`].
@@ -93,6 +103,12 @@ impl<S: SeedSource> SeededKeys<S> {
             .recover(&key_context(name, record.algorithm), &record.private)
     }
 
+    /// Drops a secret that was made and will not be used. There is nothing
+    /// to do about a failure: the secret was never anyone's key.
+    fn discard(&self, context: &[u8], stored: &[u8]) {
+        let _ = self.source.forget(context, stored);
+    }
+
     /// The key that seals blobs, made on first use.
     fn seal_root(&self, create: bool) -> Result<Seed> {
         let name = KeyName::internal(SEAL_ROOT)?;
@@ -106,9 +122,13 @@ impl<S: SeedSource> SeededKeys<S> {
             }
             let (stored, _) = self.source.create(SEAL_CONTEXT)?;
             match self.store.create(&name, &stored) {
-                // Created, or someone else just did: read it back either way.
-                Ok(()) | Err(Error::KeyExists) => {}
-                Err(e) => return Err(e),
+                Ok(()) => {}
+                // Someone else just made one: drop ours and read theirs.
+                Err(Error::KeyExists) => self.discard(SEAL_CONTEXT, &stored),
+                Err(e) => {
+                    self.discard(SEAL_CONTEXT, &stored);
+                    return Err(e);
+                }
             }
         }
     }
@@ -160,16 +180,28 @@ impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
                 available: protection,
             });
         }
-        let (private, seed) = self.source.create(&key_context(name, algorithm))?;
-        let record = KeyRecord {
-            algorithm,
-            protection,
-            provider: self.source.provider(),
-            public_key: soft::public_key(algorithm, &seed)?,
-            private,
-        };
-        self.store.create(name, &record.encode()?)?;
-        Ok(info(name, record))
+        // Making a secret can be costly, so look before making one that
+        // would only be thrown away. The store still decides races.
+        if self.store.get(name)?.is_some() {
+            return Err(Error::KeyExists);
+        }
+        let context = key_context(name, algorithm);
+        let (private, seed) = self.source.create(&context)?;
+        let made = soft::public_key(algorithm, &seed).and_then(|public_key| {
+            let record = KeyRecord {
+                algorithm,
+                protection,
+                provider: self.source.provider(),
+                public_key,
+                private: private.clone(),
+            };
+            self.store.create(name, &record.encode()?)?;
+            Ok(record)
+        });
+        if made.is_err() {
+            self.discard(&context, &private);
+        }
+        Ok(info(name, made?))
     }
 
     fn load(&self, name: &KeyName) -> Result<KeyInfo> {
@@ -177,6 +209,15 @@ impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
     }
 
     fn delete(&self, name: &KeyName) -> Result<()> {
+        match self.record(name) {
+            Ok(record) => self
+                .source
+                .forget(&key_context(name, record.algorithm), &record.private)?,
+            Err(Error::KeyNotFound) => return Err(Error::KeyNotFound),
+            // Unreadable, or another backend's: nothing of this source's
+            // to forget, and the caller still wants the record gone.
+            Err(_) => {}
+        }
         if self.store.delete(name)? {
             Ok(())
         } else {

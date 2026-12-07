@@ -1,6 +1,6 @@
 [package]
 name = "enclaveme-mpc"
-description = "MPC virtual enclave backend for EnclaveMe (experimental; attested secret release so far)"
+description = "MPC virtual enclave backend for EnclaveMe (experimental; keys shared at rest and attested secret release so far)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

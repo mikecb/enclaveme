@@ -6,6 +6,11 @@
 //! to a key the same evidence vouches for, so nothing in between can read
 //! it. The messages are plain bytes and need no secure channel.
 //!
+//! This [`Party`] holds a single share and answers anyone who shows the
+//! right evidence. A machine that holds a share of each of a group's keys,
+//! for the group's combiner alone, is a
+//! [`Member`](crate::member::Member).
+//!
 //! Over a [`Channel`] the two sides are one call each: the party calls
 //! [`Party::serve`] and the enclave calls [`ask`]. The channel adds that
 //! the enclave knows which party answered, and that the request cannot be
@@ -92,10 +97,10 @@ pub type Challenge = [u8; CHALLENGE_LEN];
 
 const VERSION: u8 = 1;
 const REQUEST_LABEL: &[u8] = b"enclaveme/v1/release/request";
-/// How many challenges a party remembers. Beyond this the oldest is dropped.
 /// Kinds of request a party answers over a channel (4.2).
-const KIND_CHALLENGE: u8 = 1;
-const KIND_RELEASE: u8 = 2;
+pub(crate) const KIND_CHALLENGE: u8 = 1;
+pub(crate) const KIND_RELEASE: u8 = 2;
+/// How many challenges a party remembers. Beyond this the oldest is dropped.
 const MAX_CHALLENGES: usize = 64;
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -194,6 +199,7 @@ pub fn open(
 pub struct Asking<'a> {
     evidence: &'a Verified,
     payload: &'a [u8],
+    dealing: &'a Dealing,
 }
 
 impl Asking<'_> {
@@ -207,9 +213,96 @@ impl Asking<'_> {
     pub fn payload(&self) -> &[u8] {
         self.payload
     }
+
+    /// The dealing whose share is asked for. Its
+    /// [`context`](Dealing::context) says what the secret is.
+    pub fn dealing(&self) -> &Dealing {
+        self.dealing
+    }
 }
 
-type Check = Box<dyn Fn(&Asking<'_>) -> bool + Send + Sync>;
+pub(crate) type Check = Box<dyn Fn(&Asking<'_>) -> bool + Send + Sync>;
+
+/// The challenges a party has given out and not yet seen used.
+pub(crate) struct Challenges {
+    issued: VecDeque<(Challenge, Instant)>,
+    lifetime: Duration,
+}
+
+impl Challenges {
+    pub(crate) fn new() -> Self {
+        Challenges {
+            issued: VecDeque::new(),
+            lifetime: CHALLENGE_LIFETIME,
+        }
+    }
+
+    /// A fresh challenge, remembered until it is used or too old.
+    pub(crate) fn issue(&mut self) -> Result<Challenge> {
+        let challenge = *soft::random::<CHALLENGE_LEN>()?;
+        if self.issued.len() == MAX_CHALLENGES {
+            self.issued.pop_front();
+        }
+        self.issued.push_back((challenge, Instant::now()));
+        Ok(challenge)
+    }
+
+    /// Uses up `challenge`. Whether it was one of these and still good.
+    pub(crate) fn redeem(&mut self, challenge: &Challenge) -> bool {
+        let Some(position) = self.issued.iter().position(|(known, _)| known == challenge) else {
+            return false;
+        };
+        let (_, issued) = self
+            .issued
+            .remove(position)
+            .expect("the position was just found");
+        issued.elapsed() < self.lifetime
+    }
+}
+
+/// The party's checks of 2.3, step 3, from the evidence on, and the
+/// response that carries `share` if they all hold.
+pub(crate) fn respond(
+    request: &Request<'_>,
+    dealing: &Dealing,
+    share: &Share,
+    policy: &Policy,
+    check: Option<&Check>,
+) -> core::result::Result<Vec<u8>, Refusal> {
+    let binding = binding_for(request.challenge, request.dealing_id, request.payload);
+    let policy = policy.clone().nonce(&binding);
+    let verified = verify(&request.attestation, &policy).map_err(Refusal::Evidence)?;
+    verified
+        .kem_key(request.algorithm, request.public_key)
+        .map_err(Refusal::Evidence)?;
+
+    let asking = Asking {
+        evidence: &verified,
+        payload: request.payload,
+        dealing,
+    };
+    if check.is_some_and(|check| !check(&asking)) {
+        return Err(Refusal::NotApproved);
+    }
+
+    let (ciphertext, secret) =
+        soft::encapsulate(request.algorithm, request.public_key).map_err(|_| Refusal::Malformed)?;
+    let ciphertext_len = u16::try_from(ciphertext.len()).map_err(|_| Refusal::Malformed)?;
+    let blob = soft::seal(
+        secret.as_bytes(),
+        Provider::VirtualEnclave,
+        &[],
+        share.to_bytes().as_slice(),
+        &binding,
+    )
+    .map_err(Refusal::Failed)?;
+
+    let mut response = vec![VERSION];
+    response.extend_from_slice(&ciphertext_len.to_be_bytes());
+    response.extend_from_slice(&ciphertext);
+    response.extend_from_slice(&blob);
+    Ok(response)
+}
 
 /// One holder of a share, deciding who may have it.
 pub struct Party {
@@ -217,8 +310,7 @@ pub struct Party {
     share: Share,
     policy: Policy,
     check: Option<Check>,
-    challenges: VecDeque<(Challenge, Instant)>,
-    lifetime: Duration,
+    challenges: Challenges,
 }
 
 impl Party {
@@ -239,8 +331,7 @@ impl Party {
             share,
             policy,
             check: None,
-            challenges: VecDeque::new(),
-            lifetime: CHALLENGE_LIFETIME,
+            challenges: Challenges::new(),
         })
     }
 
@@ -256,7 +347,7 @@ impl Party {
 
     /// Sets how long a challenge stays good. The default is five minutes.
     pub fn challenge_lifetime(mut self, lifetime: Duration) -> Self {
-        self.lifetime = lifetime;
+        self.challenges.lifetime = lifetime;
         self
     }
 
@@ -272,12 +363,7 @@ impl Party {
     ///
     /// Only if the system's random source fails.
     pub fn challenge(&mut self) -> Result<Challenge> {
-        let challenge = *soft::random::<CHALLENGE_LEN>()?;
-        if self.challenges.len() == MAX_CHALLENGES {
-            self.challenges.pop_front();
-        }
-        self.challenges.push_back((challenge, Instant::now()));
-        Ok(challenge)
+        self.challenges.issue()
     }
 
     /// Decides on a request and, if everything holds, returns the response
@@ -290,55 +376,19 @@ impl Party {
     pub fn release(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, Refusal> {
         let request = Request::read(request).ok_or(Refusal::Malformed)?;
 
-        let position = self
-            .challenges
-            .iter()
-            .position(|(challenge, _)| challenge == request.challenge)
-            .ok_or(Refusal::Challenge)?;
-        let (_, issued) = self
-            .challenges
-            .remove(position)
-            .expect("the position was just found");
-        if issued.elapsed() >= self.lifetime {
+        if !self.challenges.redeem(request.challenge) {
             return Err(Refusal::Challenge);
         }
-
         if *request.dealing_id != self.dealing.id() {
             return Err(Refusal::Dealing);
         }
-
-        let binding = binding_for(request.challenge, request.dealing_id, request.payload);
-        let policy = self.policy.clone().nonce(&binding);
-        let verified = verify(&request.attestation, &policy).map_err(Refusal::Evidence)?;
-        verified
-            .kem_key(request.algorithm, request.public_key)
-            .map_err(Refusal::Evidence)?;
-
-        let asking = Asking {
-            evidence: &verified,
-            payload: request.payload,
-        };
-        if self.check.as_ref().is_some_and(|check| !check(&asking)) {
-            return Err(Refusal::NotApproved);
-        }
-
-        let (ciphertext, secret) = soft::encapsulate(request.algorithm, request.public_key)
-            .map_err(|_| Refusal::Malformed)?;
-        let ciphertext_len = u16::try_from(ciphertext.len()).map_err(|_| Refusal::Malformed)?;
-        let blob = soft::seal(
-            secret.as_bytes(),
-            Provider::VirtualEnclave,
-            &[],
-            self.share.to_bytes().as_slice(),
-            &binding,
+        respond(
+            &request,
+            &self.dealing,
+            &self.share,
+            &self.policy,
+            self.check.as_ref(),
         )
-        .map_err(Refusal::Failed)?;
-
-        let mut response = vec![VERSION];
-        response.extend_from_slice(&ciphertext_len.to_be_bytes());
-        response.extend_from_slice(&ciphertext);
-        response.extend_from_slice(&blob);
-        Ok(response)
     }
 }
 
@@ -431,7 +481,10 @@ pub fn ask<S: Read + Write>(
 
 /// Sends one request and returns the body of the answer, or the party's
 /// refusal.
-fn exchange<S: Read + Write>(channel: &mut Channel<S>, request: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn exchange<S: Read + Write>(
+    channel: &mut Channel<S>,
+    request: &[u8],
+) -> Result<Vec<u8>> {
     channel.send(request)?;
     let answer = channel.receive()?.ok_or(Error::InvalidInput(
         "the channel ended before the party answered",
@@ -444,6 +497,7 @@ fn exchange<S: Read + Write>(channel: &mut Channel<S>, request: &[u8]) -> Result
         Some((4, [])) => "the evidence does not meet its policy",
         Some((5, [])) => "its application did not approve the request",
         Some((6, [])) => "it could not complete the release",
+        Some((7, [])) => "it does not answer this sender",
         _ => "for a reason this version does not know",
     };
     Err(Error::Refused { reason })
@@ -479,7 +533,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// The status a party answers with over a channel (4.2).
-    fn status(&self) -> u8 {
+    pub(crate) fn status(&self) -> u8 {
         match self {
             Refusal::Malformed => 1,
             Refusal::Challenge => 2,
@@ -515,9 +569,9 @@ impl std::error::Error for Refusal {
 }
 
 /// A request as the party reads it.
-struct Request<'a> {
-    challenge: &'a Challenge,
-    dealing_id: &'a [u8; ID_LEN],
+pub(crate) struct Request<'a> {
+    pub(crate) challenge: &'a Challenge,
+    pub(crate) dealing_id: &'a [u8; ID_LEN],
     algorithm: KemAlgorithm,
     public_key: &'a [u8],
     payload: &'a [u8],
@@ -525,7 +579,7 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    fn read(bytes: &'a [u8]) -> Option<Self> {
+    pub(crate) fn read(bytes: &'a [u8]) -> Option<Self> {
         let mut reader = Reader(bytes);
         if reader.byte()? != VERSION {
             return None;

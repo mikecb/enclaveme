@@ -48,7 +48,7 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 
-use enclaveme_core::{Error, Result};
+use enclaveme_core::{Algorithm, Error, KeyEnclave, KeyName, KeyPolicy, Result, SigAlgorithm};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, ResolvesClientCert, Resumption};
 use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
@@ -116,6 +116,30 @@ impl Identity {
             public_key: public_key.into(),
             sign: Arc::new(sign),
         })
+    }
+
+    /// The identity whose key is the ML-DSA-87 signing key called `name`
+    /// in `keys`, which is made if it does not exist yet.
+    ///
+    /// The private key stays wherever `keys` holds it: in a TPM-sealed
+    /// record, in an enclave's memory, or split across a group.
+    pub fn from_key(keys: Arc<dyn KeyEnclave>, name: &KeyName) -> Result<Self> {
+        let algorithm = Algorithm::Sig(SigAlgorithm::MlDsa87);
+        let info = match keys.load(name) {
+            Err(Error::KeyNotFound) => match keys.generate(name, algorithm, &KeyPolicy::new()) {
+                // Someone else made it in the meantime.
+                Err(Error::KeyExists) => keys.load(name)?,
+                other => other?,
+            },
+            other => other?,
+        };
+        if info.algorithm != algorithm {
+            return Err(Error::AlgorithmMismatch {
+                existing: info.algorithm.name(),
+            });
+        }
+        let name = name.clone();
+        Identity::new(&info.public_key, move |message| keys.sign(&name, message))
     }
 
     /// The public key others know this identity by.

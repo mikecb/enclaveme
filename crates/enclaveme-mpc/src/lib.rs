@@ -15,6 +15,10 @@
 //!   accepts.
 //! - [`channel`] carries all of this between machines, encrypted and
 //!   authenticated with post-quantum algorithms.
+//! - [`member`] is a machine that holds a share of each of a group's keys.
+//! - [`combiner`] puts those keys behind the ordinary key API: a
+//!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
+//!   collecting enough shares for each use.
 //!
 //! Every protocol here is written down in the crate's `SPEC.md` before it is
 //! implemented.
@@ -23,6 +27,8 @@
 #![warn(missing_docs)]
 
 pub mod channel;
+pub mod combiner;
 pub mod group;
+pub mod member;
 pub mod release;
 pub mod sharing;
