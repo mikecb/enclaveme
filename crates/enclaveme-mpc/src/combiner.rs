@@ -809,6 +809,32 @@ mod tests {
     }
 
     #[test]
+    fn a_member_that_listens_knows_where_a_caller_is() {
+        // The combiner in these tests connects from this machine.
+        let near = setup_with(Policy::new(), |member| {
+            member.admit(|caller| caller.address().is_some_and(|from| from.ip().is_loopback()))
+        });
+        let enclave = near.enclave();
+        enclave
+            .generate(&name("key"), SIG, &KeyPolicy::new())
+            .unwrap();
+        enclave.sign(&name("key"), b"message").unwrap();
+
+        // Members that answer only callers from somewhere else turn it
+        // away, and keep nothing of what it tried to give them.
+        let far = setup_with(Policy::new(), |member| {
+            member.admit(|caller| {
+                caller
+                    .address()
+                    .is_some_and(|from| !from.ip().is_loopback())
+            })
+        });
+        let refused = far.enclave().generate(&name("key"), SIG, &KeyPolicy::new());
+        assert!(matches!(refused, Err(Error::Refused { .. })));
+        assert_eq!(far.shares_held(), 0);
+    }
+
+    #[test]
     fn records_cannot_be_swapped_between_keys() {
         let setup = setup();
         let enclave = setup.enclave();

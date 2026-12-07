@@ -41,12 +41,16 @@
 //!   identity key is all that protects them.
 //! - Known by evidence alone, the combiner is any machine that runs the
 //!   named code in a good enough place, whoever operates it.
+//!   [`Member::admit`] can narrow that, for example to one machine where
+//!   the hardware says which it is.
+//! - The address a connection comes from proves nothing. Use it to narrow
+//!   who is answered, alongside the key or the evidence.
 //! - Anyone who can reach the listener can open connections. Limits on
 //!   that are the network's and the application's.
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -55,7 +59,7 @@ use enclaveme_core::{Attestation, Error, KeyEnclave, KeyName, KeyStore, Level, R
 use enclaveme_verify::Policy;
 use zeroize::Zeroizing;
 
-use crate::channel::{BINDING_LEN, Channel, Identity};
+use crate::channel::{Caller, Channel, Identity};
 use crate::group::Group;
 use crate::release::{
     Asking, Challenges, Check, KIND_CHALLENGE, KIND_RELEASE, Refusal, Request, respond,
@@ -93,34 +97,16 @@ pub struct Member {
     /// Whether the combiner must vouch for its key with evidence.
     vouching: bool,
     policy: Policy,
+    /// The application's check on the sender.
+    admit: Option<Admit>,
+    /// The application's check on each release.
     check: Option<Check>,
     keys: Arc<dyn KeyEnclave>,
     store: Arc<dyn KeyStore>,
     challenges: Mutex<Challenges>,
 }
 
-/// The other end of one channel, as far as a member has made out.
-#[derive(Debug)]
-pub struct Caller {
-    key: Option<Vec<u8>>,
-    binding: [u8; BINDING_LEN],
-    vouched: bool,
-}
-
-impl Caller {
-    /// Whoever opened `channel`.
-    pub fn of<S: Read + Write>(channel: &Channel<S>) -> Self {
-        Self::new(channel.peer(), *channel.binding())
-    }
-
-    fn new(key: Option<&[u8]>, binding: [u8; BINDING_LEN]) -> Self {
-        Caller {
-            key: key.map(<[u8]>::to_vec),
-            binding,
-            vouched: false,
-        }
-    }
-}
+type Admit = Box<dyn Fn(&Caller) -> bool + Send + Sync>;
 
 impl Member {
     /// The member of `group` with this `identity`, whose combiner is the
@@ -217,6 +203,7 @@ impl Member {
             combiner,
             vouching,
             policy,
+            admit: None,
             check: None,
             keys,
             store,
@@ -224,12 +211,39 @@ impl Member {
         })
     }
 
-    /// Adds the application's own check. It runs after the combiner's
-    /// evidence has met the policy, and the share is released only if it
-    /// returns `true`.
+    /// Adds the application's own check on whoever is asking. It runs on
+    /// every request from a caller that has passed for the combiner, and
+    /// the caller is answered only if it returns `true`.
+    ///
+    /// The check sees the caller's [identity key](Caller::key), the
+    /// [address](Caller::address) its connection came from, and, if it
+    /// vouched for itself, [what its evidence showed](Caller::evidence).
+    /// So it can hold the combiner to one machine, or to one network:
+    ///
+    /// ```no_run
+    /// # use enclaveme_mpc::member::Member;
+    /// # let (member, chip): (Member, [u8; 64]) = todo!();
+    /// let member = member.admit(move |caller| {
+    ///     let machine = caller.evidence().and_then(|evidence| evidence.machine());
+    ///     let near = caller.address().is_some_and(|from| from.ip().is_loopback());
+    ///     machine == Some(&chip[..]) && near
+    /// });
+    /// ```
+    ///
+    /// It can only narrow who the combiner is. The key, the evidence or
+    /// both still say who that is.
+    pub fn admit(mut self, check: impl Fn(&Caller) -> bool + Send + Sync + 'static) -> Self {
+        self.admit = Some(Box::new(check));
+        self
+    }
+
+    /// Adds the application's own check on each release. It runs after the
+    /// combiner's evidence has met the policy, and the share is released
+    /// only if it returns `true`.
     ///
     /// [`Asking::dealing`] says which key is asked for: the dealing's
-    /// context names it.
+    /// context names it. [`Asking::caller`] is the caller that
+    /// [`admit`](Self::admit) sees.
     pub fn approve(mut self, check: impl Fn(&Asking<'_>) -> bool + Send + Sync + 'static) -> Self {
         self.check = Some(Box::new(check));
         self
@@ -251,7 +265,7 @@ impl Member {
         let active = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             loop {
-                let Ok((stream, _)) = listener.accept() else {
+                let Ok((stream, address)) = listener.accept() else {
                     // Out of sockets, most likely. Let some finish.
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
@@ -263,24 +277,38 @@ impl Member {
                 let active = &active;
                 scope.spawn(move || {
                     // A connection that fails is the other side's problem.
-                    let _ = self.connection(stream);
+                    let _ = self.connection(stream, address);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         })
     }
 
-    fn connection(&self, stream: TcpStream) -> Result<()> {
+    fn connection(&self, stream: TcpStream, address: SocketAddr) -> Result<()> {
         let io = |error: std::io::Error| Error::Backend(Box::new(error));
         stream.set_read_timeout(Some(TIMEOUT)).map_err(io)?;
         stream.set_write_timeout(Some(TIMEOUT)).map_err(io)?;
         let mut channel = Channel::accept(stream, &self.identity)?;
-        self.serve(&mut channel)
+        let caller = Caller::of(&channel).at(address);
+        self.serve_caller(&mut channel, caller)
     }
 
     /// Answers the requests that arrive over `channel` until it ends.
+    ///
+    /// The address the connection came from is not known here.
+    /// [`listen`](Self::listen) knows it; so does an application that
+    /// accepts connections itself, which can make the [`Caller`] and call
+    /// [`answer`](Self::answer) for each message.
     pub fn serve<S: Read + Write>(&self, channel: &mut Channel<S>) -> Result<()> {
-        let mut caller = Caller::of(channel);
+        let caller = Caller::of(channel);
+        self.serve_caller(channel, caller)
+    }
+
+    fn serve_caller<S: Read + Write>(
+        &self,
+        channel: &mut Channel<S>,
+        mut caller: Caller,
+    ) -> Result<()> {
         while let Some(request) = channel.receive()? {
             let answer = self.answer(&mut caller, &request);
             channel.send(&answer)?;
@@ -291,24 +319,28 @@ impl Member {
     /// Answers one request from `caller`: `SPEC.md`, 6.2.
     ///
     /// [`serve`](Self::serve) does this for every message of a channel.
-    /// Keep one [`Caller`] for each channel: it remembers whether the
-    /// other side has vouched for itself.
+    /// Keep one [`Caller`] for each channel: it remembers what the other
+    /// side vouched for itself with.
     pub fn answer(&self, caller: &mut Caller, request: &[u8]) -> Vec<u8> {
         // The sender rule. A caller that passes has proved a key.
         if self
             .combiner
-            .as_ref()
-            .is_some_and(|key| caller.key.as_ref() != Some(key))
+            .as_deref()
+            .is_some_and(|key| caller.key() != Some(key))
         {
             return vec![NOT_THE_COMBINER];
         }
         if let [KIND_VOUCH, attestation @ ..] = request {
             return vec![self.vouched(caller, attestation)];
         }
-        let sender = match &caller.key {
-            Some(key) if caller.vouched || !self.vouching => key,
+        let caller = &*caller;
+        let sender = match caller.key() {
+            Some(key) if caller.evidence().is_some() || !self.vouching => key,
             _ => return vec![NOT_THE_COMBINER],
         };
+        if self.admit.as_ref().is_some_and(|admit| !admit(caller)) {
+            return vec![NOT_THE_COMBINER];
+        }
 
         let answer = match request {
             [KIND_CHALLENGE] => self
@@ -316,7 +348,7 @@ impl Member {
                 .issue()
                 .map(|challenge| challenge.to_vec())
                 .map_err(|_| FAILED),
-            [KIND_RELEASE, request @ ..] => self.release(request).map_err(|no| no.status()),
+            [KIND_RELEASE, request @ ..] => self.release(caller, request).map_err(|no| no.status()),
             [KIND_TAKE, delivery @ ..] => self.take(sender, delivery),
             [KIND_FORGET, dealing @ ..] => self.forget(dealing).map(|()| Vec::new()),
             _ => Err(MALFORMED),
@@ -332,10 +364,9 @@ impl Member {
         let Ok(attestation) = Attestation::from_bytes(attestation) else {
             return MALFORMED;
         };
-        let key = caller.key.as_deref();
-        match vouch::judge(&attestation, &self.policy, key, &caller.binding) {
-            Ok(_) => {
-                caller.vouched = true;
+        match vouch::judge(&attestation, &self.policy, caller.key(), caller.binding()) {
+            Ok(evidence) => {
+                caller.vouched(evidence);
                 DONE
             }
             Err(_) => EVIDENCE,
@@ -350,7 +381,7 @@ impl Member {
     }
 
     /// 2.3, step 3, for whichever dealing the request names.
-    fn release(&self, request: &[u8]) -> core::result::Result<Vec<u8>, Refusal> {
+    fn release(&self, caller: &Caller, request: &[u8]) -> core::result::Result<Vec<u8>, Refusal> {
         let request = Request::read(request).ok_or(Refusal::Malformed)?;
         if !self.challenges().redeem(request.challenge) {
             return Err(Refusal::Challenge);
@@ -365,6 +396,7 @@ impl Member {
             &share,
             &self.policy,
             self.check.as_ref(),
+            Some(caller),
         )
     }
 
@@ -558,8 +590,11 @@ pub(crate) mod testing {
 mod tests {
     use enclaveme_core::{KemAlgorithm, SigAlgorithm, soft};
 
+    use enclaveme_verify::Verified;
+
     use super::testing::{Machine, enclave, machine};
     use super::*;
+    use crate::channel::BINDING_LEN;
     use crate::channel::testing::pair;
     use crate::release;
     use crate::sharing::deal;
@@ -686,7 +721,17 @@ mod tests {
             sender: Option<&[u8]>,
             dealing: &Dealing,
         ) -> core::result::Result<Share, u8> {
-            let challenge = member.answer_as(sender, &[KIND_CHALLENGE]);
+            self.ask_as(member, &mut Caller::new(sender, [0; BINDING_LEN]), dealing)
+        }
+
+        /// Asks `member` for its share of `dealing`, on `caller`'s channel.
+        fn ask_as(
+            &self,
+            member: &Member,
+            caller: &mut Caller,
+            dealing: &Dealing,
+        ) -> core::result::Result<Share, u8> {
+            let challenge = member.answer(caller, &[KIND_CHALLENGE]);
             let [DONE, challenge @ ..] = challenge.as_slice() else {
                 return Err(challenge[0]);
             };
@@ -705,7 +750,7 @@ mod tests {
                 &attestation,
             )
             .unwrap();
-            let answer = member.answer_as(sender, &[&[KIND_RELEASE][..], &request].concat());
+            let answer = member.answer(caller, &[&[KIND_RELEASE][..], &request].concat());
             let [DONE, response @ ..] = answer.as_slice() else {
                 return Err(answer[0]);
             };
@@ -940,6 +985,107 @@ mod tests {
         let (other, _) = setup.give(&choosy, b"other");
         assert!(asker.ask(&choosy, setup.combiner(), &allowed).is_ok());
         assert_eq!(asker.ask(&choosy, setup.combiner(), &other).unwrap_err(), 5);
+    }
+
+    #[test]
+    fn a_check_on_the_caller_narrows_who_is_answered() {
+        let setup = setup();
+        let inside: SocketAddr = "10.0.0.7:4000".parse().unwrap();
+        let outside: SocketAddr = "192.0.2.9:4000".parse().unwrap();
+        let member = setup.member(1).admit(move |caller| {
+            caller
+                .address()
+                .is_some_and(|from| from.ip() == inside.ip())
+        });
+        let (dealing, shares) = setup.deal(b"key");
+        let delivery = setup.delivery(&dealing, &shares[0]);
+        let forget = [&[KIND_FORGET][..], &dealing.id()].concat();
+
+        // The combiner's key from somewhere else, or from nowhere the
+        // member knows of, is not the combiner.
+        for mut caller in [setup.caller(1).at(outside), setup.caller(2)] {
+            for request in [&vec![KIND_CHALLENGE], &delivery, &forget] {
+                assert_eq!(member.answer(&mut caller, request), [NOT_THE_COMBINER]);
+            }
+        }
+        assert!(!member.holds(&dealing.id()).unwrap());
+
+        let mut welcome = setup.caller(3).at(inside);
+        assert_eq!(member.answer(&mut welcome, &delivery)[0], DONE);
+        assert_eq!(member.answer(&mut welcome, &[KIND_CHALLENGE])[0], DONE);
+        // From outside the share can be neither had nor wiped.
+        let mut caller = setup.caller(4).at(outside);
+        assert_eq!(member.answer(&mut caller, &forget), [NOT_THE_COMBINER]);
+        assert!(member.holds(&dealing.id()).unwrap());
+
+        // The right address does not stand in for the key.
+        let stranger = machine();
+        let stranger = Some(stranger.identity.public_key());
+        let mut caller = Caller::new(stranger, [5; BINDING_LEN]).at(inside);
+        assert_eq!(
+            member.answer(&mut caller, &[KIND_CHALLENGE]),
+            [NOT_THE_COMBINER]
+        );
+    }
+
+    #[test]
+    fn the_check_on_the_caller_sees_what_it_vouched_with() {
+        let setup = setup();
+        let key = setup.combiner.identity.public_key().to_vec();
+        let expected = key.clone();
+        let member = setup
+            .member_built(1, false, true, Policy::new())
+            .admit(move |caller| {
+                // Asked only about a caller that has passed the rules
+                // before it, so one that has vouched.
+                let evidence = caller.evidence().unwrap();
+                // A test process has no hardware to say anything of it.
+                evidence.tee().is_none() && caller.key() == Some(&expected[..])
+            });
+        let mut caller = setup.caller(1);
+        assert_eq!(
+            member.answer(&mut caller, &[KIND_CHALLENGE]),
+            [NOT_THE_COMBINER]
+        );
+        assert_eq!(member.answer(&mut caller, &vouching(&key, 1)), [DONE]);
+        assert_eq!(member.answer(&mut caller, &[KIND_CHALLENGE])[0], DONE);
+
+        // A member that wants one machine turns away a caller whose
+        // evidence names none: its statement is accepted for what it is,
+        // and then nothing it asks is answered.
+        let chip = [0xC1; 64];
+        let pinned = setup
+            .member_built(2, false, true, Policy::new())
+            .admit(move |caller| caller.evidence().and_then(Verified::machine) == Some(&chip[..]));
+        let mut caller = setup.caller(2);
+        assert_eq!(pinned.answer(&mut caller, &vouching(&key, 2)), [DONE]);
+        assert_eq!(
+            pinned.answer(&mut caller, &[KIND_CHALLENGE]),
+            [NOT_THE_COMBINER]
+        );
+    }
+
+    #[test]
+    fn the_check_on_a_release_sees_the_caller() {
+        let setup = setup();
+        let home: SocketAddr = "10.0.0.7:4000".parse().unwrap();
+        let member = setup.member(1).approve(move |asking| {
+            // A member's requests all come over channels.
+            let caller = asking.caller().unwrap();
+            asking.dealing().context() != b"guarded" || caller.address() == Some(home)
+        });
+        let (guarded, _) = setup.give(&member, b"guarded");
+        let (open, _) = setup.give(&member, b"open");
+        let asker = Asker::new();
+
+        let mut elsewhere = setup.caller(1);
+        assert!(asker.ask_as(&member, &mut elsewhere, &open).is_ok());
+        assert_eq!(
+            asker.ask_as(&member, &mut elsewhere, &guarded).unwrap_err(),
+            5
+        );
+        let mut at_home = setup.caller(2).at(home);
+        assert!(asker.ask_as(&member, &mut at_home, &guarded).is_ok());
     }
 
     #[test]

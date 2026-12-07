@@ -752,6 +752,10 @@ A response is `status` ‖ body:
 Statuses `01` to `05` follow the checks of 2.3, step 3, in order, and name
 the first that failed; `04` covers checks 4 and 5.
 
+The application's check (2.3, step 3, check 6) is also given what the
+party knows of the sender (6.2). On a channel by itself that is the
+identity key the enclave proved, if it proved one.
+
 ### 4.3 Rules for using it
 
 - **The enclave must have the party's identity key from somewhere it
@@ -954,14 +958,26 @@ is released only on evidence, as in section 2.
 A party holds:
 
 - the group, its own identity key, and its number *i* in the group;
-- a **policy** for the combiner's evidence (2.3), and optionally an
-  application check;
+- a **policy** for the combiner's evidence (2.3), and optionally
+  application checks: one on the sender, one on each release;
 - optionally, the **combiner's identity key**;
 - any number of shares, at most one for each dealing, each kept with its
   dealing.
 
 The party is the responder of channels (section 3). On a channel it
 answers requests one after another, each one message, with one message.
+
+**What a party knows of a sender.** For each channel a party keeps:
+
+- the identity key the initiator proved in opening it;
+- the network address the connection came from, if whatever accepted the
+  connection told the party;
+- what the initiator's evidence showed, once it has vouched (section 7):
+  its levels, the measurement of its code, and what else the hardware
+  says about the place, such as which machine it is on
+  (`enclaveme-verify`).
+
+The key and the evidence are proved. The address is not (6.6).
 
 **The sender rule.** A party answers only its combiner. It knows the
 combiner in one or both of these ways, and a sender must pass every one
@@ -977,6 +993,12 @@ that applies:
 At least one must apply. A party with no combiner key must have a policy
 that asks for a level above none on both axes and names the code it
 accepts; otherwise anyone could be its combiner.
+
+A party may also have an **application check on the sender**. It is given
+what the party knows of the sender, and it is asked about every request
+other than `05` from a sender that passes the rules above. A sender it
+turns down has not passed. The check can only narrow who the combiner is:
+it is not one of the two ways, and a party cannot rely on it alone.
 
 To a request from a sender that does not pass, the answer is the single
 byte `07` and the party does nothing else. The one exception is the
@@ -998,8 +1020,8 @@ Any other `kind` is answered with `01`.
 **Release (`02`).** The party decides as in 2.3, step 3, with one
 difference: "the dealing" is whichever of its dealings has the id in the
 request. If it holds none with that id the answer is `03`. The application
-check, if there is one, is given the verified evidence, the payload and
-that dealing.
+check on a release, if there is one, is given the verified evidence, the
+payload, that dealing, and what the party knows of the sender.
 
 **Take (`03`).** The party decides as in 5.3, step 3, with the combiner as
 its dealer. Before it answers `00` it stores the share and the dealing. If
@@ -1073,6 +1095,15 @@ Until then it keeps the dealing and may try again.
   operates it: the code must decide for itself whom it serves. By key as
   well, it is one machine, and a combiner whose keys do not outlast a
   restart has to be made known to the parties again each time.
+- **A check on the sender can name the machine.** Where the hardware says
+  which machine a place is on, as SEV-SNP does with its chip id, a party's
+  check can hold the combiner to that one machine with no key to hand
+  round, and a restart changes nothing.
+- **An address narrows; it proves nothing.** The address a party sees is
+  the last hop's: a proxy's or a gateway's where there is one, and
+  whatever the network in between makes it. Use it to turn away what
+  should never have arrived, alongside the key or the evidence and never
+  in their place.
 - **The context must tell keys apart.** It names at least the key and its
   algorithm, so that what the combiner kept for one key cannot be passed
   off as another's.
@@ -1120,7 +1151,8 @@ forgotten their shares, the ones that remain say nothing about the secret.
   party approves a key, not each signature or decryption. Per-use approval
   comes with roles (DESIGN.md, 2.1).
 - **By evidence alone, it does not say whose combiner it is.** Anyone who
-  can run the named code in a good enough place is the combiner (6.6).
+  can run the named code in a good enough place is the combiner, unless
+  the party's check on the sender narrows it (6.6).
 - **Nothing repairs or renews shares yet.** A share that is lost stays
   lost, and with *n* − *t* + 1 lost the key is lost. Shares stolen at
   different times add up. Refresh, resharing and backup come later.
@@ -1197,7 +1229,8 @@ order:
 | `04` | The evidence does not meet the policy, or is not for this key and channel |
 
 Being vouched for lasts as long as the channel and applies to nothing
-else.
+else. For that long the responder keeps what the evidence showed, for
+whatever it decides later on the same channel.
 
 ### 7.4 Rules for using it
 
@@ -1236,13 +1269,14 @@ for code that asks, and the accepted code asks only for its own key.
 
 - **It does not say whose enclave it is.** Any machine that runs the
   accepted code in an accepted place passes. A protocol that cares which
-  one uses the identity key as well (6.2), or has the code decide whom it
-  serves.
+  one uses the identity key as well, looks at what else the evidence says
+  about the place (6.2), or has the code decide whom it serves.
 - **It is one-way.** Only the initiator vouches. A responder is still
   known by its identity key alone.
-- **It inherits the verifier's limits**: no checks of firmware version or
-  revocation yet, and a measurement that for a VM may cover only its
-  firmware (`enclaveme-verify`).
+- **It inherits the verifier's limits**: no revocation checks, a firmware
+  version and later measurements that it reports but does not judge, and
+  a measurement that for a VM may cover only its firmware
+  (`enclaveme-verify`).
 - **It costs one piece of evidence for each channel.** Hardware makes
   evidence slowly, and some hosts limit how often.
 - **It has not been run on real hardware.** The tests exercise the

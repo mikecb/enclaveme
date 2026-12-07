@@ -46,9 +46,11 @@
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use enclaveme_core::{Algorithm, Error, KeyEnclave, KeyName, KeyPolicy, Result, SigAlgorithm};
+use enclaveme_verify::Verified;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, ResolvesClientCert, Resumption};
 use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
@@ -489,6 +491,71 @@ impl<S: Read + Write> Tls<S> {
             Tls::Initiator(stream) => close(&mut stream.conn, &mut stream.sock),
             Tls::Responder(stream) => close(&mut stream.conn, &mut stream.sock),
         }
+    }
+}
+
+/// What the side that accepted a channel knows of the side that opened
+/// it: `SPEC.md`, 6.2.
+///
+/// The key and the evidence are proved. The address is not: it is the
+/// last hop's, and whatever the network in between makes it. Use it to
+/// narrow who is welcome, never as the only thing that says who they are.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    key: Option<Vec<u8>>,
+    binding: [u8; BINDING_LEN],
+    address: Option<SocketAddr>,
+    evidence: Option<Verified>,
+}
+
+impl Caller {
+    /// Whoever opened `channel`.
+    pub fn of<S: Read + Write>(channel: &Channel<S>) -> Self {
+        Self::new(channel.peer(), *channel.binding())
+    }
+
+    pub(crate) fn new(key: Option<&[u8]>, binding: [u8; BINDING_LEN]) -> Self {
+        Caller {
+            key: key.map(<[u8]>::to_vec),
+            binding,
+            address: None,
+            evidence: None,
+        }
+    }
+
+    /// Says where the channel's connection came from, for whoever accepted
+    /// it and knows.
+    pub fn at(mut self, address: SocketAddr) -> Self {
+        self.address = Some(address);
+        self
+    }
+
+    /// The identity key the caller proved in opening the channel; `None`
+    /// if it proved none.
+    pub fn key(&self) -> Option<&[u8]> {
+        self.key.as_deref()
+    }
+
+    /// The network address the connection came from, if known.
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.address
+    }
+
+    /// What the caller's evidence showed, once it has vouched for its
+    /// identity key on this channel (`SPEC.md`, section 7): its levels,
+    /// the measurement of its code, and what else the hardware says of the
+    /// place, such as [which machine](Verified::machine) it is on.
+    pub fn evidence(&self) -> Option<&Verified> {
+        self.evidence.as_ref()
+    }
+
+    pub(crate) fn binding(&self) -> &[u8; BINDING_LEN] {
+        &self.binding
+    }
+
+    /// Records that the caller has vouched, and what its evidence showed.
+    pub(crate) fn vouched(&mut self, evidence: Verified) {
+        self.evidence = Some(evidence);
     }
 }
 

@@ -156,6 +156,21 @@ A group with no TEE for its combiner names the combiner's identity key
 instead, and says so with a policy that asks for nothing:
 `Member::new(group, identity, &combiner_key, Policy::new(), keys, store)`.
 
+A member can narrow who it answers with a check of its own. The check sees
+the caller's identity key, the address its connection came from, and what
+its evidence showed, including which machine it is on where the hardware
+says:
+
+```rust
+let member = member.admit(move |caller| {
+    let machine = caller.evidence().and_then(|evidence| evidence.machine());
+    machine == Some(&combiner_chip[..])
+});
+```
+
+The check on each release (`Member::approve`) sees the same caller, with the
+key that is asked for.
+
 The machine that uses the keys has a key enclave like any other:
 
 ```rust
@@ -183,7 +198,10 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   named code** in a good enough place, whoever operates it. A combiner in
   an enclave shows each member the evidence for its identity key on every
   connection (section 7 of [SPEC.md](SPEC.md)), so it can restart with new
-  keys and still be the combiner.
+  keys and still be the combiner. `Member::admit` can hold it to one
+  machine.
+- **An address proves nothing.** It is the last hop's, and whatever the
+  network makes it. Use it to narrow who is answered, never by itself.
 - Tested with processes that have no hardware evidence only.
 
 ## Not here yet

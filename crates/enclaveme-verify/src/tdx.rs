@@ -13,7 +13,7 @@ use p256::ecdsa::signature::Verifier;
 use sha2::{Digest, Sha256};
 
 use crate::chain::Cert;
-use crate::{Claims, Rejection};
+use crate::{Claims, Details, Rejection, given};
 
 /// Intel's root certificate for platform keys, as served by Intel
 /// (certificates.trustedservices.intel.com).
@@ -144,6 +144,19 @@ pub(crate) fn verify(
         // MRTD: the VM's contents when it was started.
         measurement: body[0x88..0xB8].to_vec(),
         debug: body[0x78] & ATTRIBUTE_DEBUG != 0,
+        details: Details {
+            // The platform key's certificate names the machine, but in a
+            // form this version does not read.
+            machine: None,
+            // MROWNER.
+            launcher: given(&body[0xE8..0x118]),
+            // MRCONFIGID.
+            configuration: given(&body[0xB8..0xE8]),
+            // TEE_TCB_SVN.
+            firmware: Some(body[..0x10].to_vec()),
+            // RTMR0 to RTMR3.
+            later: body[0x148..0x208].chunks(48).map(<[u8]>::to_vec).collect(),
+        },
     })
 }
 
@@ -227,6 +240,25 @@ mod tests {
     }
 
     #[test]
+    fn a_real_quote_says_what_booted_and_which_firmware() {
+        let details = real(REAL_QUOTE, test_time()).unwrap().details;
+        let mut firmware = [0u8; 16];
+        firmware[..3].copy_from_slice(&[3, 0, 4]);
+        assert_eq!(details.firmware.unwrap(), firmware);
+        // Four registers. The first three were added to as the VM booted;
+        // nothing has touched the last.
+        assert_eq!(details.later.len(), 4);
+        assert_eq!(details.later[0][..4], [0x29, 0x27, 0xda, 0x70]);
+        assert_eq!(details.later[1][..4], [0x2c, 0x70, 0x0b, 0x8b]);
+        assert_eq!(details.later[2][..4], [0x86, 0x52, 0xf0, 0xca]);
+        assert_eq!(details.later[3], [0; 48]);
+        // Its host named no owner and no configuration.
+        assert_eq!(details.launcher, None);
+        assert_eq!(details.configuration, None);
+        assert_eq!(details.machine, None);
+    }
+
+    #[test]
     fn a_real_quote_altered_anywhere_is_refused() {
         let places = [
             ("header", 0x1C),
@@ -277,6 +309,8 @@ mod tests {
         module_signer: u8,
         qe_signer: [u8; 32],
         qe_attributes: u8,
+        owner: [u8; 48],
+        config: [u8; 48],
     }
 
     impl Default for Quote {
@@ -288,6 +322,8 @@ mod tests {
                 module_signer: 0,
                 qe_signer: INTEL_QE_SIGNER,
                 qe_attributes: 0x15,
+                owner: [0; 48],
+                config: [0; 48],
             }
         }
     }
@@ -313,6 +349,9 @@ mod tests {
             body[0x40] = self.module_signer;
             body[0x78] = self.debug.into();
             body[0x88..0xB8].copy_from_slice(&self.measurement);
+            body[0xB8..0xE8].copy_from_slice(&self.config);
+            body[0xE8..0x118].copy_from_slice(&self.owner);
+            body[0x1A8..0x1D8].copy_from_slice(&[0x22; 48]);
             body[0x208..0x248].copy_from_slice(&attestation.report_data());
             let quote_signature: Signature = attestation_key.sign(&quote);
 
@@ -372,6 +411,28 @@ mod tests {
         assert_eq!(verified.tee(), Some(TeeKind::Tdx));
         assert_eq!(verified.measurement(), [0x4D; 48]);
         verified.matches(b"double/v1", &[1, 2], &[2, 4]).unwrap();
+    }
+
+    #[test]
+    fn the_evidence_says_more_about_the_place() {
+        let plain = check(&Quote::default().attest(b"challenge"), &hardware()).unwrap();
+        assert_eq!(plain.machine(), None);
+        assert_eq!(plain.launcher(), None);
+        assert_eq!(plain.configuration(), None);
+        assert_eq!(plain.firmware(), Some(&[0; 16][..]));
+        let later = plain.later_measurements();
+        assert_eq!(later.len(), 4);
+        assert_eq!(later[2], [0x22; 48]);
+        assert_eq!(later[3], [0; 48]);
+
+        let quote = Quote {
+            owner: [0x0E; 48],
+            config: [0x0C; 48],
+            ..Quote::default()
+        };
+        let verified = check(&quote.attest(b"challenge"), &hardware()).unwrap();
+        assert_eq!(verified.launcher(), Some(&[0x0E; 48][..]));
+        assert_eq!(verified.configuration(), Some(&[0x0C; 48][..]));
     }
 
     #[test]

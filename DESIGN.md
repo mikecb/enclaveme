@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 29** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 30** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -549,8 +549,26 @@ Following the RFC 9334 split (see section 3):
 - `Endorsements` and `ReferenceValues` — types reserved in `enclaveme-core`,
   consumed by `enclaveme-verify` later.
 
-Normalized claims (measurement, debug flag, TCB version) are produced by the
-verifier, not the attester.
+Normalized claims are produced by the verifier, not the attester: the
+measurement and the debug flag, which a policy judges, and what else the
+hardware says about the place, which the verifier reports for the caller
+to judge.
+
+Decision: **the verifier reports what else the evidence says, under one
+set of names.** Which machine the place is on (SEV-SNP's chip id; a Nitro
+enclave's parent instance, PCR4), who launched it (SEV-SNP's ID key
+digest; TDX's MROWNER; Nitro's IAM role, PCR3), the configuration the host
+gave the launch (SEV-SNP's HOST_DATA; TDX's MRCONFIGID), the firmware
+version (SEV-SNP's REPORTED_TCB; TDX's TEE_TCB_SVN) and measurements taken
+after the start (TDX's RTMRs). Each is the hardware's own bytes, and a
+field the hardware left all zero is reported as not given. The names are
+by meaning, like the measurement's, so that a check written for one kind
+of hardware reads the same for another. The meanings differ in strength
+and the documentation says how: SEV-SNP's hardware checked a signature by
+the launcher's key, AWS vouches for a Nitro enclave's parent, and a TDX
+host names any owner it likes. A policy judges none of these yet. Which of
+them it should be able to require is decided with the configuration file
+(7.4), which has to say it without code.
 
 Evidence comes in three kinds, kept distinct in the types:
 
@@ -909,9 +927,13 @@ the 64 bytes that tie evidence to an attestation travel in the document's
 enclave in debug mode (all-zero measurements) counts as None. For all
 three: the binding to the attestation, nonce, measurement and levels. A
 policy accepts no code until it is given a measurement or told to accept
-any. *Not yet:* producing Nitro evidence (`enclaveme-nitro`),
-firmware-version (TCB) and revocation checks, measurements taken after
-launch (TDX's RTMRs), signer-bound reference values, form (b).
+any. The verifier also reports which machine, who launched the place,
+its launch configuration, its firmware version and its later
+measurements, where the hardware says. *Not yet:* producing Nitro
+evidence (`enclaveme-nitro`), a policy on the firmware version (TCB) or
+on measurements taken after launch (TDX's RTMRs), revocation checks,
+which machine a TDX quote is from, signer-bound reference values, form
+(b).
 
 **Schedule (decision).** Form (a) needs only the guest crates, so it ships
 in v0.1 with `enclaveme-cvm` and `enclaveme-nitro`. Form (b) needs the SDK
@@ -1573,6 +1595,23 @@ in a good enough place, whoever operates it. The code must decide for
 itself whom it serves; the group's keys are as available as that code
 makes them.
 
+Decision: **a member's own checks see who is calling.** For each channel
+a member knows the caller's identity key, the address the connection came
+from, and what the caller's evidence showed when it vouched (5.6's extra
+fields included). A check on the caller (`Member::admit`) is asked about
+every request, so it covers taking and forgetting shares as well as
+releasing them; the check on a release (`Member::approve`) is shown the
+same caller next to the key that is asked for. With SEV-SNP's chip id
+this holds a combiner known by evidence to one machine, with no key to
+set up and nothing to redo after a restart.
+
+These checks only narrow. A member still has to know its combiner by key
+or by evidence, and a caller that fails the check is answered exactly as
+any other stranger. The address in particular proves nothing: it is the
+last hop's, a proxy's or a gateway's where there is one, and a Nitro
+enclave has none of its own. It is there to turn away what should never
+have arrived.
+
 Decision: **deleting a key means the members forget.** The combiner asks
 every member, and the key counts as deleted once *n* − *t* + 1 have
 confirmed, because fewer than *t* shares are then left. Until then the
@@ -1875,6 +1914,10 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    Identity keys vouched for by evidence (7.5): a combiner in an enclave
    shows each member the evidence for its identity key, so members need
    no key of the combiner's set up and it can restart freely.
+   More context for a member's checks: the verifier reports which
+   machine, who launched the place, firmware version and later
+   measurements (5.6), and a member's checks see the caller's identity
+   key, address and evidence (7.11).
    *Next:* the `enclaveme::mpc` front and `group.toml` (7.4).
    *Then:* refresh, reshare, party roles with per-use approval, backup,
    and rollback-proof state kept by a quorum (7.4).
@@ -1973,6 +2016,8 @@ PQ Threshold mode.
 | 59 | Deleting a group's key | The members are told to forget; the key is deleted once *n* − *t* + 1 confirm (7.11) |
 | 60 | Identity keys vouched for by evidence | The side that opens a channel sends an attestation of its identity key whose nonce is the channel's standard TLS binding (RFC 9266). One piece of evidence for each channel (7.5) |
 | 61 | A member with no combiner key | Refused unless its policy asks for a level above none on both axes and names the code (7.11) |
+| 62 | What else evidence says | The verifier reports which machine, who launched the place, its launch configuration, firmware version and later measurements under one set of names, each as the hardware gives it. A policy does not judge them yet; which it can require is decided with the configuration file (5.6) |
+| 63 | Context in a member's checks | A member's checks see the caller's identity key, the address its connection came from and what its evidence showed. The check on the caller is asked about every request. Checks only narrow who the combiner is, and an address is never proof (7.11) |
 
 ## 15. Open questions
 
