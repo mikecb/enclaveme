@@ -1841,20 +1841,21 @@ does not give":
   their evidence.
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
-- **The combiner's records are not backed up by this.** The application
-  copies them; without a copy a backup is shares of nobody knows what.
-  Having the backup's members keep the records too would close this.
+- **The combiner's records are not backed up by this.** While the
+  holding group is there they are made again from its members (7.13).
+  When it is lost too, the application's copy is all that says what the
+  backup's shares are of. Asking the backup's members as 7.13 asks the
+  holding group's would close this.
 - **A restore does not reach the group that was lost.** Its machines are
   not asked to forget. If they were out of reach and not gone, *t* of
   them still hold the key.
 - **A backup needs its members running when it is made.** A backup to
   keys alone, with nobody there, needs the verifiable encryption of 7.6.
-- **An old copy of the combiner's records loses keys that have no
-  backup.** After a refresh, a copy from before it names shares the
-  members have forgotten. With a backup, restoring from an old copy
-  brings back the keys as that copy knew them, and shares dealt since
-  are not cleared up. State that cannot be put back (7.12) could catch
-  both, and the records are not kept that way yet.
+- **An old copy of the combiner's records is out of date.** After a
+  refresh, a copy from before it names shares the members have forgotten.
+  Rebuilding (7.13) brings it up to date from the holding group. Restoring
+  from a backup with an old copy still brings back the keys as that copy
+  knew them.
 - **Refreshing is not scheduled.** It happens when the application asks.
 - **One connection per member per use.** Nothing is kept open or done in
   parallel.
@@ -1940,10 +1941,9 @@ They are public and not sealed (7.11), so whoever can put an old record
 back can also write it with a newer number, and a version would catch
 only an honest mistake. Sealing them would put the group's sealing key
 into every use of every key, and into every restore before the keys it
-restores. What an old record does today is fail: it names shares the
-members have forgotten. What would help is for the members to tell a
-combiner which dealing they hold for a key, so that a record can be made
-again from them; that is left open.
+restores. An old record fails: it names shares the
+members have forgotten. The members say which dealings they hold, and the
+record is made again from them instead (7.13).
 
 What this step leaves open, each written into the specification's "what it
 does not give":
@@ -1970,11 +1970,101 @@ does not give":
   application's code, before it uses a key or instead of using one. The
   library does not count the uses of a key itself, and has no rate
   limits or delays.
-- **A record of a key cannot be made again from the members.** A
-  combiner that lost its records, or has old ones, has lost the keys
-  unless there is a backup and a copy of the records from after it.
 - **Not for every message.** A change is a request to every member and a
   use of the sealing key.
+### 7.13 Records made again from the members
+
+Specified in `crates/enclaveme-mpc/SPEC.md`, section 12, and built as
+`SeededKeys::rebuild` (`VirtualEnclave::rebuild`) and
+`enclaveme::mpc::rebuild`.
+
+```rust
+let local = enclaveme::detect()?;
+let done = enclaveme::mpc::rebuild(&local, "group.toml")?;   // after a lost or restored disk
+assert!(done.is_complete());
+```
+
+The combiner's records (7.11) are public, and until now they were the
+only thing that said which dealing of a key is in use. Losing the
+combiner's disk lost the keys; putting back an older copy lost the keys
+refreshed since, kept keys deleted since and missed keys made since. Both
+are now repaired from the members.
+
+Decision: **the members are the authority on which dealings exist, and
+the combiner's records are a copy.** Each member answers two new
+questions from what it holds, without unsealing anything: which keys it
+holds shares of, by their contexts (`08`), and which dealings of one key
+(`09`). A dealing is public, so the answers reveal only which keys exist,
+which a member learns anyway when it takes a share. The questions are
+behind the sender rule like every other request.
+
+Decision: **a record is current, rebuilt, or gone.**
+
+- *Current*: it names a dealing that *t* members hold, and lists among
+  its retired dealings every other dealing they could use. Nothing
+  changes, so rebuilding is cheap enough to run at every start.
+- *Rebuilt*: otherwise, and if some dealing of the key is held by *t*
+  members, the combiner puts the secret together from the most widely
+  held, as "deal again" to its own group, and deals it again. Before any
+  share leaves, the record names the dealing the secret came from and
+  retires everything else it found or the old record named; once every
+  member has the new dealing it is in use. Then the rest is cleared up.
+  So one rebuild reconciles everything, and needs only *t* members: if
+  one is missing, the key is used from the old dealing until the next
+  refresh.
+- *Gone*: every member answered, and no dealing has *t* holders. That is
+  exactly the state a removed key leaves (7.11), so the record of a key
+  deleted since an old copy was taken is removed, and its name is free.
+  With a member unaccounted for, nothing is decided.
+
+Decision: **a rebuilt key must keep its public key.** Where a record
+exists, the secret put back together must have the record's public key,
+or the record is left as it was and the key is reported as failed. What
+was signed, encrypted to or sealed under the key stays valid.
+
+Decision: **a key is not made again under a context the members hold.**
+Making a key now first asks every member which dealings of its context
+they hold, and refuses with `KeyExists` if *t* hold one. Without this a
+combiner that lost its records would make a second sealing key the first
+time it sealed, or a second key under a name in use, and the two secrets
+could not be told apart afterwards. Leftovers of a removed key, held by
+fewer than *t*, are forgotten instead.
+
+Decision: **rebuilding is for the group that uses the keys.** A combiner
+that is moving keys or backing them up does not rebuild, and a record
+that names its group as a backup's holder is not rebuilt as the key's.
+A record naming another group is taken as one from before a reshare to
+this one, and brought up to date.
+
+Decision: **rebuilding gives back keys, not states.** The key that seals
+comes back, so a `State` that is still on the disk opens; whether it is
+the latest is still for the members' versions to say (7.12). A lost state
+stays lost, and an older copy is refused after a rebuild as before. The
+tests put back an older copy of the combiner's whole disk and check that
+the keys come back and the budget does not.
+
+**Why the threat assumptions are the ones the group already makes.** A
+member is trusted to keep its share and to forget it when told; here it
+is trusted, in the same way, to say truthfully which dealings it holds.
+One member cannot mislead a rebuild: a dealing only it reports is not
+usable, and a dealing it hides is reported by the others. *t* members
+together could report a dealing of their own under a key's name, and
+where no record remembers the public key it would be taken for the key;
+*t* members could already use the key, and the public-key check closes
+this wherever a record, even an old one, survives. The combiner's disk
+remains untrusted for integrity: deleting it or rolling it back now costs
+a rebuild and loses nothing, and a rolled-back `State` is still refused.
+
+What this step leaves open, each written into the specification's "what
+it does not give":
+
+- **Backups are not found.** A record made from nothing names no backup.
+  Make the backup again; the old backup group's shares are of a dealing
+  no record names until its members are asked as well.
+- **States are not brought back.**
+- **The members' word for which keys exist**, as above, where no record
+  survives.
+- **The secret is put together to rebuild a key**, as at every use.
 
 ## 8. Sealed blob format
 
@@ -2273,10 +2363,14 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    version of a value the combiner keeps, and a copy that is not the
    latest is refused. A budget on top of it: an amount that is spent and
    cannot be unspent.
+   Records made again from the members (7.13): after the combiner's disk
+   is lost or put back from an older copy, the members say which keys and
+   dealings they hold and the records are rebuilt, with rolled-back
+   states still refused.
    That is all of Track A. *Left open*, in the order they would help
-   most: a record of a key made again from what the members hold; a
-   ready-made check for signed approvals; members that show their own
-   evidence (7.11, 7.12).
+   most: a ready-made check for signed approvals; members that show their
+   own evidence; backups found from their members as well (7.11 to
+   7.13).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2387,7 +2481,10 @@ PQ Threshold mode.
 | 74 | Answers about a state | Not signed: the channel says which member answered, and nobody but the combiner has to believe it (7.12) |
 | 75 | `mpc::State` | A value in the combiner's store, sealed by the group with its id and number under the seal; `Error::RolledBack` when the copy is not the latest. A record that does not unseal is never recorded with the members (7.12) |
 | 76 | `mpc::Budget` | The one ready-made limit: an amount spent through a `State`, recorded before `spend` returns. The limit is the application's code's to give. No rate limits or delays until there is a clock to trust (7.12) |
-| 77 | The combiner's key records | Not versioned by the members: unsealed records could be rewritten with any number, and sealing them would put the sealing key into every use and every restore. Making a record again from the members is left open (7.12) |
+| 77 | The combiner's key records | Not versioned by the members: unsealed records could be rewritten with any number, and sealing them would put the sealing key into every use and every restore. They are made again from the members instead (78) (7.12) |
+| 78 | Rebuilding the combiner's records | The members are the authority on which dealings exist; they say which keys (`08`) and which dealings (`09`) they hold. A record is current if *t* hold its dealing and it lists every other usable one; otherwise the key is put together as "deal again" to the group and dealt again, with everything else found retired; it is gone if every member answered and none is usable. Needs *t* members (7.13) |
+| 79 | Rebuilt keys | Must keep the public key of any record that survives, or the record is left alone. Making a key is refused with `KeyExists` when *t* members hold a dealing of its context, so no second secret is made under one context (7.13) |
+| 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 
 ## 15. Open questions
 

@@ -58,6 +58,7 @@
 //! - Anyone who can reach the listener can open connections. Limits on
 //!   that are the network's and the application's.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -75,7 +76,7 @@ use crate::purpose::{Operation, Role};
 use crate::release::{
     Asking, Challenges, Check, KIND_CHALLENGE, KIND_RELEASE, Refusal, Request, approved, respond,
 };
-use crate::sharing::{Dealing, ID_LEN, Share};
+use crate::sharing::{Dealing, ID_LEN, MAX_CONTEXT_LEN, Share};
 use crate::state::{VERSION_LEN, Version, Versions};
 use crate::vouch;
 
@@ -85,6 +86,13 @@ pub(crate) const KIND_FORGET: u8 = 4;
 pub(crate) const KIND_VOUCH: u8 = 5;
 pub(crate) const KIND_RECORD: u8 = 6;
 pub(crate) const KIND_HELD: u8 = 7;
+pub(crate) const KIND_CONTEXTS: u8 = 8;
+pub(crate) const KIND_DEALINGS: u8 = 9;
+
+/// How many bytes of contexts a member puts in one answer to `08` (12.3).
+pub(crate) const CONTEXTS_PAGE: usize = 1 << 16;
+/// The name a member keeps each share under starts with this.
+const SHARE_PREFIX: &str = "share-";
 
 const DONE: u8 = 0;
 const MALFORMED: u8 = 1;
@@ -439,6 +447,8 @@ impl Member {
             [KIND_FORGET, dealing @ ..] => self.forget(dealing).map(|()| Vec::new()),
             [KIND_RECORD, version @ ..] => self.record(version).map(|()| Vec::new()),
             [KIND_HELD, state @ ..] => self.held(state),
+            [KIND_CONTEXTS, after @ ..] => self.contexts(after),
+            [KIND_DEALINGS, context @ ..] => self.dealings_with(context),
             _ => Err(MALFORMED),
         };
         match answer {
@@ -555,6 +565,72 @@ impl Member {
         }
     }
 
+    /// Every dealing this member holds a share of, read from its store
+    /// without unsealing anything.
+    fn dealings(&self) -> Result<Vec<Dealing>> {
+        let prefix = format!("_{SHARE_PREFIX}");
+        let mut dealings = Vec::new();
+        for stored in self.store.list()? {
+            if !stored.as_str().starts_with(&prefix) {
+                continue;
+            }
+            let Some(record) = self.store.get(&stored)? else {
+                continue;
+            };
+            if let Some(dealing) = stored_dealing(&record)
+                && name(&dealing.id()) == stored
+            {
+                dealings.push(dealing);
+            }
+        }
+        Ok(dealings)
+    }
+
+    /// 12.3: the contexts of the dealings this member holds shares of, in
+    /// order, from the one after `after`.
+    fn contexts(&self, after: &[u8]) -> core::result::Result<Vec<u8>, u8> {
+        let after = match after {
+            [0] => None,
+            [1, context @ ..] if context.len() <= MAX_CONTEXT_LEN => Some(context),
+            _ => return Err(MALFORMED),
+        };
+        let contexts: BTreeSet<Vec<u8>> = self
+            .dealings()
+            .map_err(|_| FAILED)?
+            .into_iter()
+            .map(|dealing| dealing.context().to_vec())
+            .filter(|context| after.is_none_or(|after| context.as_slice() > after))
+            .collect();
+        let mut answer = Vec::new();
+        for context in contexts {
+            if answer.len() + 1 + context.len() > CONTEXTS_PAGE {
+                break;
+            }
+            answer.push(context.len() as u8);
+            answer.extend_from_slice(&context);
+        }
+        Ok(answer)
+    }
+
+    /// 12.3: the dealings with this context that this member holds shares
+    /// of.
+    fn dealings_with(&self, context: &[u8]) -> core::result::Result<Vec<u8>, u8> {
+        if context.len() > MAX_CONTEXT_LEN {
+            return Err(MALFORMED);
+        }
+        let mut answer = Vec::new();
+        for dealing in self.dealings().map_err(|_| FAILED)? {
+            if dealing.context() != context {
+                continue;
+            }
+            let bytes = dealing.to_bytes();
+            let len = u16::try_from(bytes.len()).map_err(|_| FAILED)?;
+            answer.extend_from_slice(&len.to_be_bytes());
+            answer.extend_from_slice(&bytes);
+        }
+        Ok(answer)
+    }
+
     /// Stores a share that has been checked, unless one is already there.
     fn keep(&self, dealing: &Dealing, share: &Share) -> Result<()> {
         let id = dealing.id();
@@ -610,12 +686,21 @@ impl fmt::Debug for Member {
     }
 }
 
+/// The dealing at the start of a stored share's record.
+fn stored_dealing(record: &[u8]) -> Option<Dealing> {
+    let [RECORD_VERSION, high, low, rest @ ..] = record else {
+        return None;
+    };
+    let (dealing, _) = rest.split_at_checked(usize::from(u16::from_be_bytes([*high, *low])))?;
+    Dealing::from_bytes(dealing).ok()
+}
+
 /// Where a member keeps its share of a dealing: a name of the library's own
 /// made from the start of the dealing's id. The whole id is checked when
 /// the record is read.
 fn name(dealing: &[u8; ID_LEN]) -> KeyName {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = String::from("share-");
+    let mut name = String::from(SHARE_PREFIX);
     for byte in &dealing[..28] {
         name.push(char::from(HEX[usize::from(byte >> 4)]));
         name.push(char::from(HEX[usize::from(byte & 15)]));
@@ -1015,6 +1100,65 @@ mod tests {
             asker.ask(&member, setup.combiner(), &unknown).unwrap_err(),
             3
         );
+    }
+
+    #[test]
+    fn a_member_says_which_keys_and_dealings_it_holds() {
+        let setup = setup();
+        let member = setup.member(2);
+        let (first, _) = setup.give(&member, b"b-key");
+        let (second, _) = setup.give(&member, b"a-key");
+        let (third, _) = setup.give(&member, b"b-key");
+        let combiner = setup.combiner();
+
+        // Which keys: their contexts, in order, each once.
+        let contexts = member.answer_as(combiner, &[KIND_CONTEXTS, 0]);
+        assert_eq!(contexts, b"\x00\x05a-key\x05b-key");
+        let after = member.answer_as(combiner, &[&[KIND_CONTEXTS, 1][..], b"a-key"].concat());
+        assert_eq!(after, b"\x00\x05b-key");
+        let done = member.answer_as(combiner, &[&[KIND_CONTEXTS, 1][..], b"b-key"].concat());
+        assert_eq!(done, [DONE]);
+
+        // Which dealings of one key.
+        let answer = member.answer_as(combiner, &[&[KIND_DEALINGS][..], b"b-key"].concat());
+        let (&status, mut rest) = answer.split_first().unwrap();
+        assert_eq!(status, DONE);
+        let mut found = Vec::new();
+        while let Some((len, after)) = rest.split_first_chunk::<2>() {
+            let (dealing, after) = after.split_at(usize::from(u16::from_be_bytes(*len)));
+            found.push(Dealing::from_bytes(dealing).unwrap().id());
+            rest = after;
+        }
+        found.sort_unstable();
+        let mut expected = vec![first.id(), third.id()];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        let one = member.answer_as(combiner, &[&[KIND_DEALINGS][..], b"a-key"].concat());
+        assert_eq!(one[3..], second.to_bytes()[..]);
+        assert_eq!(member.answer_as(combiner, &[KIND_DEALINGS]), [DONE]);
+
+        // A forgotten share is not listed.
+        member.answer_as(combiner, &[&[KIND_FORGET][..], &second.id()].concat());
+        assert_eq!(
+            member.answer_as(combiner, &[KIND_CONTEXTS, 0]),
+            b"\x00\x05b-key"
+        );
+
+        // Malformed requests, and anyone but the combiner.
+        for request in [
+            vec![KIND_CONTEXTS],
+            vec![KIND_CONTEXTS, 2],
+            vec![KIND_DEALINGS; 257],
+        ] {
+            assert_eq!(member.answer_as(combiner, &request), [MALFORMED]);
+        }
+        let stranger = machine();
+        for request in [vec![KIND_CONTEXTS, 0], vec![KIND_DEALINGS]] {
+            assert_eq!(
+                member.answer_as(Some(stranger.identity.public_key()), &request),
+                [NOT_THE_COMBINER]
+            );
+        }
     }
 
     #[test]

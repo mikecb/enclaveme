@@ -241,13 +241,13 @@
 //! - A role is each member's own rule, read from its own copy of the
 //!   file. Nothing stops a member that does not keep to it, and any
 //!   `threshold` shares give the key.
-//! - Copy the combiner's records after a refresh or a reshare, not
-//!   before. A copy from before names shares the members have forgotten,
-//!   and putting it back loses the keys unless they have a backup.
 //! - The combiner's records are the files named `key-_g-….bin` in its
-//!   enclave's store directory. None of them is secret. A backup is no
-//!   use without a copy of them, taken at any time after the backup was
-//!   made: keep one with the backup. Keys made after the copy are not in
+//!   enclave's store directory. None of them is secret. If they are lost,
+//!   or put back from an older copy, [`rebuild`] makes them again from
+//!   what the members hold, with `threshold` of them reachable.
+//! - A backup is no use without a copy of the records if the group that
+//!   holds the keys is lost too: keep one with the backup, taken at any
+//!   time after the backup was made. Keys made after the copy are not in
 //!   it, and have no backup until [`backup`] is run again.
 //! - A backup is the key. Any `threshold` of its members, with a
 //!   combiner their file accepts, can bring every key back. Choose them
@@ -287,6 +287,7 @@ use enclaveme_verify::Policy;
 use toml::{Table, Value};
 use zeroize::Zeroizing;
 
+pub use enclaveme_core::seeded::Rebuilt;
 pub use enclaveme_mpc::channel::Caller;
 pub use enclaveme_mpc::purpose::{Operation, Purpose};
 pub use enclaveme_mpc::release::Asking;
@@ -370,6 +371,49 @@ pub fn connect_with(
     let combiner = user(local, group.as_ref())?.noting(note);
     let keys = VirtualEnclave::new(combiner, records(local)?);
     Ok(Enclave::from_parts(Arc::new(keys), None))
+}
+
+/// Makes this machine's records of the group's keys again from what the
+/// members hold. Run it on the combiner after its disk was lost, or put
+/// back from an older copy.
+///
+/// Each member is asked which keys it holds shares of, and which
+/// dealings of each. A record that is missing is made, one that names
+/// shares the members have since forgotten is brought up to date, and
+/// one whose key was deleted since is removed. The key that seals, and
+/// so every [`State`] still on the disk, comes back with the rest.
+///
+/// For a key whose record is not right the secret is put together from
+/// `threshold` members' shares, as for any use, and dealt again: every
+/// member gets a new share, and whatever else was found is forgotten. If
+/// a member cannot be reached the key is used from the shares that were
+/// found until the next [`refresh`].
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// let local = enclaveme::detect()?;
+/// let done = enclaveme::mpc::rebuild(&local, "group.toml")?;
+/// assert!(done.is_complete());
+/// let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Nothing else is made again. A [`State`] that was lost stays lost, and
+/// one put back from an older copy is still refused: the members
+/// remember its latest version, not its value. A key's [`backup`] is
+/// kept if the record that is found names it; a record made from nothing
+/// names none, so run [`backup`] again afterwards. It is safe to run at
+/// every start: once the records are right it finds nothing to do.
+///
+/// # Errors
+///
+/// Fails as [`connect`] does, or with [`Error::QuorumUnavailable`] if
+/// fewer than `threshold` members answer. What happened to each key is in
+/// the [`Rebuilt`]; one that could not be rebuilt is listed with why, and
+/// its record is as it was.
+pub fn rebuild(local: &Enclave, group: impl AsRef<Path>) -> Result<Rebuilt> {
+    VirtualEnclave::new(user(local, group.as_ref())?, records(local)?).rebuild()
 }
 
 /// Gives every member a new share of each of the group's keys, and has

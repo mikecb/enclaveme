@@ -11,9 +11,11 @@
 //! seed is protected the rest of the time is the source's business, and is
 //! what [`SeedSource::protection`] reports.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use zeroize::Zeroizing;
 
@@ -94,6 +96,79 @@ pub trait SeedSource: Send + Sync {
             capability: "renewing how a key is protected",
         })
     }
+
+    /// The contexts of the secrets this source holds somewhere other than
+    /// the key store, for sources that keep them elsewhere: what
+    /// [`rebuild`](Self::rebuild) can be asked about when the store has
+    /// been lost.
+    ///
+    /// Most sources keep nothing elsewhere, and the default says so with
+    /// [`Error::Unsupported`].
+    fn contexts(&self) -> Result<Vec<Vec<u8>>> {
+        Err(Error::Unsupported {
+            capability: "rebuilding key records",
+        })
+    }
+
+    /// Makes again what the key store should hold for the secret with this
+    /// context, from what the source holds elsewhere.
+    ///
+    /// `stored` is what the store holds now, if anything, and may be old
+    /// or lost. The source calls `found` with the secret once it has it,
+    /// before anything is saved, and `save` with what the store should
+    /// hold, each time that changes. A source that finds `stored` is
+    /// still right may call neither.
+    ///
+    /// The default says the source cannot, with [`Error::Unsupported`].
+    fn rebuild(
+        &self,
+        _context: &[u8],
+        _stored: Option<&[u8]>,
+        _found: &mut dyn FnMut(&Seed) -> Result<()>,
+        _save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Rebuild> {
+        Err(Error::Unsupported {
+            capability: "rebuilding key records",
+        })
+    }
+}
+
+/// What [`SeedSource::rebuild`] found for a secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rebuild {
+    /// What was stored is right, and is kept.
+    Current,
+    /// What is stored was made again: it was missing, old, or named
+    /// something that could not be used.
+    Rebuilt,
+    /// The source holds no such secret any more. What is stored for it
+    /// names a secret that is gone.
+    Gone,
+}
+
+/// What [`SeededKeys::rebuild`] did, key by key. The key that seals is
+/// listed under its own internal name.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct Rebuilt {
+    /// Keys whose records were right already.
+    pub current: Vec<KeyName>,
+    /// Keys whose records were missing or out of date, and were made
+    /// again.
+    pub rebuilt: Vec<KeyName>,
+    /// Keys whose records were removed: the secret they named is gone.
+    pub removed: Vec<KeyName>,
+    /// Keys that could not be rebuilt, each with why. Their records are
+    /// as they were.
+    pub failed: Vec<(KeyName, Error)>,
+}
+
+impl Rebuilt {
+    /// Whether every key was dealt with.
+    pub fn is_complete(&self) -> bool {
+        self.failed.is_empty()
+    }
 }
 
 /// A key enclave over a [`SeedSource`] and a [`KeyStore`].
@@ -112,6 +187,20 @@ fn key_context(name: &KeyName, algorithm: Algorithm) -> Vec<u8> {
 }
 
 const SEAL_CONTEXT: &[u8] = b"seal";
+
+/// The record name and algorithm a context is for, if it is one this
+/// type makes: a key's, or the one that seals, which has no algorithm.
+fn named(context: &[u8]) -> Option<(KeyName, Option<Algorithm>)> {
+    if context == SEAL_CONTEXT {
+        return Some((KeyName::internal(SEAL_ROOT).ok()?, None));
+    }
+    let rest = context.strip_prefix(b"key/")?;
+    let (algorithm, name) = rest.split_first_chunk::<2>()?;
+    let algorithm = Algorithm::from_id(u16::from_be_bytes(*algorithm))?;
+    let name = KeyName::from_stored(core::str::from_utf8(name).ok()?).ok()?;
+    // Only a context this type would have made for that name.
+    (key_context(&name, algorithm) == context).then_some((name, Some(algorithm)))
+}
 
 impl<S: SeedSource> SeededKeys<S> {
     /// A key enclave taking its secrets from `source` and keeping its records
@@ -171,6 +260,138 @@ impl<S: SeedSource> SeededKeys<S> {
             }
         }
         unusable.map_or(Ok(()), Err)
+    }
+
+    /// Makes the records of the source's secrets again from what the source
+    /// holds elsewhere ([`SeedSource::rebuild`]), such as the shares a
+    /// group's members hold: after the store was lost, or put back from an
+    /// old copy.
+    ///
+    /// Every secret the source holds is looked at, and every record in the
+    /// store that is the source's. A record that is missing is made; one
+    /// that is out of date is replaced; one whose secret is gone is
+    /// removed. A record whose public key is not that of the secret the
+    /// source holds under its name is left as it is, and listed as failed.
+    ///
+    /// One key that fails does not stop the rest. Running it again is
+    /// harmless, and finds nothing to do once everything is current.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if the source keeps nothing elsewhere, and
+    /// otherwise whatever listing the source's secrets or the store fails
+    /// with. What happened to each key is in the [`Rebuilt`].
+    pub fn rebuild(&self) -> Result<Rebuilt> {
+        let mut contexts: BTreeSet<Vec<u8>> = self.source.contexts()?.into_iter().collect();
+        let seal_root = KeyName::internal(SEAL_ROOT)?;
+        for name in self.store.list()? {
+            if name == seal_root {
+                contexts.insert(SEAL_CONTEXT.to_vec());
+            } else if let Some(bytes) = self.store.get(&name)?
+                && let Ok(record) = KeyRecord::decode(&bytes)
+                && record.provider == self.source.provider()
+            {
+                contexts.insert(key_context(&name, record.algorithm));
+            }
+        }
+
+        let mut done = Rebuilt::default();
+        for context in contexts {
+            // A context of somebody else's making is not a record of ours.
+            let Some((name, algorithm)) = named(&context) else {
+                continue;
+            };
+            match self.rebuild_one(&name, algorithm, &context) {
+                Ok(Rebuild::Current) => done.current.push(name),
+                Ok(Rebuild::Rebuilt) => done.rebuilt.push(name),
+                Ok(Rebuild::Gone) => done.removed.push(name),
+                Err(error) => done.failed.push((name, error)),
+            }
+        }
+        Ok(done)
+    }
+
+    /// [`rebuild`](Self::rebuild) for one record.
+    fn rebuild_one(
+        &self,
+        name: &KeyName,
+        algorithm: Option<Algorithm>,
+        context: &[u8],
+    ) -> Result<Rebuild> {
+        let bytes = self.store.get(name)?;
+        // What is stored now, if it is ours: the key's record, and what
+        // the source keeps for the secret.
+        let (record, private) = match (algorithm, &bytes) {
+            (_, None) => (None, None),
+            (None, Some(bytes)) => (None, Some(bytes.clone())),
+            (Some(_), Some(bytes)) => match KeyRecord::decode(bytes) {
+                Ok(record)
+                    if record.provider == self.source.provider()
+                        && Some(record.algorithm) == algorithm =>
+                {
+                    let private = record.private.clone();
+                    (Some(record), Some(private))
+                }
+                _ => {
+                    return Err(Error::Store(format!(
+                        "the record of {name} is another backend's or another algorithm's"
+                    )));
+                }
+            },
+        };
+
+        let public_key = RefCell::new(record.as_ref().map(|record| record.public_key.clone()));
+        let mut found = |seed: &Seed| {
+            let Some(algorithm) = algorithm else {
+                return Ok(());
+            };
+            let public = soft::public_key(algorithm, seed)?;
+            let mut known = public_key.borrow_mut();
+            match &*known {
+                Some(known) if *known != public => Err(Error::Store(format!(
+                    "the secret held for {name} is not that of its record's public key"
+                ))),
+                _ => {
+                    *known = Some(public);
+                    Ok(())
+                }
+            }
+        };
+        let mut exists = bytes.is_some();
+        let mut save = |stored: &[u8]| {
+            let bytes = match algorithm {
+                None => Zeroizing::new(stored.to_vec()),
+                Some(algorithm) => KeyRecord {
+                    algorithm,
+                    protection: self.source.protection(),
+                    provider: self.source.provider(),
+                    // `found` is called before anything is saved, unless
+                    // there was a record to begin with.
+                    public_key: public_key.borrow().clone().ok_or(Error::InvalidInput(
+                        "a source saved a record before it found the secret",
+                    ))?,
+                    private: Zeroizing::new(stored.to_vec()),
+                }
+                .encode()?,
+            };
+            if exists {
+                self.store.replace(name, &bytes)
+            } else {
+                self.store.create(name, &bytes)?;
+                exists = true;
+                Ok(())
+            }
+        };
+        let outcome = self.source.rebuild(
+            context,
+            private.as_deref().map(|p| &p[..]),
+            &mut found,
+            &mut save,
+        )?;
+        if outcome == Rebuild::Gone && exists {
+            self.store.delete(name)?;
+        }
+        Ok(outcome)
     }
 
     fn record(&self, name: &KeyName) -> Result<KeyRecord> {

@@ -248,11 +248,15 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   member does, and can then be switched off. It stays good when the key
   is refreshed or moved, it is as much the key as the first group's
   shares are, and a key that has one is not deleted until it is forgotten.
-  Restoring needs a copy of the combiner's records, taken at any time
-  since the backup was made.
-- **The combiner's records must be the latest.** A copy from before a
-  refresh names shares the members have forgotten. Without a backup that
-  loses the key.
+  Restoring after the group that held the key is lost needs a copy of the
+  combiner's records, taken at any time since the backup was made.
+- **The combiner's records are made again from the members**
+  (`VirtualEnclave::rebuild`, section 12 of [SPEC.md](SPEC.md)). Each
+  member says which keys it holds shares of and which dealings; a record
+  that is missing is made, one that names forgotten shares is brought up
+  to date, and one whose key was deleted is removed. It needs *t*
+  members. A key is not made again under a name the members hold:
+  rebuild instead.
 - **Known by evidence alone, the combiner is any machine that runs the
   named code** in a good enough place, whoever operates it. A combiner in
   an enclave shows each member the evidence for its identity key on every
@@ -304,8 +308,7 @@ What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-A record of a key made again from what the members hold, limits on rate
-and delays, a ready-made check for signed approvals, backups that need
+Limits on rate and delays, a ready-made check for signed approvals, backups that need
 nobody there when they are made, and members that show their own
 evidence. See the project's DESIGN.md, section 7.
 
