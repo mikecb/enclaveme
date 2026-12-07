@@ -5,12 +5,16 @@
 //!
 //! A virtual enclave protects a secret by never having it in one place:
 //! each of *n* parties holds a share, and any *t* of them can bring the
-//! secret back. This crate is being built in steps. So far it has two:
+//! secret back. This crate is being built in steps. So far it has:
 //!
 //! - [`sharing`] splits a secret into shares that each party can check.
+//! - [`group`] names the parties, gets each one its share, and collects
+//!   their signed acceptances.
 //! - [`release`] lets a party give its share only to an enclave that proves,
 //!   with evidence from its hardware, that it is running the code the party
 //!   accepts.
+//! - [`channel`] carries all of this between machines, encrypted and
+//!   authenticated with post-quantum algorithms.
 //!
 //! Every protocol here is written down in the crate's `SPEC.md` before it is
 //! implemented.
@@ -18,5 +22,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod channel;
+pub mod group;
 pub mod release;
 pub mod sharing;

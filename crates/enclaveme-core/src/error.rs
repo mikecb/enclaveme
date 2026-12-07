@@ -72,6 +72,11 @@ pub enum Error {
         /// The party the share claims to come from.
         party: u8,
     },
+    /// The other side of a protocol answered, and its answer was no.
+    Refused {
+        /// Which of its checks failed, in a few words.
+        reason: &'static str,
+    },
     /// An external tool the operation depends on is not installed.
     ToolMissing {
         /// The tool's name.
@@ -125,6 +130,7 @@ impl fmt::Display for Error {
             Error::ShareRejected { party } => {
                 write!(f, "the share from party {party} does not match the dealing")
             }
+            Error::Refused { reason } => write!(f, "the other side refused: {reason}"),
             Error::ToolMissing { tool, hint } => write!(f, "{tool} is not installed: {hint}"),
             Error::Store(message) => write!(f, "key store error: {message}"),
             Error::Backend(source) => write!(f, "backend error: {source}"),
