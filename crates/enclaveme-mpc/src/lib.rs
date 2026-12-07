@@ -20,7 +20,9 @@
 //! - [`member`] is a machine that holds a share of each of a group's keys.
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
-//!   collecting enough shares for each use.
+//!   collecting enough shares for each use. It also deals the keys again:
+//!   to the same group to refresh the shares, or to another to change who
+//!   holds them.
 //!
 //! Every protocol here is written down in the crate's `SPEC.md` before it is
 //! implemented.

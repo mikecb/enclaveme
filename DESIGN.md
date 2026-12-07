@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 31** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 32** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -607,7 +607,7 @@ unless they ask to.
 - Environments with no persistent disk (Nitro Enclaves) get an in-memory
   store by default; keys there are per-boot unless the caller plugs in a
   store.
-- A `KeyStore` trait (`get`, `create`, `delete`, `list`) allows replacing all
+- A `KeyStore` trait (`get`, `create`, `replace`, `delete`, `list`) allows replacing all
   of this (database, object storage); it is the escape hatch, not the normal
   path.
 
@@ -1262,6 +1262,12 @@ itself by its identity key, and the combiner is whoever meets the
   are public. A combiner in a confidential VM therefore keeps them in
   files even though its own keys are in memory only, and after a restart
   it finds the group's keys again.
+- **Changing the group is a second file.** `refresh(local, file)` deals
+  every key of the group again; `reshare(local, old, new)` moves every
+  key from the group in one file to the group in another (7.11). The
+  members in the new file are started with it first, those that stay
+  included, because a member takes shares only for the group it was
+  started with. Both can be run again after a failure and carry on.
 - **Hexadecimal identity keys are long**: 5,184 characters each. A
   shorter form would be a digest of the key, with the keys themselves
   fetched from the machines; that needs the group and the channel to
@@ -1313,7 +1319,8 @@ of each of the group's keys, sealed by its machine's own enclave, and
 answers its combiner (7.11). The virtual enclave is
 `enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave`; the
 `enclaveme::mpc` front above puts both together from the file, behind
-the facade's `mpc` cargo feature. There is no `Transport` trait: with two sides to every
+the facade's `mpc` cargo feature, with `refresh` and `reshare` for the
+lifecycle below. There is no `Transport` trait: with two sides to every
 exchange, the channel of 7.5 over any byte stream is enough, and the
 combiner is given a function that opens a connection to a member.
 `capabilities()` does not report the threshold or the party count.
@@ -1323,9 +1330,12 @@ Key lifecycle:
 - **Generate** — dealerless DKG for Threshold keys; dealt (by the combiner)
   and verifiably shared for SharedAtRest seeds.
 - **Use** — sign / decapsulate, each run under a unique session id.
-- **Refresh** — shares are re-randomised on a schedule without changing the
-  public key, so shares stolen at different times cannot be combined.
-- **Reshare** — add or remove parties, or change *t*.
+- **Refresh** — every party gets a new share of the same key and forgets
+  the old one, so shares stolen at different times cannot be combined.
+  For SharedAtRest keys the combiner deals the secret again (7.11). For
+  Threshold keys, which are never put together, it will be dealerless.
+- **Reshare** — add, remove or replace parties, or change *t*: the same
+  step, dealt to another group.
 - **Backup** — each share is verifiably encrypted to a backup key (the PVE
   idea from cb-mpc), using ML-KEM, so loss of a party is recoverable without
   trusting whoever holds the backup to have stored the right thing.
@@ -1521,7 +1531,7 @@ Rules that go with it:
   only when every party has checked its share against the same dealing.
   There is no complaint round.
 - **Every dealing and every share carries a version.** A change of scheme
-  is a new version, and a secret moves to it by **reshare** (7.4): a quorum
+  is a new version, and a secret moves to it by **reshare** (7.11): a quorum
   releases to an attested enclave, which combines and deals again. This is
   the way forward if a better post-quantum scheme is standardised (NIST's
   threshold call is collecting candidates), and the way to change the
@@ -1674,6 +1684,40 @@ Decision: **making a key needs every member; using it needs *t*.** If a
 member cannot be reached when a key is made, there is no key, and the
 members that did take a share are told to forget it (7.8).
 
+Decision: **refresh and reshare are the combiner dealing the secret
+again.** The combiner collects *t* shares as for any use, deals the same
+secret afresh, and once every member of the receiving group has accepted
+the new dealing it records that dealing and has the old shares forgotten
+(specification, section 8). The receiving group is the same group for a
+refresh and another one for a reshare. Nothing new is sent: a member sees
+a release, a share to take and a share to forget.
+
+- **It exposes nothing that was not exposed already.** A SharedAtRest
+  secret is whole at the combiner each time it is used, so dealing it
+  again there adds no new place to trust. A refresh in which nobody holds
+  the secret would buy nothing for these keys, and is left for Threshold
+  keys, which need one.
+- **Old shares and new do not add up.** Each dealing has its own random
+  polynomial, so fewer than *t* shares of each of any number of dealings
+  say nothing about the secret. Someone collecting shares one machine at
+  a time has to get *t* of one dealing before it is replaced.
+- **Everyone accepts, or nothing changes** (7.8). So a refresh needs every
+  member. A member that is gone for good is replaced by a reshare, which
+  needs *t* of the old members and all of the new.
+- **A member that leaves is asked to forget and not relied on.** Fewer
+  than *t* members that leave hold fewer than *t* shares of a dealing the
+  others have forgotten.
+
+Decision: **the combiner writes a dealing down before any share of it
+leaves.** Its record for a key names the group that holds it, the dealing
+in use, and the dealings that were replaced or abandoned and of which a
+member may still hold a share. The record is switched to a new dealing in
+one step, and only afterwards are the old shares forgotten. A combiner
+that stops at any point therefore finds a key it can use and a list of
+what to clear up, and a member that could not be told to forget is asked
+again at the next refresh. For this the key store gained `replace`, which
+swaps a record whole, and a seed source gained `renew`.
+
 What this step leaves open, each written into the specification's "what it
 does not give":
 
@@ -1686,7 +1730,14 @@ does not give":
   their evidence.
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
-- **No refresh, reshare or backup yet.** A lost share stays lost.
+- **No backup yet.** A lost share is replaced by the next refresh, which
+  needs every member; with *n* − *t* + 1 lost, the key is lost.
+- **A member has no say in a move.** It cannot tell a release for a
+  reshare from a release for a use. That too belongs with roles.
+- **An old copy of the combiner's records loses the keys.** After a
+  refresh, a copy from before it names shares the members have forgotten.
+  State that cannot be put back (7.4) is what will catch this.
+- **Refreshing is not scheduled.** It happens when the application asks.
 - **One connection per member per use.** Nothing is kept open or done in
   parallel.
 
@@ -1973,9 +2024,11 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    key, address and evidence (7.11).
    The `enclaveme::mpc` front and `group.toml` (7.4): one file sets up
    the members and the combiner, and a policy can name the machine.
-   *Next:* refresh and reshare.
-   *Then:* party roles with per-use approval, backup, and rollback-proof
-   state kept by a quorum (7.4).
+   Refresh and reshare (7.11): the combiner deals a key again, to the
+   same group or to another, and the old shares are forgotten. Old shares
+   and new do not add up, and a member can be added, removed or replaced.
+   *Next:* party roles with per-use approval.
+   *Then:* backup, and rollback-proof state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2075,6 +2128,8 @@ PQ Threshold mode.
 | 63 | Context in a member's checks | A member's checks see the caller's identity key, the address its connection came from and what its evidence showed. The check on the caller is asked about every request. Checks only narrow who the combiner is, and an address is never proof (7.11) |
 | 64 | The group file | One `group.toml`, the same on every machine: threshold, each member's address and identity key, and what the combiner must be (level, measurements, optionally machines and identity key). Unknown settings are errors. Each machine's own enclave is passed in; a member whose enclave forgets its keys is refused (7.4) |
 | 65 | What a policy can require beyond the code | The machine, as an exact match. Firmware version, later measurements, launcher and configuration stay reported and unjudged until each can be required properly (5.6) |
+| 66 | Refresh and reshare | The combiner collects *t* shares, deals the same secret again and has the old shares forgotten: to the same group for a refresh, to another for a reshare. No new messages. Everyone accepts or nothing changes. A refresh in which nobody holds the secret is left for Threshold keys (7.11) |
+| 67 | The combiner's record of a key | The group that holds it, the dealing in use, and the dealings that may still have shares out. A dealing is written down before any share of it leaves, and the old one is forgotten only after the record names the new. `KeyStore::replace` and `SeedSource::renew` were added for it (7.11) |
 
 ## 15. Open questions
 

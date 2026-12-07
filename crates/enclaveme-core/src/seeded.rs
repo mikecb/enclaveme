@@ -55,6 +55,27 @@ pub trait SeedSource: Send + Sync {
     fn forget(&self, _context: &[u8], _stored: &[u8]) -> Result<()> {
         Ok(())
     }
+
+    /// Protects a secret afresh, for sources that can: the secret stays the
+    /// same and what is kept for it changes.
+    ///
+    /// `stored` is what the key store holds for the secret now. The source
+    /// calls `save` with what the store should hold instead, each time that
+    /// changes, which may be more than once. When `save` returns, the new
+    /// bytes have taken the place of the old.
+    ///
+    /// Most sources have nothing to renew, and the default says so with
+    /// [`Error::Unsupported`].
+    fn renew(
+        &self,
+        _context: &[u8],
+        _stored: &[u8],
+        _save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        Err(Error::Unsupported {
+            capability: "renewing how a key is protected",
+        })
+    }
 }
 
 /// A key enclave over a [`SeedSource`] and a [`KeyStore`].
@@ -84,6 +105,45 @@ impl<S: SeedSource> SeededKeys<S> {
     /// The seed source.
     pub fn source(&self) -> &S {
         &self.source
+    }
+
+    /// Has the source protect every secret afresh
+    /// ([`SeedSource::renew`]): each key's, and the one that seals. The
+    /// keys stay the same.
+    ///
+    /// Records in the store that are not this source's are left alone.
+    /// Stops at the first secret that cannot be renewed; calling it again
+    /// carries on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if there is a secret and the source cannot
+    /// renew it, and otherwise whatever the source or the store fails
+    /// with.
+    pub fn renew(&self) -> Result<()> {
+        let seal_root = KeyName::internal(SEAL_ROOT)?;
+        for name in self.store.list()? {
+            let Some(bytes) = self.store.get(&name)? else {
+                continue;
+            };
+            if name == seal_root {
+                self.source.renew(SEAL_CONTEXT, &bytes, &mut |stored| {
+                    self.store.replace(&name, stored)
+                })?;
+                continue;
+            }
+            let mut record = match KeyRecord::decode(&bytes) {
+                Ok(record) if record.provider == self.source.provider() => record,
+                _ => continue,
+            };
+            let context = key_context(&name, record.algorithm);
+            let private = core::mem::take(&mut record.private);
+            self.source.renew(&context, &private, &mut |stored| {
+                record.private = Zeroizing::new(stored.to_vec());
+                self.store.replace(&name, &record.encode()?)
+            })?;
+        }
+        Ok(())
     }
 
     fn record(&self, name: &KeyName) -> Result<KeyRecord> {

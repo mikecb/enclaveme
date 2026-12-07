@@ -894,6 +894,28 @@ mod tests {
     }
 
     #[test]
+    fn two_dealings_of_one_secret_have_nothing_else_in_common() {
+        // What a refresh relies on (section 8): dealt again, the same
+        // secret gets new shares, and old and new are not used together.
+        let (first, old) = deal(&SECRET, 2, 3, b"key").unwrap();
+        let (second, new) = deal(&SECRET, 2, 3, b"key").unwrap();
+        assert_ne!(first.id(), second.id());
+        for (old, new) in old.iter().zip(&new) {
+            assert_ne!(old.to_bytes()[..], new.to_bytes()[..]);
+            assert!(matches!(
+                second.check(old),
+                Err(Error::ShareRejected { .. })
+            ));
+            assert!(matches!(first.check(new), Err(Error::ShareRejected { .. })));
+        }
+        let mixed = [old[0].clone(), new[1].clone()];
+        assert!(first.combine(&mixed).is_err());
+        assert!(second.combine(&mixed).is_err());
+        assert_eq!(first.combine(&old[..2]).unwrap(), Zeroizing::new(SECRET));
+        assert_eq!(second.combine(&new[1..]).unwrap(), Zeroizing::new(SECRET));
+    }
+
+    #[test]
     fn a_share_does_not_print_its_value() {
         let (_, shares) = deal(&SECRET, 2, 3, b"").unwrap();
         assert_eq!(format!("{:?}", shares[0]), "Share { party: 1, .. }");

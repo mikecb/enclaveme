@@ -522,6 +522,16 @@ pub(crate) mod testing {
             Ok(())
         }
 
+        fn replace(&self, name: &KeyName, record: &[u8]) -> Result<()> {
+            match self.0.lock().unwrap().get_mut(name) {
+                Some(held) => {
+                    *held = record.to_vec();
+                    Ok(())
+                }
+                None => Err(Error::KeyNotFound),
+            }
+        }
+
         fn delete(&self, name: &KeyName) -> Result<bool> {
             Ok(self.0.lock().unwrap().remove(name).is_some())
         }

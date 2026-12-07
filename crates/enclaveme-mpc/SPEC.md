@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are seven:
+implemented. So far there are eight:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -15,6 +15,7 @@ implemented. So far there are seven:
 6. A key held by a group: made, used and removed by a combiner.
 7. An identity key vouched for by the evidence of the enclave that holds
    it.
+8. Dealing a key again: refresh, and reshare to another group.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -222,7 +223,8 @@ paper offers on that.
   after combining.
 - **No protection for the secret while the dealer or the combiner holds
   it.** That is what the attested enclave around each of them is for.
-- **No refresh or reshare yet.** Both are planned on top of this (1.11).
+- **No refresh or reshare of its own.** Both are done by dealing the
+  secret again (section 8).
 
 ### 1.10 Where it comes from, and what has been checked
 
@@ -342,8 +344,8 @@ Moving a secret from one version to another is a **reshare**: a quorum
 releases its shares to an attested enclave, which combines them and deals
 again under the new version, and the parties replace their old shares once
 everyone has accepted the new dealing (1.7). The same step changes *t*, *n*
-or the set of parties. It is planned with the rest of the virtual enclave
-(DESIGN.md, 7.4).
+or the set of parties. Section 8 specifies it for this version; there is no
+second version to move to yet.
 
 ### 1.12 Test vector
 
@@ -912,8 +914,8 @@ and shares that pass lie on one polynomial (1.8).
 - **It does not keep shares safe afterwards.** A party that accepts and
   then loses its share, or gives it away, is not detected here.
 - **It does not replace or remove parties.** A new group needs a new
-  dealing; moving a secret from one group to another without bringing it
-  back together is resharing, which comes later.
+  dealing. Section 8 moves a secret to one by way of the combiner; moving
+  it without bringing it back together is not specified.
 - **Roles** (DESIGN.md, 2.1) are not part of a group yet. With release as
   the only operation there is nothing for a role to tell apart.
 
@@ -1052,8 +1054,9 @@ if the combiner runs in an enclave; and a `03` request.
 
 **4.** When every party has accepted (5.4) the key exists. The combiner
 works out whatever is public about it, such as the public key, and then
-erases the secret and the shares. What it keeps is the dealing, which is
-not secret. The acceptances need not be kept.
+erases the secret and the shares. What it keeps is the key's record (8.2):
+the group and the dealing, neither of them secret. The acceptances need
+not be kept.
 
 **5.** If any party refuses or cannot be reached, there is no key. The
 combiner erases the secret and the shares, and sends a `04` request for
@@ -1061,9 +1064,9 @@ that dealing to every party it can reach.
 
 ### 6.4 Using a key
 
-**1.** The combiner takes the dealing it kept, and checks that its *t* and
-*n* are the group's and that its context is that of the key it means to
-use.
+**1.** The combiner takes the record it kept, and checks that the group is
+the one the record names, that the dealing's *t* and *n* are the group's,
+and that its context is that of the key it means to use.
 
 **2.** It asks parties for their shares, in any order, until it has *t*:
 a channel to party *i* as in 6.3, a `01` request, then a `02` request made
@@ -1077,8 +1080,8 @@ erases the secret and the shares. With fewer, the use fails.
 
 The combiner sends a `04` request for the key's dealing to every party.
 The key is **removed** once *n* − *t* + 1 parties have answered `00`: fewer
-than *t* shares are left. Only then does the combiner drop the dealing.
-Until then it keeps the dealing and may try again.
+than *t* shares are left. Only then does the combiner drop its record.
+Until then it keeps the record and may try again.
 
 ### 6.6 Rules for using it
 
@@ -1107,8 +1110,9 @@ Until then it keeps the dealing and may try again.
 - **The context must tell keys apart.** It names at least the key and its
   algorithm, so that what the combiner kept for one key cannot be passed
   off as another's.
-- **One secret, one dealing** (1.7). Each key has a dealing of its own. A
-  secret is never dealt a second time.
+- **One secret, one dealing in use** (1.7). Each key has a dealing of its
+  own. A secret is dealt again only to replace that dealing, as section 8
+  says.
 - **A party keeps each share sealed by its own machine's enclave**, where
   it has one, and never writes it down unprotected.
 - **The combiner erases** the secret and the shares after every step that
@@ -1153,9 +1157,10 @@ forgotten their shares, the ones that remain say nothing about the secret.
 - **By evidence alone, it does not say whose combiner it is.** Anyone who
   can run the named code in a good enough place is the combiner, unless
   the party's check on the sender narrows it (6.6).
-- **Nothing repairs or renews shares yet.** A share that is lost stays
-  lost, and with *n* − *t* + 1 lost the key is lost. Shares stolen at
-  different times add up. Refresh, resharing and backup come later.
+- **Nothing repairs or renews shares by itself.** A share that is lost
+  stays lost until the key is dealt again (section 8), and with
+  *n* − *t* + 1 lost the key is lost. Shares of one dealing stolen at
+  different times add up. Backup comes later.
 - **Forgetting is a request.** An honest party follows it. *t* dishonest
   parties could keep a removed key, as they could take any other.
 - **The combiner's record is not protected against being put back.** An
@@ -1171,8 +1176,8 @@ This section adds one message of its own, the `04` request; one status,
 `07`; and `06` as a possible answer to a `03` request. The `05` request is
 section 7's.
 What the combiner and the parties store is their own business and is not
-part of the protocol. This implementation's combiner keeps the encoded
-dealing (1.6) and nothing else.
+part of the protocol. This implementation's combiner keeps the record of
+8.8, which holds nothing secret.
 
 ## 7. Identity keys vouched for by evidence, version 1
 
@@ -1281,3 +1286,195 @@ for code that asks, and the accepted code asks only for its own key.
   evidence slowly, and some hosts limit how often.
 - **It has not been run on real hardware.** The tests exercise the
   messages with a process that has no evidence to give.
+
+## 8. Dealing a key again: refresh and reshare, version 1
+
+### 8.1 What it does
+
+A key held by a group (section 6) can be **dealt again**. The combiner puts
+the secret together as it does for any use, deals it afresh with new
+randomness, and, once every party has accepted the new dealing, has the old
+shares forgotten. The key does not change: it is the same secret, with the
+same public key and the same context.
+
+- A **refresh** deals to the same group. Afterwards every party holds a new
+  share and the old ones are gone. Shares of the old dealing and shares of
+  the new one do not add up, so someone who had stolen fewer than *t*
+  shares has to start again.
+- A **reshare** deals to a different group: other parties, another *t* or
+  *n*, or all of these. It is how a party is added, removed or replaced,
+  and how a key will move to a later version of the sharing scheme (1.11).
+
+Both are the same steps, and they send nothing new: only the requests of
+6.2. To a party they look like a key being used, a key being made and a key
+being removed.
+
+The secret is in one place while this happens, the combiner, exactly as it
+is each time the key is used (6.8). Moving shares to a new group without
+anyone ever holding the secret is a different protocol. It belongs with
+keys that are never put together at all (DESIGN.md, 6.3, *Threshold*), and
+is not this section.
+
+### 8.2 What the combiner keeps for a key
+
+- the id (5.2) of the group that holds the key;
+- the dealing in use;
+- the ids of its **retired** dealings: dealings of the same secret that
+  are not in use, and of which some party may still hold a share.
+
+A key that has just been made (6.3) has no retired dealings.
+
+### 8.3 Dealing again
+
+The **holding group** is the one the key's record names. The **receiving
+group** is the one the key is dealt to: the same group for a refresh,
+another for a reshare. The combiner must be able to reach the parties of
+both.
+
+**1.** The combiner collects *t* shares from the holding group and combines
+them, as in 6.4, with the holding group's *t* and *n*.
+
+**2.** It deals the secret (1.3) with the receiving group's *t* and *n* and
+the same context. This is a new dealing, D′, with a new polynomial, a new
+mask and new salts (1.7).
+
+**3.** It adds the id of D′ to the retired dealings and **writes the
+record**, before any share of D′ leaves.
+
+**4.** It gives each party of the receiving group its share of D′, as in
+6.3, step 3.
+
+**5.** If every party accepted (5.4), the combiner writes the record again,
+in one step: the group is the receiving group, the dealing in use is D′,
+and the retired dealings are what they were without D′ and with the
+dealing that was in use until now. A reader of the record sees the old one
+or the new one, never a mixture. From here on D′ is the key's dealing.
+
+**6.** If any party refused or could not be reached, the record stays as
+step 3 left it. The key is as it was.
+
+**7.** Either way the combiner erases the secret and the shares, and then
+clears up (8.4).
+
+### 8.4 Clearing up
+
+For each retired dealing, the combiner sends a `04` request (6.2) to every
+party of the groups it is working with: the holding group and the
+receiving group. When every one of them has answered `00`, the dealing is
+struck off the record. What is left stays on the record and is tried again
+the next time the key is dealt again.
+
+Dealing again has **succeeded** if it reached step 5, whatever was left to
+clear up. It is **complete** when the dealing that was replaced has been
+struck off.
+
+When a key is removed (6.5), the combiner also sends a `04` request for
+each of its retired dealings to every party.
+
+### 8.5 Rules for using it
+
+- **Everyone accepts, or nothing changes** (1.7). A refresh needs every
+  party of the group, as making a key does. A party that is gone for good
+  is replaced by a reshare to a group without it, which needs *t* of the
+  old parties and all of the new.
+- **Written down before it leaves.** The id of a new dealing is on the
+  record before any of its shares is sent (step 3), so a combiner that
+  stops half-way knows afterwards what there is to clear up.
+- **Retired only once replaced.** A dealing is asked to be forgotten only
+  after the record names another (step 5 before step 7). At every moment
+  the record names a dealing that all of its group accepted and that
+  nobody has been told to forget.
+- **One at a time.** One combiner deals a key again at a time. Two at once
+  can each leave shares behind that the other's record does not list. A
+  use of the key that runs during a refresh can find the shares it asked
+  for already gone, and fail. It can be tried again.
+- **The dealing in use is never retired.** A record that lists it among
+  the retired dealings is read as if it did not.
+- **Parties that stay need the new group first.** A party takes a share
+  only for its own copy of the group (5.3). Before a reshare, every party
+  of the receiving group is given that group, from somewhere it trusts
+  (5.5). The shares it already holds are not affected: a party holds a
+  share by its dealing, not by its group, and goes on releasing it.
+- **The combiner takes the receiving group from somewhere it trusts**,
+  as the parties do. Whoever chooses the group chooses who holds the key
+  next.
+- **Wipe a machine that leaves.** A party that is no longer in the group
+  is asked to forget (8.4) and is not relied on to answer. What it keeps
+  is one share of a dealing the others have forgotten.
+- **The record must be the latest.** A copy of the combiner's records
+  from before a refresh names a dealing whose shares are gone. Putting it
+  back loses the key. Copies are taken after a refresh, not before.
+- **How often** is for the group to decide: often enough that nobody is
+  expected to reach *t* parties' shares between one refresh and the next.
+
+### 8.6 Why it holds
+
+**The key is the same.** The new dealing is of the secret combined from
+shares that checked against the old one (1.5, 6.7).
+
+**The key is never without a full set of shares.** Before step 5 the
+record names the old dealing, and no party has been asked to forget a
+share of it. From step 5 it names the new one, which every party of the
+receiving group has accepted and stored (6.2). A combiner that stops at
+any point, and starts again from its record, finds a dealing it can use.
+
+**Shares of different dealings do not add up.** Each dealing has a
+polynomial and a mask of its own, chosen independently of every other. By
+1.8, what someone holding fewer than *t* shares of one dealing sees is
+distributed the same way whatever the secret is. That holds for each
+dealing separately and they share nothing but the secret, so it holds for
+fewer than *t* shares of each of any number of dealings together. To learn
+the secret takes *t* shares of one dealing.
+
+**So a refresh starts the count again.** Someone who has taken *k* < *t*
+shares of the old dealing needs *t* − *k* more of the same dealing. Once
+the parties have forgotten theirs, there are none to take.
+
+**So a party that is removed is out.** Fewer than *t* parties that leave
+hold fewer than *t* shares of the old dealing between them, and no share
+of the new one.
+
+**Nothing is left behind unlisted.** Every dealing of the secret whose
+shares left the combiner is on the record, in use or retired, from before
+the first share was sent (step 3). One is struck off only when every party
+asked has said it holds no share of it.
+
+### 8.7 What it does not give
+
+- **Nothing against an attacker who stays.** A refresh helps against
+  shares taken at different times by someone who lost their way in in
+  between. Someone still inside a party's machine gets its new share as
+  it got the old one.
+- **Nothing against the combiner**, which sees the secret here as in
+  every use (6.8), and nothing against *t* shares of one dealing taken
+  before it was replaced.
+- **Forgetting is a request** (6.8). An honest party follows it. Whether
+  its storage really gives up what was deleted is the machine's business.
+- **A party has no say in a move.** It cannot tell a release for a
+  reshare from a release for a use, so it cannot refuse to let the key go
+  to a group it does not know. Per-use approval comes with roles
+  (DESIGN.md, 2.1).
+- **The record is not protected against being put back** (6.8), and here
+  an old record is worse than none: see the rule above. State that cannot
+  be rolled back comes later (DESIGN.md, 7.4).
+- **A party that left may be missed.** If a reshare stops after step 5
+  and the combiner next works with the new group alone, the parties that
+  left are not asked again.
+- **Nothing shows others that a refresh happened**, or when. The
+  acceptances (5.4) would, and are not kept.
+- **No schedule.** A key is dealt again when the application asks.
+- **The parties' identity keys do not change.** Replacing one is a
+  reshare to a group with the new key.
+
+### 8.8 Encodings
+
+This section adds no messages. What the combiner stores is its own
+business (6.9); this implementation's record for a key is:
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| id of the group that holds the key | 64 |
+| length of the dealing in use, big-endian | 2 |
+| the dealing in use (1.6) | that many |
+| ids of the retired dealings | 64 each |

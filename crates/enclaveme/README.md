@@ -64,6 +64,11 @@ enclaveme::mpc::Member::open(&local, "group.toml")?.serve()?;
 let enclave = enclaveme::mpc::connect(&local, "group.toml")?;
 let key = enclave.signing_key("release")?;              // dealt to the members
 let signature = key.sign(b"message")?;                  // any 2 of them are asked
+
+// Now and then: new shares of the same keys, and the old ones forgotten.
+enclaveme::mpc::refresh(&local, "group.toml")?;
+// A member added, removed or replaced: the same keys, held by the new group.
+enclaveme::mpc::reshare(&local, "old-group.toml", "group.toml")?;
 ```
 
 What to know:
@@ -76,8 +81,13 @@ What to know:
   change a member's copy decides who gets its shares.
 - **A member needs an enclave that keeps keys across restarts**, such as a
   TPM. A confidential VM does not yet, and is refused as a member.
-- **Nothing repairs shares yet.** Making a key needs every member, using one
-  needs the threshold, and a member that loses its storage has lost its shares.
+- **Making a key needs every member; using one needs the threshold.** So does
+  a refresh need every member. It gives each a new share of the same keys, and
+  shares stolen before it are of no use with shares stolen after it. A member
+  that is lost for good is replaced with a reshare, which needs the threshold
+  of the old members and every one of the new.
+- **Copy the combiner's records after a refresh, not before.** A copy from
+  before names shares the members have forgotten.
 - A setting the file does not know is an error.
 - Tested with processes that have no hardware evidence only. The feature's TLS
   library needs a C compiler to build.
