@@ -1,4 +1,4 @@
-use enclaveme_core::seeded::{SeedSource, SeededKeys};
+use enclaveme_core::seeded::{SeedSource, SeededKeys, Use};
 use enclaveme_core::soft::Seed;
 use enclaveme_core::{Protection, Provider, Result};
 use zeroize::Zeroizing;
@@ -28,7 +28,7 @@ impl SeedSource for SoftwareSeeds {
         crate::tee::new_seed()
     }
 
-    fn recover(&self, _context: &[u8], stored: &[u8]) -> Result<Seed> {
+    fn recover(&self, _context: &[u8], stored: &[u8], _wanted: Use<'_>) -> Result<Seed> {
         crate::tee::stored_seed(stored)
     }
 }

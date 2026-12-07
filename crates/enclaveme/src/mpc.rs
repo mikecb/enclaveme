@@ -23,6 +23,7 @@
 //! [[member]]
 //! address = "10.0.0.3:7000"
 //! key = "…"
+//! # role = "recovery"          # optional: its share is only for dealing keys again
 //!
 //! # What the machine that uses the keys must be.
 //! [combiner]
@@ -83,7 +84,44 @@
 //! stolen after it.
 //!
 //! [`reshare`] moves the keys to the group in another file: with a
-//! member added, removed or replaced, or another threshold.
+//! member added, removed or replaced, or another threshold. A member
+//! gives its share for that only to a group it knows: the one in the file
+//! it was started with, or one it was told of with
+//! [`Member::moving_to`].
+//!
+//! # Approving each use
+//!
+//! Every time the combiner asks a member for a share it says what for:
+//! signing, decapsulating, sealing, unsealing or dealing the key again,
+//! and the digest of the message, ciphertext or blob. A member's own
+//! check sees that, with whatever note the application on the combiner
+//! sent along ([`connect_with`]):
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! use enclaveme::mpc::{self, Operation};
+//!
+//! let local = enclaveme::detect()?;
+//! # let approved_by_two_people = |_: &[u8], _: &[u8; 64]| true;
+//! let member = mpc::Member::open(&local, "group.toml")?.approve(move |asking| {
+//!     let Some(purpose) = asking.purpose() else {
+//!         return false;
+//!     };
+//!     match purpose.operation() {
+//!         // The note carries signatures over the digest of the message.
+//!         Operation::Sign => approved_by_two_people(purpose.note(), purpose.subject()),
+//!         Operation::DealAgain => true,
+//!         _ => false,
+//!     }
+//! });
+//! member.serve()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! What the member is told is what the combiner says it will do. That is
+//! the truth if the combiner's code tells it, which is why the file names
+//! that code. Once the combiner has `threshold` shares it has the key.
 //!
 //! # The file
 //!
@@ -91,6 +129,12 @@
 //! - `[[member]]`, once for each member, in an order every copy of the
 //!   file keeps: the `address` the combiner reaches it at, as `host:port`,
 //!   and its identity `key`.
+//!   - `role`: if `"recovery"`, the member gives its share only for keys
+//!     to be refreshed or moved to another group, never for them to be
+//!     used. It is a share kept for when another member is lost. Such
+//!     members do not count towards the `threshold` a use needs, so there
+//!     must be at least `threshold` others. `"full"`, the default, is a
+//!     member that gives its share for anything.
 //! - `[combiner]`: what a member requires of whoever asks for its shares.
 //!   - `level`: how well protected it must be. `"hardware"` is a
 //!     confidential VM (SEV-SNP, TDX), `"operator"` also accepts a Nitro
@@ -122,6 +166,9 @@
 //!   time it is used.
 //! - A refresh needs every member; a reshare needs `threshold` of the old
 //!   members and every one of the new.
+//! - A role is each member's own rule, read from its own copy of the
+//!   file. Nothing stops a member that does not keep to it, and any
+//!   `threshold` shares give the key.
 //! - Copy the combiner's records after a refresh or a reshare, not
 //!   before. A copy from before names shares the members have forgotten,
 //!   and putting it back loses the keys.
@@ -138,11 +185,13 @@ use enclaveme_mpc::channel::{IDENTITY_KEY_LEN, Identity};
 use enclaveme_mpc::combiner::{Combiner, VirtualEnclave};
 use enclaveme_mpc::group::Group;
 use enclaveme_mpc::member;
+use enclaveme_mpc::purpose::Role;
 use enclaveme_verify::Policy;
 use toml::{Table, Value};
 use zeroize::Zeroizing;
 
 pub use enclaveme_mpc::channel::Caller;
+pub use enclaveme_mpc::purpose::{Operation, Purpose};
 pub use enclaveme_mpc::release::Asking;
 pub use enclaveme_verify::Verified;
 
@@ -188,6 +237,41 @@ fn own_identity(local: &Enclave) -> Result<Identity> {
 /// process has no evidence for.
 pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
     let keys = VirtualEnclave::new(combiner(local, group.as_ref())?, records(local)?);
+    Ok(Enclave::from_parts(Arc::new(keys), None))
+}
+
+/// [`connect`], with a note from the application on every request for a
+/// share: whatever the members' own checks ([`Member::approve`]) want to
+/// see before they agree to a use. A ticket, a warrant, signatures of the
+/// people who approved, the message itself.
+///
+/// `note` is called once for each use of a key, with what the members
+/// will be told about it: the [operation](Purpose::operation) and the
+/// [digest](Purpose::subject) of what it is done on. What it returns is
+/// sent to every member asked. It is not secret from them, and is at
+/// most 16,384 bytes; a longer one fails the use.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// # let ticket_for = |_: &[u8; 64]| Vec::new();
+/// let local = enclaveme::detect()?;
+/// let enclave = enclaveme::mpc::connect_with(&local, "group.toml", move |purpose| {
+///     ticket_for(purpose.subject())
+/// })?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// As [`connect`].
+pub fn connect_with(
+    local: &Enclave,
+    group: impl AsRef<Path>,
+    note: impl Fn(&Purpose<'_>) -> Vec<u8> + Send + Sync + 'static,
+) -> Result<Enclave> {
+    let combiner = combiner(local, group.as_ref())?.noting(note);
+    let keys = VirtualEnclave::new(combiner, records(local)?);
     Ok(Enclave::from_parts(Arc::new(keys), None))
 }
 
@@ -276,7 +360,8 @@ fn combiner(local: &Enclave, group: &Path) -> Result<Combiner> {
         keys.clone(),
         tee.cloned(),
         &file.addresses,
-    )
+    )?
+    .roles(&file.roles)
 }
 
 /// One of the machines that hold the shares of a group's keys.
@@ -315,9 +400,28 @@ impl Member {
             Some(key) => member::Member::new(file.group, identity, key, file.policy, keys, store),
             None => member::Member::attested(file.group, identity, file.policy, keys, store),
         }?;
-        let address = &file.addresses[usize::from(inner.number()) - 1];
+        let number = usize::from(inner.number());
+        let inner = inner.role(file.roles[number - 1]);
+        let address = &file.addresses[number - 1];
         let port = port(address).ok_or(Error::InvalidInput("a member's address needs a port"))?;
         Ok(Member { inner, port })
+    }
+
+    /// Lets this member's keys be moved to the group in the file at
+    /// `group` ([`reshare`]), though this machine is not in it.
+    ///
+    /// A member gives its share for a move only to a group it knows. One
+    /// that stays is started with the new file and needs nothing more.
+    /// This is for a member that is left out of the new group while its
+    /// share is still needed to make the move.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read.
+    pub fn moving_to(mut self, group: impl AsRef<Path>) -> Result<Self> {
+        let file = GroupFile::read(group.as_ref())?;
+        self.inner = self.inner.moving_to(&file.group);
+        Ok(self)
     }
 
     /// Adds a check of the application's own on whoever is asking. It
@@ -332,7 +436,13 @@ impl Member {
         self
     }
 
-    /// Adds a check of the application's own on each release of a share.
+    /// Adds a check of the application's own on each release of a share:
+    /// on each use of a key. It runs after everything the file asks for
+    /// has passed.
+    ///
+    /// [`Asking::purpose`] says what the share is wanted for: the
+    /// operation, the digest of what it is done on, and the note the
+    /// application on the combiner sent ([`connect_with`]).
     /// [`Asking::dealing`] says which key is asked for, by its context.
     pub fn approve(mut self, check: impl Fn(&Asking<'_>) -> bool + Send + Sync + 'static) -> Self {
         self.inner = self.inner.approve(check);
@@ -377,6 +487,8 @@ struct GroupFile {
     policy: Policy,
     /// The combiner's identity key, if the file gives one.
     combiner: Option<Vec<u8>>,
+    /// What each member gives its share for, in the group's order.
+    roles: Vec<Role>,
 }
 
 /// Something wrong with a group file, said so that it can be put right.
@@ -415,21 +527,36 @@ impl GroupFile {
         let Some(Value::Array(members)) = file.get("member") else {
             return Err("list each member under its own [[member]]".into());
         };
-        let (mut keys, mut addresses) = (Vec::new(), Vec::new());
+        let (mut keys, mut addresses, mut roles) = (Vec::new(), Vec::new(), Vec::new());
         for (index, member) in members.iter().enumerate() {
             let place = format!("member {}", index + 1);
             let Value::Table(member) = member else {
                 return Err(format!("{place} must be a [[member]] table"));
             };
-            known(member, &place, &["address", "key"])?;
+            known(member, &place, &["address", "key", "role"])?;
             let address = string(member, &place, "address")?;
             if port(address).is_none() {
                 return Err(format!("{place}: `address` must be host:port"));
             }
             addresses.push(address.to_owned());
             keys.push(identity_key(string(member, &place, "key")?, &place)?);
+            roles.push(match member.contains_key("role") {
+                false => Role::Full,
+                true => match string(member, &place, "role")? {
+                    "full" => Role::Full,
+                    "recovery" => Role::Recovery,
+                    _ => return Err(format!("{place}: `role` is \"full\" or \"recovery\"")),
+                },
+            });
         }
         let group = Group::new(threshold, &keys).map_err(|error| error.to_string())?;
+        let full = roles.iter().filter(|role| **role == Role::Full).count();
+        if full < usize::from(threshold) {
+            return Err(format!(
+                "`threshold` is {threshold} and only {full} members are not for recovery: \
+                 no key could be used"
+            ));
+        }
 
         const PLACE: &str = "[combiner]";
         let Some(Value::Table(combiner)) = file.get("combiner") else {
@@ -490,6 +617,7 @@ impl GroupFile {
             addresses,
             policy,
             combiner: key,
+            roles,
         })
     }
 }
@@ -607,15 +735,46 @@ mod tests {
 
     /// A file for three members and the combiner section given.
     fn file(combiner: &str) -> String {
-        let members: String = (1..=3)
-            .map(|n| {
+        file_with(["", "", ""], combiner)
+    }
+
+    /// A file for three members, each with these further settings.
+    fn file_with(settings: [&str; 3], combiner: &str) -> String {
+        let members: String = (1u8..=3)
+            .zip(settings)
+            .map(|(n, settings)| {
                 format!(
-                    "[[member]]\naddress = \"10.0.0.{n}:7000\"\nkey = \"{}\"\n",
+                    "[[member]]\naddress = \"10.0.0.{n}:7000\"\nkey = \"{}\"\n{settings}\n",
                     key(n)
                 )
             })
             .collect();
         format!("threshold = 2\n{members}[combiner]\n{combiner}")
+    }
+
+    #[test]
+    fn a_file_gives_each_member_its_role() {
+        let combiner = format!("level = \"none\"\nkey = \"{}\"\n", key(9));
+        let roles = |settings| GroupFile::parse(&file_with(settings, &combiner)).map(|f| f.roles);
+        assert_eq!(roles(["", "", ""]).unwrap(), [Role::Full; 3]);
+        assert_eq!(
+            roles(["", "role = \"full\"", "role = \"recovery\""]).unwrap(),
+            [Role::Full, Role::Full, Role::Recovery]
+        );
+        // A role the file does not know is a mistake, not a full member.
+        assert!(
+            roles(["role = \"spare\"", "", ""])
+                .unwrap_err()
+                .contains("`role`")
+        );
+        assert!(roles(["role = 1", "", ""]).unwrap_err().contains("role"));
+        // Two are needed to use a key, so two must be there for that.
+        let recovery = "role = \"recovery\"";
+        assert!(
+            roles(["", recovery, recovery])
+                .unwrap_err()
+                .contains("no key could be used")
+        );
     }
 
     fn problem(text: &str) -> String {

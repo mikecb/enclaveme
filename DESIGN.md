@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 32** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 33** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -77,14 +77,14 @@ approves the request.** What each needs from the library:
 
 | Use case | Needs | Where in this design |
 |---|---|---|
-| 1. Policy-gated decryption | Shares released to an attested enclave; policy checks signed tokens and warrants | 7.2 SharedAtRest with attested combiner; 7.3 secret release; **policy hook: gap** |
+| 1. Policy-gated decryption | Shares released to an attested enclave; policy checks signed tokens and warrants | 7.2 SharedAtRest with attested combiner; 7.3 secret release; 7.11 approving each use |
 | 2. KYC-backed identity | Enclave-held keys; blind signatures, OPRF, unlinkable presentations, revocation | Keys: 5.2. **The identity protocols: gap** |
-| 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare. **Chain signature schemes, share roles, rollback-proof state: gaps** |
+| 3. Wallet with assisted recovery | Threshold signing a blockchain accepts; a share that can only take part in resharing; time delays | 7.4 reshare; 7.11 the recovery role. **Chain signature schemes, rollback-proof state: gaps** |
 | 4. Blind backup | Unwrapping only inside an attested enclave; attempt counters that cannot be rolled back; moving shares to new hardware | 5.9, 7.3 secret release, 7.4 refresh and reshare. **Rollback-proof state: gap** |
 | 5. Confidential AI inference | Key release to an attested CPU and GPU; encrypting to an attested enclave's key | 4.2, 7.3 secret release. **Encrypt-to-enclave: planned late (attested channels)** |
 | 6. Data clean rooms | Shares released only to an enclave running the agreed query; a privacy budget that cannot be rolled back | 7.3 secret release. **Rollback-proof state: gap** |
-| 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.4 backup. **Chain signature schemes, policy hook, agreed state across parties: gaps** |
-| 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest. **Policy hook: gap** |
+| 7. Institutional custody | Threshold signing across different enclaves behind an attested policy engine; export and recovery | 7.3, 7.4 backup, 7.11 approving each use. **Chain signature schemes, agreed state across parties: gaps** |
+| 8. Agent credential vault | A proxy enclave that holds a share of each credential and checks every request | 5.8 key agent, 7.2 SharedAtRest, 7.11 approving each use |
 | 9. Heterogeneous-TEE KMS | Threshold root keys across TDX, SEV-SNP and Nitro; refresh; verifying every vendor's evidence | 7.3 *t*-of-*n* across TEEs, 7.4 refresh, `enclaveme-verify` |
 
 What follows from this (decisions):
@@ -110,12 +110,13 @@ What follows from this (decisions):
   the session transcript, so what a party approved is what the session
   does; the application decides. Decision: a hook on `Party` (7.4).
   `enclaveme-mpc` evaluates no policy of its own and does not become a
-  policy engine.
+  policy engine. Built as `Member::approve`, which is shown the purpose
+  of each use (7.11).
 - **Share roles.** "This share may reshare but never sign" (use case 3)
   cannot be a property of the share itself: any *t* shares can do anything.
-  It is enforced by the *other* parties' policy refusing to take part,
-  inside enclaves whose code is attested. Decision: a role per party in the
-  group configuration, enforced through the policy hook.
+  It is a property of the party that holds the share: that party gives it
+  for nothing else. Decision: a role per party, which the party keeps to
+  itself, ahead of the policy hook (7.11).
 - **State that cannot be rolled back.** Attempt counters, spend totals,
   privacy budgets and time delays are worthless if the host can restore an
   old disk image. SNP, TDX and Nitro offer no monotonic counter. Decision:
@@ -1228,6 +1229,7 @@ threshold = 2
 [[member]]                    # once for each member, in a fixed order
 address = "10.0.0.1:7000"
 key = "…"                     # its identity key
+# role = "recovery"           # optional: its share is only for dealing keys again
 
 [combiner]                    # what the machine that uses the keys must be
 level = "hardware"            # "hardware", "operator" or "none"
@@ -1267,14 +1269,23 @@ itself by its identity key, and the combiner is whoever meets the
   key from the group in one file to the group in another (7.11). The
   members in the new file are started with it first, those that stay
   included, because a member takes shares only for the group it was
-  started with. Both can be run again after a failure and carry on.
+  started with. A member that leaves is told of the new group
+  (`Member::moving_to`), because a member gives its share for a move only
+  to a group it knows (7.11). Both can be run again after a failure and
+  carry on.
+- **A member's role is in the file and is not part of the group.**
+  `role = "recovery"` makes a member whose share is only for dealing keys
+  again. Each member reads its own role and keeps to it; the combiner
+  reads all of them and does not ask a member for what it would refuse.
+  The group's id does not cover roles (7.11), so a file must leave at
+  least *t* full members or it is refused.
 - **Hexadecimal identity keys are long**: 5,184 characters each. A
   shorter form would be a digest of the key, with the keys themselves
   fetched from the machines; that needs the group and the channel to
   work from digests, and is left until the file is found too unwieldy.
 
-Not in the file yet: roles, and reference values for the members
-themselves, which do not show evidence yet (7.11).
+Not in the file yet: reference values for the members themselves, which
+do not show evidence yet (7.11).
 
 - **`VirtualEnclave`** implements `KeyEnclave`. `capabilities()` reports the
   threshold, the party count and which modes are available.
@@ -1320,7 +1331,8 @@ answers its combiner (7.11). The virtual enclave is
 `enclaveme_mpc::combiner::VirtualEnclave`, a `KeyEnclave`; the
 `enclaveme::mpc` front above puts both together from the file, behind
 the facade's `mpc` cargo feature, with `refresh` and `reshare` for the
-lifecycle below. There is no `Transport` trait: with two sides to every
+lifecycle below. The policy hook is `Member::approve`, and what it is
+shown of each use is in 7.11. There is no `Transport` trait: with two sides to every
 exchange, the channel of 7.5 over any byte stream is enough, and the
 combiner is given a function that opens a connection to a member.
 `capabilities()` does not report the threshold or the party count.
@@ -1588,6 +1600,7 @@ change. The enclave opens the channel without an identity.
 Decision: **roles (2.1) move to milestone 4.** With release as the only
 operation there is nothing for a role to tell apart, and the application's
 check already sees every request. Resharing gives the second operation.
+They are built in 7.11.
 
 ### 7.10 Groups and delivering shares
 
@@ -1718,13 +1731,63 @@ what to clear up, and a member that could not be told to forget is asked
 again at the next refresh. For this the key store gained `replace`, which
 swaps a record whole, and a seed source gained `renew`.
 
+Decision: **every request for a share says what it is for.** The payload
+of a release request (7.9), which the combiner's evidence already covers,
+is a *purpose*: the operation (sign, decapsulate, seal, unseal, or deal
+the key again), a subject, and a note (specification, section 9). The
+subject is the SHA-512 digest of the message, ciphertext or blob, or the
+id of the group a key is being dealt to. A member refuses a request whose
+payload is not a purpose, and its check (`Member::approve`) is shown the
+purpose with the caller and the key.
+
+- **The digest, not the message.** A member is not sent what is signed or
+  decrypted, which may be large or private. An application whose members
+  must see more puts it in the note.
+- **The note is the application's.** It is up to 16 KiB the library does
+  not read: a ticket, a warrant, signatures of the people who approved.
+  The application on the combiner supplies it through a function it gives
+  when it connects (`connect_with`), which is shown the purpose and
+  returns the note. `KeyEnclave` is unchanged: a signature is still
+  `key.sign(message)`.
+- **A purpose is the combiner's word.** With *t* shares the combiner has
+  the key and could do something else with it. What makes the purpose
+  true is the combiner's code, which the members know by its
+  measurements; so per-use approval is worth what the combiner's evidence
+  is worth, and nothing at level `"none"` beyond the operator's word.
+- **`SeedSource::recover` is told the use**, so that a source that asks
+  someone else for the secret can say why. The local sources ignore it.
+
+Decision: **a role is the member's own setting.** A *full* member gives
+its share for any purpose; a *recovery* member only for dealing the key
+again. The member enforces it before the application's check, with a
+status of its own (`08`: not for this purpose). The role is not part of
+the group's id: it binds nobody but the member, who would have to be
+trusted to keep it either way, and a role can then change without the
+keys being dealt again. The combiner may be told the roles so as not to
+ask in vain. A recovery share is the one to keep offline or with someone
+else: it brings a key back when a full member is lost, and cannot help to
+use it. More roles are left until something needs them.
+
+Decision: **a key moves only to a group its members know.** For "deal
+again" the subject is the receiving group's id, and a member gives its
+share only if that is its own group or one it was told of. A combiner
+alone can therefore refresh a key but not move it to members of its own
+choosing: *t* of the holders must have been told of the new group, each
+by its own operator. Members that stay are started with the new file and
+know both; a member that leaves is told with `moving_to`.
+
 What this step leaves open, each written into the specification's "what it
 does not give":
 
-- **A member approves a key, not each use.** The request carries no
-  description of the operation, because `KeyEnclave::sign` has nowhere to
-  take one from. A member's check can tell keys apart by the dealing's
-  context. Per-use approval belongs with roles.
+- **One approval opens the whole key for a moment.** A member that
+  approves one signature gives the combiner its share of the signing key.
+  Only Threshold keys (6.3), which are never put together, change that.
+- **Each member decides alone.** It does not learn who else was asked,
+  and nothing counts uses, limits their rate or delays them. Those need
+  the rollback-proof state of 7.4.
+- **A member does not check an approval itself.** It hands the note to
+  the application's check. A ready-made check for signatures by named
+  approvers over the purpose would fit here, and is not written.
 - **Members do not vouch.** A member is known by its identity key, listed
   in the group. Members that run in TEEs cannot yet show the combiner
   their evidence.
@@ -1732,8 +1795,6 @@ does not give":
   give, so they exercise the messages with a policy that asks for none.
 - **No backup yet.** A lost share is replaced by the next refresh, which
   needs every member; with *n* − *t* + 1 lost, the key is lost.
-- **A member has no say in a move.** It cannot tell a release for a
-  reshare from a release for a use. That too belongs with roles.
 - **An old copy of the combiner's records loses the keys.** After a
   refresh, a copy from before it names shares the members have forgotten.
   State that cannot be put back (7.4) is what will catch this.
@@ -2027,8 +2088,12 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    Refresh and reshare (7.11): the combiner deals a key again, to the
    same group or to another, and the old shares are forgotten. Old shares
    and new do not add up, and a member can be added, removed or replaced.
-   *Next:* party roles with per-use approval.
-   *Then:* backup, and rollback-proof state kept by a quorum (7.4).
+   Purposes and roles (7.11): every request for a share says what it is
+   for, a member's check approves each use, a recovery member's share is
+   only for dealing keys again, and a key moves only to a group its
+   members know.
+   *Next:* backup.
+   *Then:* rollback-proof state kept by a quorum (7.4).
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2106,7 +2171,7 @@ PQ Threshold mode.
 | 41 | TPM keys | Every secret, the sealing key included, is an HMAC under one TPM-held primary key; nothing secret is stored and no sealed objects are used (8.1) |
 | 42 | Compute level axes | Confidentiality and integrity are separate axes sharing one ladder (5.9) |
 | 43 | Use cases | The nine in USE_CASES.md are the target; attested secret release is built right after the minimal verifier (2.1) |
-| 44 | Party policy | Parties run an application check before taking part, through a hook on `Party`, with the request bound into the session transcript; roles such as "reshare only" are enforced by the other parties' policy. `enclaveme-mpc` is not a policy engine (2.1, 7.4) |
+| 44 | Party policy | Parties run an application check before taking part, through a hook on `Party`, with the request bound into the session transcript; for roles see 69. `enclaveme-mpc` is not a policy engine (2.1, 7.4) |
 | 45 | Rollback-proof state | A separate minimal primitive, not part of `KeyEnclave`: a versioned counter and state digest signed by a quorum of parties. TPM counters are not relied on (wear and throttling) (2.1, 7.4) |
 | 46 | Blockchain signatures | None for now; added when chains move to post-quantum signatures |
 | 47 | Encrypting to an attested enclave | Ships with the minimal verifier |
@@ -2130,6 +2195,9 @@ PQ Threshold mode.
 | 65 | What a policy can require beyond the code | The machine, as an exact match. Firmware version, later measurements, launcher and configuration stay reported and unjudged until each can be required properly (5.6) |
 | 66 | Refresh and reshare | The combiner collects *t* shares, deals the same secret again and has the old shares forgotten: to the same group for a refresh, to another for a reshare. No new messages. Everyone accepts or nothing changes. A refresh in which nobody holds the secret is left for Threshold keys (7.11) |
 | 67 | The combiner's record of a key | The group that holds it, the dealing in use, and the dealings that may still have shares out. A dealing is written down before any share of it leaves, and the old one is forgotten only after the record names the new. `KeyStore::replace` and `SeedSource::renew` were added for it (7.11) |
+| 68 | The purpose of each use | Every request for a share carries the operation, the SHA-512 digest of what it is applied to (or the receiving group's id), and a note from the application. A member refuses a request without one and shows it to the application's check. It is the combiner's word, made true by the combiner's attested code. `SeedSource::recover` is told the use (7.11) |
+| 69 | Roles | *Full* gives a share for anything, *recovery* only for dealing the key again. A role is the member's own setting, enforced by the member and not part of the group's id; `group.toml` carries it so every machine reads the same (7.4, 7.11) |
+| 70 | Where a key may move | A member gives its share for a reshare only to its own group or one it was told of, so a combiner cannot move a key to members of its choosing (7.11) |
 
 ## 15. Open questions
 

@@ -1,5 +1,5 @@
 //! Keys held by a group, behind the ordinary key API: `SPEC.md`,
-//! section 6.
+//! sections 6, 8 and 9.
 //!
 //! A [`VirtualEnclave`] is a [`KeyEnclave`] whose keys no one machine holds.
 //! Each key's secret is split across the [`Member`]s of a [`Group`]. The
@@ -50,6 +50,9 @@
 //!   needs every member. Afterwards a copy of the store from before it is
 //!   as good as lost: it names shares that are gone.
 //! - One process deals a key again at a time.
+//! - Each request for a share tells the member what the share is for
+//!   (section 9). [`Combiner::noting`] adds what the application has to
+//!   show for it, such as who approved.
 //!
 //! [`Member`]: crate::member::Member
 //! [`Protection::SharedAtRest`]: enclaveme_core::Protection::SharedAtRest
@@ -60,7 +63,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use enclaveme_core::seeded::{SeedSource, SeededKeys};
+use enclaveme_core::seeded::{SeedSource, SeededKeys, Use};
 use enclaveme_core::soft::{self, Seed};
 use enclaveme_core::{
     Algorithm, Attestation, ComputeEnclave, Error, KemAlgorithm, KeyEnclave, KeyName, KeyPolicy,
@@ -71,6 +74,7 @@ use zeroize::Zeroizing;
 use crate::channel::{Channel, Identity};
 use crate::group::Group;
 use crate::member::{KIND_FORGET, KIND_TAKE, KIND_VOUCH};
+use crate::purpose::{Purpose, Role};
 use crate::release;
 use crate::sharing::{Dealing, ID_LEN, Share, deal};
 use crate::vouch;
@@ -85,6 +89,7 @@ pub trait Stream: Read + Write + Send {}
 impl<S: Read + Write + Send> Stream for S {}
 
 type Dial = dyn Fn(u8) -> io::Result<Box<dyn Stream>> + Send + Sync;
+type Note = dyn Fn(&Purpose<'_>) -> Vec<u8> + Send + Sync;
 
 /// This machine's key that members encrypt shares to.
 const RELEASE_KEY: &str = "release";
@@ -101,6 +106,9 @@ const RECORD_VERSION: u8 = 1;
 struct Holders {
     group: Group,
     id: [u8; ID_LEN],
+    /// What each member gives its share for, where that is known: one for
+    /// each member, or none.
+    roles: Vec<Role>,
     dial: Box<Dial>,
 }
 
@@ -168,6 +176,8 @@ pub struct Combiner {
     now: Holders,
     /// A group whose keys are being moved to this one.
     former: Option<Holders>,
+    /// What the application adds to each request for a share.
+    note: Option<Box<Note>>,
     identity: Identity,
     keys: Arc<dyn KeyEnclave>,
     tee: Option<Arc<dyn ComputeEnclave>>,
@@ -196,9 +206,11 @@ impl Combiner {
             now: Holders {
                 id: group.id(),
                 group,
+                roles: Vec::new(),
                 dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
             },
             former: None,
+            note: None,
             identity,
             keys,
             vouches: tee.is_some(),
@@ -244,6 +256,52 @@ impl Combiner {
     #[must_use]
     pub fn moving_from(mut self, former: Combiner) -> Self {
         self.former = Some(former.now);
+        self
+    }
+
+    /// Tells the combiner each member's [`Role`], in the group's order, so
+    /// that it does not ask a member for what its role rules out. Without
+    /// this it asks, and is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] unless there is one role for each member
+    /// and at least the threshold of them are [`Role::Full`]: with fewer,
+    /// no key could be used.
+    pub fn roles(mut self, roles: &[Role]) -> Result<Self> {
+        let group = &self.now.group;
+        if roles.len() != usize::from(group.parties()) {
+            return Err(Error::InvalidInput(
+                "there must be one role for each member of the group",
+            ));
+        }
+        let full = roles.iter().filter(|role| **role == Role::Full).count();
+        if full < usize::from(group.threshold()) {
+            return Err(Error::InvalidInput(
+                "fewer members have the full role than the threshold needs",
+            ));
+        }
+        self.now.roles = roles.to_vec();
+        Ok(self)
+    }
+
+    /// Has the application add a note to each request for a share
+    /// (`SPEC.md`, 9.2): whatever the members' own checks
+    /// ([`Member::approve`](crate::member::Member::approve)) want to see
+    /// before they agree to this use. A ticket, a warrant, signatures of
+    /// the people who approved, the message itself.
+    ///
+    /// `note` is called once for each operation, with the purpose the
+    /// members will be shown: the operation and the digest of what it is
+    /// done on. What it returns goes to every member asked, and can be
+    /// read by each of them. At most
+    /// [`MAX_NOTE_LEN`](crate::purpose::MAX_NOTE_LEN) bytes.
+    #[must_use]
+    pub fn noting(
+        mut self,
+        note: impl Fn(&Purpose<'_>) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        self.note = Some(Box::new(note));
         self
     }
 
@@ -325,14 +383,20 @@ impl Combiner {
         }
     }
 
-    /// Asks one member for its share (6.4, step 2).
-    fn ask(&self, holders: &Holders, member: u8, dealing: &Dealing) -> Result<Share> {
+    /// Asks one member for its share (6.4, step 2), saying what for.
+    fn ask(
+        &self,
+        holders: &Holders,
+        member: u8,
+        dealing: &Dealing,
+        purpose: &[u8],
+    ) -> Result<Share> {
         let (name, algorithm, public_key) = self.release_key()?;
         let mut channel = self.channel(holders, member)?;
         let share = release::ask(
             &mut channel,
             dealing,
-            &[],
+            purpose,
             |binding| {
                 let mut attestation = Attestation::of_kem_key(algorithm, &public_key, binding);
                 if let Some(tee) = &self.tee {
@@ -351,15 +415,25 @@ impl Combiner {
     }
 
     /// Collects enough shares to put a secret back together (6.4, steps 2
-    /// and 3).
-    fn collect(&self, holders: &Holders, dealing: &Dealing) -> Result<Seed> {
+    /// and 3), telling each member asked what it is wanted for (9.3).
+    fn collect(&self, holders: &Holders, dealing: &Dealing, purpose: Purpose<'_>) -> Result<Seed> {
+        let note = self.note.as_ref().map(|note| note(&purpose));
+        let operation = purpose.operation();
+        let purpose = purpose
+            .with_note(note.as_deref().unwrap_or_default())
+            .to_bytes()?;
         let need = holders.group.threshold();
         let mut shares = Vec::with_capacity(usize::from(need));
         for member in 1..=holders.group.parties() {
             if shares.len() == usize::from(need) {
                 break;
             }
-            if let Ok(share) = self.ask(holders, member, dealing) {
+            // A member whose role rules this out would only refuse.
+            let role = holders.roles.get(usize::from(member) - 1);
+            if role.is_some_and(|role| !role.allows(operation)) {
+                continue;
+            }
+            if let Ok(share) = self.ask(holders, member, dealing, &purpose) {
                 shares.push(share);
             }
         }
@@ -463,9 +537,9 @@ impl SeedSource for Combiner {
     ///
     /// Fails with [`Error::QuorumUnavailable`] if too few members give
     /// theirs.
-    fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed> {
+    fn recover(&self, context: &[u8], stored: &[u8], wanted: Use<'_>) -> Result<Seed> {
         let (record, holders) = self.held(context, stored)?;
-        self.collect(holders, &record.dealing)
+        self.collect(holders, &record.dealing, Purpose::of(wanted)?)
     }
 
     /// Has the members forget their shares (6.5).
@@ -500,7 +574,8 @@ impl SeedSource for Combiner {
         save: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let (mut record, holders) = self.held(context, stored)?;
-        let seed = self.collect(holders, &record.dealing)?;
+        let purpose = Purpose::dealing_to(&self.now.id);
+        let seed = self.collect(holders, &record.dealing, purpose)?;
         let group = &self.now.group;
         let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
         drop(seed);
@@ -564,6 +639,7 @@ mod tests {
     use super::*;
     use crate::member::Member;
     use crate::member::testing::{Machine, MemoryStore, machine};
+    use crate::purpose::Operation;
 
     /// Three members listening on this machine, any two of which are
     /// enough, and a combiner that reaches them.
@@ -674,6 +750,16 @@ mod tests {
     /// Starts this machine as a member of the group, and says where it
     /// listens.
     fn serve(group: &Group, machine: &Machine, combiner: &[u8]) -> (Arc<Member>, SocketAddr) {
+        serve_with(group, machine, combiner, |member| member)
+    }
+
+    /// [`serve`], with the member set up further before it starts.
+    fn serve_with(
+        group: &Group,
+        machine: &Machine,
+        combiner: &[u8],
+        configure: impl FnOnce(Member) -> Member,
+    ) -> (Arc<Member>, SocketAddr) {
         let member = Member::new(
             group.clone(),
             machine.identity.clone(),
@@ -682,7 +768,7 @@ mod tests {
             machine.keys.clone(),
             machine.store.clone(),
         );
-        let member = Arc::new(member.unwrap());
+        let member = Arc::new(configure(member.unwrap()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let serving = member.clone();
@@ -700,15 +786,28 @@ mod tests {
     impl Started {
         /// A combiner on `machine` that reaches these members.
         fn combiner(&self, machine: &Machine) -> Combiner {
-            let addresses = self.addresses.clone();
-            Combiner::new(
-                self.group.clone(),
-                machine.identity.clone(),
-                machine.keys.clone(),
-                None,
-                move |member| TcpStream::connect(addresses[usize::from(member) - 1]),
-            )
+            combiner_at(&self.group, machine, self.addresses.clone())
         }
+    }
+
+    /// A combiner on `machine` for `group`, which reaches the members at
+    /// these addresses.
+    fn combiner_at(group: &Group, machine: &Machine, addresses: Vec<SocketAddr>) -> Combiner {
+        Combiner::new(
+            group.clone(),
+            machine.identity.clone(),
+            machine.keys.clone(),
+            None,
+            move |member| TcpStream::connect(addresses[usize::from(member) - 1]),
+        )
+    }
+
+    /// An address where nobody listens: a machine that is gone.
+    fn nowhere() -> SocketAddr {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
     }
 
     /// Which of these members hold a share of the dealing, by number.
@@ -1365,7 +1464,7 @@ mod tests {
         };
         assert_eq!(holding(&setup.members, &begun), [1, 2, 3]);
         let again = setup.combiner_as(&setup.combiner);
-        assert_eq!(again.recover(b"context", &kept).unwrap(), seed);
+        assert_eq!(again.recover(b"context", &kept, Use::Seal).unwrap(), seed);
 
         // The next refresh leaves one share with each member, of the same
         // secret.
@@ -1380,10 +1479,10 @@ mod tests {
         assert!(record.retired.is_empty());
         assert_eq!(holding(&setup.members, &record.dealing.id()), [1, 2, 3]);
         assert_eq!(setup.shares_held(), 3);
-        assert_eq!(again.recover(b"context", &last).unwrap(), seed);
+        assert_eq!(again.recover(b"context", &last, Use::Seal).unwrap(), seed);
         // The record from before the refresh is of no use any more.
         assert!(matches!(
-            again.recover(b"context", &kept),
+            again.recover(b"context", &kept, Use::Seal),
             Err(Error::QuorumUnavailable { have: 0, need: 2 })
         ));
     }
@@ -1410,8 +1509,14 @@ mod tests {
         // The members still hold the key.
         setup.set_down(&[]);
         assert_eq!(holding(&setup.members, &record.dealing.id()), [1, 2, 3]);
-        assert_eq!(combiner.recover(b"context", &kept).unwrap(), seed);
-        assert_eq!(combiner.recover(b"context", &tampered).unwrap(), seed);
+        assert_eq!(
+            combiner.recover(b"context", &kept, Use::Seal).unwrap(),
+            seed
+        );
+        assert_eq!(
+            combiner.recover(b"context", &tampered, Use::Seal).unwrap(),
+            seed
+        );
     }
 
     #[test]
@@ -1434,9 +1539,15 @@ mod tests {
             same(&joining[1]),
         ];
         let new = start(3, &machines, setup.combiner.identity.public_key());
-        let combiner = new
-            .combiner(&setup.combiner)
-            .moving_from(setup.combiner_as(&setup.combiner));
+        // The old group as it is reached now: the members that stayed at
+        // their new places, and member 3 where it was. Member 3 was not
+        // told of the new group, and gives nothing for the move.
+        let old_group = combiner_at(
+            &setup.group,
+            &setup.combiner,
+            vec![new.addresses[2], new.addresses[1], setup.addresses[2]],
+        );
+        let combiner = new.combiner(&setup.combiner).moving_from(old_group);
         let moving = VirtualEnclave::new(combiner, setup.records.clone());
 
         // Until a key is moved it is used where it is.
@@ -1499,9 +1610,12 @@ mod tests {
             machine(),
         ];
         let new = start(2, &machines, setup.combiner.identity.public_key());
-        let combiner = new
-            .combiner(&setup.combiner)
-            .moving_from(setup.combiner_as(&setup.combiner));
+        let old_group = combiner_at(
+            &setup.group,
+            &setup.combiner,
+            vec![new.addresses[0], new.addresses[1], nowhere()],
+        );
+        let combiner = new.combiner(&setup.combiner).moving_from(old_group);
         let moving = VirtualEnclave::new(combiner, setup.records.clone());
         moving.renew().unwrap();
 
@@ -1557,9 +1671,10 @@ mod tests {
             members,
             addresses,
         };
-        let combiner = new
-            .combiner(&setup.combiner)
-            .moving_from(setup.combiner_as(&setup.combiner));
+        // Members 1 and 2 know the new group and give their shares for
+        // the move. Member 3 does not, and will not take a share for it.
+        let old_group = combiner_at(&setup.group, &setup.combiner, new.addresses.clone());
+        let combiner = new.combiner(&setup.combiner).moving_from(old_group);
         let moving = VirtualEnclave::new(combiner, setup.records.clone());
 
         assert!(matches!(moving.renew(), Err(Error::Refused { .. })));
@@ -1576,6 +1691,236 @@ mod tests {
             b"message",
             &moving.sign(&key, b"message").unwrap(),
         );
+    }
+
+    #[test]
+    fn a_key_moves_only_to_a_group_its_members_know() {
+        let setup = setup();
+        let old = setup.enclave();
+        let key = name("key");
+        let info = old.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let before = setup.dealing(&key);
+
+        // Whoever runs the combiner points it at three machines of their
+        // own. Nobody has told the members.
+        let machines = [machine(), machine(), machine()];
+        let new = start(2, &machines, setup.combiner.identity.public_key());
+        let combiner = new
+            .combiner(&setup.combiner)
+            .moving_from(setup.combiner_as(&setup.combiner));
+        let moving = VirtualEnclave::new(combiner, setup.records.clone());
+        assert!(matches!(
+            moving.renew(),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        // The key has not moved, and the new machines hold nothing.
+        let record = setup.record(&key);
+        assert_eq!(record.group, setup.group.id());
+        assert_eq!(record.dealing.id(), before.id());
+        assert!(record.retired.is_empty());
+        assert_eq!(shares_on(&machines), 0);
+        verify(
+            &info.public_key,
+            b"message",
+            &old.sign(&key, b"message").unwrap(),
+        );
+
+        // Two of the members are told that the key may move there. They
+        // are not in the new group themselves.
+        let combiner_key = setup.combiner.identity.public_key();
+        let told: Vec<SocketAddr> = setup.machines[..2]
+            .iter()
+            .map(|machine| {
+                let tell = |member: Member| member.moving_to(&new.group);
+                serve_with(&setup.group, machine, combiner_key, tell).1
+            })
+            .collect();
+        let old_group = combiner_at(
+            &setup.group,
+            &setup.combiner,
+            vec![told[0], told[1], setup.addresses[2]],
+        );
+        let combiner = new.combiner(&setup.combiner).moving_from(old_group);
+        let moving = VirtualEnclave::new(combiner, setup.records.clone());
+        moving.renew().unwrap();
+
+        let record = setup.record(&key);
+        assert_eq!(record.group, new.group.id());
+        assert_eq!(holding(&new.members, &record.dealing.id()), [1, 2, 3]);
+        assert_eq!(setup.shares_held(), 0);
+        verify(
+            &info.public_key,
+            b"moved",
+            &moving.sign(&key, b"moved").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_recovery_member_helps_to_move_a_key_and_not_to_use_it() {
+        // Any two of three, where the third member's share is kept for
+        // recovery. Every time it is asked for anything, it counts.
+        let combiner = machine();
+        let combiner_key = combiner.identity.public_key();
+        let machines = [machine(), machine(), machine()];
+        let keys: Vec<&[u8]> = machines.iter().map(|m| m.identity.public_key()).collect();
+        let group = Group::new(2, &keys).unwrap();
+        let roles = [Role::Full, Role::Full, Role::Recovery];
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let serve_all = |group: &Group, machines: &[&Machine], roles: &[Role]| -> Started {
+            let (members, addresses) = machines
+                .iter()
+                .zip(roles)
+                .map(|(machine, role)| {
+                    let (asked, role) = (asked.clone(), *role);
+                    serve_with(group, machine, combiner_key, move |member| {
+                        member.role(role).admit(move |_| {
+                            if role == Role::Recovery {
+                                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            true
+                        })
+                    })
+                })
+                .unzip();
+            Started {
+                group: group.clone(),
+                members,
+                addresses,
+            }
+        };
+        let old = serve_all(&group, &[&machines[0], &machines[1], &machines[2]], &roles);
+        let records = Arc::new(MemoryStore::default());
+        let enclave = VirtualEnclave::new(old.combiner(&combiner), records.clone());
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        verify(
+            &info.public_key,
+            b"message",
+            &enclave.sign(&key, b"message").unwrap(),
+        );
+
+        // The first member is lost. The two that are left are a quorum,
+        // but one of them does not give its share for a signature.
+        let reach = vec![nowhere(), old.addresses[1], old.addresses[2]];
+        let short = || combiner_at(&group, &combiner, reach.clone());
+        let count = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+        count();
+        let unaware = VirtualEnclave::new(short(), records.clone());
+        assert!(matches!(
+            unaware.sign(&key, b"message"),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
+        assert!(count() > 0);
+        // A combiner that knows the roles does not even ask it.
+        let aware = VirtualEnclave::new(short().roles(&roles).unwrap(), records.clone());
+        assert!(matches!(
+            aware.sign(&key, b"message"),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
+        assert_eq!(count(), 0);
+
+        // What the recovery share is for: a new machine takes the lost
+        // one's place, and the key is dealt to the new group.
+        let newcomer = machine();
+        let new_group = {
+            let keys = [
+                newcomer.identity.public_key(),
+                machines[1].identity.public_key(),
+                machines[2].identity.public_key(),
+            ];
+            Group::new(2, &keys).unwrap()
+        };
+        let new = serve_all(&new_group, &[&newcomer, &machines[1], &machines[2]], &roles);
+        let old_group = combiner_at(
+            &group,
+            &combiner,
+            vec![nowhere(), new.addresses[1], new.addresses[2]],
+        )
+        .roles(&roles)
+        .unwrap();
+        let moving = new.combiner(&combiner).roles(&roles).unwrap();
+        let moving = VirtualEnclave::new(moving.moving_from(old_group), records.clone());
+        moving.renew().unwrap();
+        assert!(count() > 0);
+        verify(
+            &info.public_key,
+            b"recovered",
+            &moving.sign(&key, b"recovered").unwrap(),
+        );
+        assert_eq!(count(), 0);
+
+        // A combiner is told every member's role, and enough of them
+        // must be full ones for a key to be usable at all.
+        let too_few = [Role::Full, Role::Recovery, Role::Recovery];
+        for wrong in [&roles[..2], &too_few[..]] {
+            assert!(matches!(
+                old.combiner(&combiner).roles(wrong),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn members_approve_each_use_from_what_the_application_shows() {
+        // The members sign release notes they are shown, and let the key
+        // be dealt again. Nothing else.
+        let setup = setup_with(Policy::new(), |member| {
+            member.approve(|asking| {
+                let Some(purpose) = asking.purpose() else {
+                    return false;
+                };
+                match purpose.operation() {
+                    Operation::Sign => {
+                        purpose.is_about(purpose.note()) && purpose.note().starts_with(b"release ")
+                    }
+                    Operation::DealAgain => true,
+                    _ => false,
+                }
+            })
+        });
+        // The application on the combiner's side shows each member the
+        // message it is about to sign.
+        let signing: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let shown = signing.clone();
+        let combiner = setup.combiner_as(&setup.combiner).noting(move |purpose| {
+            let message = shown.lock().unwrap();
+            if purpose.is_about(&message) {
+                message.clone()
+            } else {
+                Vec::new()
+            }
+        });
+        let enclave = VirtualEnclave::new(combiner, setup.records.clone());
+        let sign = |enclave: &VirtualEnclave, name: &KeyName, message: &[u8]| {
+            *signing.lock().unwrap() = message.to_vec();
+            enclave.sign(name, message)
+        };
+        let (key, inbox) = (name("key"), name("inbox"));
+        let kem = KemAlgorithm::HybridP384MlKem1024;
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let inbox_info = enclave
+            .generate(&inbox, kem.into(), &KeyPolicy::new())
+            .unwrap();
+
+        let signature = sign(&enclave, &key, b"release 1.2.3").unwrap();
+        verify(&info.public_key, b"release 1.2.3", &signature);
+        // The same key is not given for anything else,
+        let nobody = |outcome: Result<_>| {
+            matches!(outcome, Err(Error::QuorumUnavailable { have: 0, need: 2 }))
+        };
+        assert!(nobody(sign(&enclave, &key, b"transfer")));
+        // nor to a combiner that shows nothing,
+        let silent = setup.enclave();
+        assert!(nobody(sign(&silent, &key, b"release 1.2.4")));
+        // nor is another key given for what these members do not do.
+        let (ciphertext, _) = soft::encapsulate(kem, &inbox_info.public_key).unwrap();
+        let outcome = enclave.decapsulate(&inbox, &ciphertext);
+        assert!(nobody(outcome.map(|_| Vec::new())));
+
+        // A refresh is something they do allow.
+        enclave.renew().unwrap();
+        let signature = sign(&enclave, &key, b"release 1.2.4").unwrap();
+        verify(&info.public_key, b"release 1.2.4", &signature);
     }
 
     #[test]

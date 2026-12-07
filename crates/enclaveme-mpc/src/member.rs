@@ -1,5 +1,5 @@
 //! A member of a group, holding its share of each of the group's keys:
-//! `SPEC.md`, section 6.
+//! `SPEC.md`, sections 6 and 9.
 //!
 //! A [`Member`] is the long-running side of a virtual enclave. It takes
 //! shares from the group's combiner, keeps them sealed by this machine's
@@ -45,6 +45,12 @@
 //!   the hardware says which it is.
 //! - The address a connection comes from proves nothing. Use it to narrow
 //!   who is answered, alongside the key or the evidence.
+//! - Every request for a share says what it is for, and
+//!   [`Member::approve`] sees it. That is the combiner's word: it is true
+//!   if the combiner's code is what the policy names.
+//! - A member gives its share for a key to move only to its own group or
+//!   one it was told of ([`Member::moving_to`]). A member with the role
+//!   [`Role::Recovery`] gives its share for nothing else.
 //! - Anyone who can reach the listener can open connections. Limits on
 //!   that are the network's and the application's.
 
@@ -61,8 +67,9 @@ use zeroize::Zeroizing;
 
 use crate::channel::{Caller, Channel, Identity};
 use crate::group::Group;
+use crate::purpose::{Operation, Role};
 use crate::release::{
-    Asking, Challenges, Check, KIND_CHALLENGE, KIND_RELEASE, Refusal, Request, respond,
+    Asking, Challenges, Check, KIND_CHALLENGE, KIND_RELEASE, Refusal, Request, approved, respond,
 };
 use crate::sharing::{Dealing, ID_LEN, Share};
 use crate::vouch;
@@ -90,6 +97,7 @@ const MAX_CONNECTIONS: usize = 64;
 /// has made.
 pub struct Member {
     group: Group,
+    group_id: [u8; ID_LEN],
     number: u8,
     identity: Identity,
     /// The combiner's identity key, if the member knows it by one.
@@ -101,6 +109,10 @@ pub struct Member {
     admit: Option<Admit>,
     /// The application's check on each release.
     check: Option<Check>,
+    /// What this member gives its share for.
+    role: Role,
+    /// Groups, besides its own, that its keys may be dealt to.
+    moves: Vec<[u8; ID_LEN]>,
     keys: Arc<dyn KeyEnclave>,
     store: Arc<dyn KeyStore>,
     challenges: Mutex<Challenges>,
@@ -197,6 +209,7 @@ impl Member {
                 "this identity is not a member of the group",
             ))?;
         Ok(Member {
+            group_id: group.id(),
             group,
             number,
             identity,
@@ -205,6 +218,8 @@ impl Member {
             policy,
             admit: None,
             check: None,
+            role: Role::Full,
+            moves: Vec::new(),
             keys,
             store,
             challenges: Mutex::new(Challenges::new()),
@@ -237,13 +252,67 @@ impl Member {
         self
     }
 
-    /// Adds the application's own check on each release. It runs after the
-    /// combiner's evidence has met the policy, and the share is released
-    /// only if it returns `true`.
+    /// Says what this member gives its share for (`SPEC.md`, 9.4). The
+    /// default is [`Role::Full`]: anything.
     ///
-    /// [`Asking::dealing`] says which key is asked for: the dealing's
-    /// context names it. [`Asking::caller`] is the caller that
+    /// A member with [`Role::Recovery`] gives its share only for a key to
+    /// be dealt again, a refresh or a reshare, and never for it to be
+    /// used. Its share is one kept for when another is lost. A group needs
+    /// as many full members as its threshold, or its keys cannot be used.
+    ///
+    /// A role is this member's own rule, kept by this member. It is not a
+    /// property of the share: a member that does not keep to it is not
+    /// stopped by anything here.
+    #[must_use]
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Lets this member's keys be dealt to `group` as well as to its own.
+    ///
+    /// A member gives its share for a reshare only if the receiving group
+    /// is one it knows. A member that stays was started with the new
+    /// group, and needs nothing more. This is for a member that is left
+    /// out of the new group and whose share is still needed to make the
+    /// move.
+    #[must_use]
+    pub fn moving_to(mut self, group: &Group) -> Self {
+        self.moves.push(group.id());
+        self
+    }
+
+    /// Adds the application's own check on each release. It runs after the
+    /// combiner's evidence has met the policy and the member's role has
+    /// allowed the request, and the share is released only if it returns
+    /// `true`.
+    ///
+    /// [`Asking::purpose`] says what the share is wanted for: which
+    /// operation, on what, and the note the application on the combiner's
+    /// side sent with it. [`Asking::dealing`] says which key: the
+    /// dealing's context names it. [`Asking::caller`] is the caller that
     /// [`admit`](Self::admit) sees.
+    ///
+    /// ```no_run
+    /// # use enclaveme_mpc::member::Member;
+    /// # use enclaveme_mpc::purpose::Operation;
+    /// # let (member, expected): (Member, Vec<u8>) = todo!();
+    /// // Sign only what this member has been shown, and nothing else.
+    /// let member = member.approve(move |asking| {
+    ///     let Some(purpose) = asking.purpose() else {
+    ///         return false;
+    ///     };
+    ///     match purpose.operation() {
+    ///         Operation::Sign => purpose.note() == expected && purpose.is_about(&expected),
+    ///         Operation::DealAgain => true,
+    ///         _ => false,
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// The purpose is what the combiner says it will do. It is the truth
+    /// if the combiner's code tells it, which is what the policy names
+    /// that code for.
     pub fn approve(mut self, check: impl Fn(&Asking<'_>) -> bool + Send + Sync + 'static) -> Self {
         self.check = Some(Box::new(check));
         self
@@ -395,9 +464,23 @@ impl Member {
             &dealing,
             &share,
             &self.policy,
-            self.check.as_ref(),
+            |asking| self.judge(asking),
             Some(caller),
         )
+    }
+
+    /// 9.4: whether this member gives its share for what is asked, and
+    /// then whether the application approves.
+    fn judge(&self, asking: &Asking<'_>) -> core::result::Result<(), Refusal> {
+        let purpose = asking.purpose().ok_or(Refusal::Malformed)?;
+        if !self.role.allows(purpose.operation()) {
+            return Err(Refusal::Purpose);
+        }
+        let known = |group: &[u8; ID_LEN]| *group == self.group_id || self.moves.contains(group);
+        if purpose.operation() == Operation::DealAgain && !known(purpose.subject()) {
+            return Err(Refusal::Purpose);
+        }
+        approved(self.check.as_ref(), asking)
     }
 
     /// 5.3, steps 3 and 4, with the share kept before the answer is given.
@@ -467,6 +550,7 @@ impl fmt::Debug for Member {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Member")
             .field("number", &self.number)
+            .field("role", &self.role)
             .field("group", &self.group)
             .field("policy", &self.policy)
             .finish_non_exhaustive()
@@ -498,7 +582,7 @@ pub(crate) mod testing {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use enclaveme_core::seeded::{SeedSource, SeededKeys};
+    use enclaveme_core::seeded::{SeedSource, SeededKeys, Use};
     use enclaveme_core::soft::{self, Seed};
     use enclaveme_core::{Protection, Provider};
 
@@ -565,7 +649,7 @@ pub(crate) mod testing {
             Ok((Zeroizing::new(seed.to_vec()), seed))
         }
 
-        fn recover(&self, _context: &[u8], stored: &[u8]) -> Result<Seed> {
+        fn recover(&self, _context: &[u8], stored: &[u8], _wanted: Use<'_>) -> Result<Seed> {
             let seed = stored.try_into().map_err(|_| Error::UnsealFailed)?;
             Ok(Zeroizing::new(seed))
         }
@@ -598,6 +682,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use enclaveme_core::seeded::Use;
     use enclaveme_core::{KemAlgorithm, SigAlgorithm, soft};
 
     use enclaveme_verify::Verified;
@@ -606,6 +691,7 @@ mod tests {
     use super::*;
     use crate::channel::BINDING_LEN;
     use crate::channel::testing::pair;
+    use crate::purpose::Purpose;
     use crate::release;
     use crate::sharing::deal;
 
@@ -734,12 +820,25 @@ mod tests {
             self.ask_as(member, &mut Caller::new(sender, [0; BINDING_LEN]), dealing)
         }
 
-        /// Asks `member` for its share of `dealing`, on `caller`'s channel.
+        /// Asks `member` for its share of `dealing`, on `caller`'s channel,
+        /// to seal something with.
         fn ask_as(
             &self,
             member: &Member,
             caller: &mut Caller,
             dealing: &Dealing,
+        ) -> core::result::Result<Share, u8> {
+            let purpose = Purpose::of(Use::Seal).unwrap().to_bytes().unwrap();
+            self.ask_for(member, caller, dealing, &purpose)
+        }
+
+        /// Asks `member` for its share of `dealing` with this payload.
+        fn ask_for(
+            &self,
+            member: &Member,
+            caller: &mut Caller,
+            dealing: &Dealing,
+            payload: &[u8],
         ) -> core::result::Result<Share, u8> {
             let challenge = member.answer(caller, &[KIND_CHALLENGE]);
             let [DONE, challenge @ ..] = challenge.as_slice() else {
@@ -749,12 +848,12 @@ mod tests {
             let attestation = Attestation::of_kem_key(
                 KEM,
                 &self.public_key,
-                &release::binding(&challenge, dealing, b""),
+                &release::binding(&challenge, dealing, payload),
             );
             let request = release::request(
                 &challenge,
                 dealing,
-                b"",
+                payload,
                 KEM,
                 &self.public_key,
                 &attestation,
@@ -764,7 +863,7 @@ mod tests {
             let [DONE, response @ ..] = answer.as_slice() else {
                 return Err(answer[0]);
             };
-            let share = release::open(response, &challenge, dealing, b"", |ciphertext| {
+            let share = release::open(response, &challenge, dealing, payload, |ciphertext| {
                 soft::decapsulate(KEM, &self.seed, ciphertext)
             })
             .unwrap();
@@ -953,15 +1052,16 @@ mod tests {
 
         let challenge = member.answer_as(setup.combiner(), &[KIND_CHALLENGE]);
         let challenge: release::Challenge = challenge[1..].try_into().unwrap();
+        let purpose = Purpose::of(Use::Seal).unwrap().to_bytes().unwrap();
         let attestation = Attestation::of_kem_key(
             KEM,
             &asker.public_key,
-            &release::binding(&challenge, &dealing, b""),
+            &release::binding(&challenge, &dealing, &purpose),
         );
         let request = release::request(
             &challenge,
             &dealing,
-            b"",
+            &purpose,
             KEM,
             &asker.public_key,
             &attestation,
@@ -970,6 +1070,140 @@ mod tests {
         let request = [&[KIND_RELEASE][..], &request].concat();
         assert_eq!(member.answer_as(setup.combiner(), &request)[0], DONE);
         assert_eq!(member.answer_as(setup.combiner(), &request), [2]);
+    }
+
+    #[test]
+    fn a_share_is_given_only_for_a_purpose() {
+        let setup = setup();
+        let member = setup.member(1);
+        let (dealing, _) = setup.give(&member, b"key");
+        let asker = Asker::new();
+        let ask = |member: &Member, payload: &[u8]| {
+            let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
+            asker
+                .ask_for(member, &mut caller, &dealing, payload)
+                .map(drop)
+        };
+        let purpose = |wanted| Purpose::of(wanted).unwrap().to_bytes().unwrap();
+
+        // A request that does not say what the share is for is not one a
+        // member answers, and nor is one for something it has not heard
+        // of.
+        assert_eq!(ask(&member, b""), Err(1));
+        assert_eq!(ask(&member, b"restore"), Err(1));
+        let mut unknown = purpose(Use::Seal);
+        unknown[1] = 9;
+        assert_eq!(ask(&member, &unknown), Err(1));
+        for wanted in [
+            Use::Sign(b"message"),
+            Use::Decapsulate(b"ciphertext"),
+            Use::Seal,
+            Use::Unseal(b"blob"),
+        ] {
+            assert_eq!(ask(&member, &purpose(wanted)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_key_is_dealt_again_only_to_a_group_the_member_knows() {
+        let setup = setup();
+        let member = setup.member(1);
+        let (dealing, _) = setup.give(&member, b"key");
+        let asker = Asker::new();
+        let ask = |member: &Member, group: &Group| {
+            let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
+            let purpose = Purpose::dealing_to(&group.id()).to_bytes().unwrap();
+            asker
+                .ask_for(member, &mut caller, &dealing, &purpose)
+                .map(drop)
+        };
+        // Another group: the same machines, with all three needed.
+        let keys: Vec<&[u8]> = (1..=3).map(|n| setup.group.member(n).unwrap()).collect();
+        let other = Group::new(3, &keys).unwrap();
+
+        // Its own group, for a refresh, and no other.
+        assert_eq!(ask(&member, &setup.group), Ok(()));
+        assert_eq!(ask(&member, &other), Err(8));
+        // Unless it was told the keys may move there.
+        let told = setup.member(1).moving_to(&other);
+        assert_eq!(ask(&told, &setup.group), Ok(()));
+        assert_eq!(ask(&told, &other), Ok(()));
+    }
+
+    #[test]
+    fn a_recovery_member_gives_its_share_only_to_deal_again() {
+        let setup = setup();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let member = setup.member(1).role(Role::Recovery).approve(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let (dealing, _) = setup.give(&member, b"key");
+        let asker = Asker::new();
+        let ask = |payload: Vec<u8>| {
+            let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
+            asker
+                .ask_for(&member, &mut caller, &dealing, &payload)
+                .map(drop)
+        };
+
+        for wanted in [
+            Use::Sign(b"message"),
+            Use::Decapsulate(b"ciphertext"),
+            Use::Seal,
+            Use::Unseal(b"blob"),
+        ] {
+            assert_eq!(
+                ask(Purpose::of(wanted).unwrap().to_bytes().unwrap()),
+                Err(8)
+            );
+        }
+        // The application is not asked about what the role rules out.
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        let own = Purpose::dealing_to(&setup.group.id());
+        assert_eq!(ask(own.to_bytes().unwrap()), Ok(()));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let elsewhere = Purpose::dealing_to(&[7; ID_LEN]);
+        assert_eq!(ask(elsewhere.to_bytes().unwrap()), Err(8));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_application_approves_each_use() {
+        let setup = setup();
+        // This member signs what it is shown, if it reads as a payment of
+        // no more than 100, and does nothing else with the key.
+        let member = setup.member(1).approve(|asking| {
+            let Some(purpose) = asking.purpose() else {
+                return false;
+            };
+            let amount = || {
+                let text = core::str::from_utf8(purpose.note()).ok()?;
+                text.strip_prefix("pay ")?.parse::<u32>().ok()
+            };
+            purpose.operation() == Operation::Sign
+                && purpose.is_about(purpose.note())
+                && amount().is_some_and(|amount| amount <= 100)
+        });
+        let (dealing, _) = setup.give(&member, b"key");
+        let asker = Asker::new();
+        let ask = |wanted: Use<'_>, note: &[u8]| {
+            let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
+            let purpose = Purpose::of(wanted).unwrap().with_note(note);
+            let payload = purpose.to_bytes().unwrap();
+            asker
+                .ask_for(&member, &mut caller, &dealing, &payload)
+                .map(drop)
+        };
+
+        assert_eq!(ask(Use::Sign(b"pay 100"), b"pay 100"), Ok(()));
+        assert_eq!(ask(Use::Sign(b"pay 101"), b"pay 101"), Err(5));
+        // The note has to be the message that is signed.
+        assert_eq!(ask(Use::Sign(b"pay 9000"), b"pay 90"), Err(5));
+        assert_eq!(ask(Use::Sign(b"pay 100"), b""), Err(5));
+        assert_eq!(ask(Use::Unseal(b"pay 100"), b"pay 100"), Err(5));
     }
 
     #[test]

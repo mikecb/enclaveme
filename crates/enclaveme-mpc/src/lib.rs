@@ -18,6 +18,8 @@
 //! - [`vouch`] lets an enclave show, on a channel, that its identity key is
 //!   held by the code the other side expects.
 //! - [`member`] is a machine that holds a share of each of a group's keys.
+//! - [`purpose`] is what a share is asked for, so that a member can approve
+//!   each use of a key and keep to its role.
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
 //!   collecting enough shares for each use. It also deals the keys again:
@@ -34,6 +36,7 @@ pub mod channel;
 pub mod combiner;
 pub mod group;
 pub mod member;
+pub mod purpose;
 pub mod release;
 pub mod sharing;
 pub mod vouch;

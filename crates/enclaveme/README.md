@@ -47,6 +47,7 @@ key = "…"
 [[member]]
 address = "10.0.0.3:7000"
 key = "…"
+# role = "recovery"           # optional: its share is only for refreshing and moving keys
 
 [combiner]                    # what the machine that uses the keys must be
 level = "hardware"            # "hardware", "operator" or "none"
@@ -71,6 +72,28 @@ enclaveme::mpc::refresh(&local, "group.toml")?;
 enclaveme::mpc::reshare(&local, "old-group.toml", "group.toml")?;
 ```
 
+Each time a member is asked for its share it is told what for, and its own
+check can refuse:
+
+```rust
+use enclaveme::mpc::{self, Operation};
+
+// On a member: sign only what two people have approved.
+let member = mpc::Member::open(&local, "group.toml")?.approve(move |asking| {
+    let Some(purpose) = asking.purpose() else { return false };
+    match purpose.operation() {
+        Operation::Sign => approved_by_two(purpose.note(), purpose.subject()),
+        Operation::DealAgain => true,          // refresh and reshare
+        _ => false,
+    }
+});
+
+// On the machine that uses the keys: send the approvals along with each request.
+let enclave = mpc::connect_with(&local, "group.toml", move |purpose| {
+    approvals.for_digest(purpose.subject())    // the SHA-512 digest of the message
+})?;
+```
+
 What to know:
 
 - **The key is whole while it is used**, in the one process that uses it. The
@@ -86,6 +109,16 @@ What to know:
   shares stolen before it are of no use with shares stolen after it. A member
   that is lost for good is replaced with a reshare, which needs the threshold
   of the old members and every one of the new.
+- **A member takes the combiner's word for what a use is.** It sees the
+  operation, a digest and the application's note, never the message. With
+  the threshold of shares the combiner has the key, so this is worth what
+  the evidence for the combiner's code is worth, and nothing more at level
+  `"none"`.
+- **A recovery member gives its share only for refreshing and moving keys.**
+  It does not count towards the threshold a use needs.
+- **A key moves only to a group its members know.** A member that stays is
+  started with the new file. A member that leaves is told of the new group
+  with `Member::moving_to` before the reshare.
 - **Copy the combiner's records after a refresh, not before.** A copy from
   before names shares the members have forgotten.
 - A setting the file does not know is an error.

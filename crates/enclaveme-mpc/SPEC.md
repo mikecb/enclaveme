@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are eight:
+implemented. So far there are nine:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -16,6 +16,8 @@ implemented. So far there are eight:
 7. An identity key vouched for by the evidence of the enclave that holds
    it.
 8. Dealing a key again: refresh, and reshare to another group.
+9. Saying what a share is wanted for, so that a party can approve each
+   use and hold to its role.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -916,8 +918,9 @@ and shares that pass lie on one polynomial (1.8).
 - **It does not replace or remove parties.** A new group needs a new
   dealing. Section 8 moves a secret to one by way of the combiner; moving
   it without bringing it back together is not specified.
-- **Roles** (DESIGN.md, 2.1) are not part of a group yet. With release as
-  the only operation there is nothing for a role to tell apart.
+- **Roles are not part of a group.** A party's role is its own setting
+  (section 9), and two parties may differ on a third's role without
+  disagreeing on the group.
 
 ### 5.8 Test vector
 
@@ -962,6 +965,7 @@ A party holds:
 - the group, its own identity key, and its number *i* in the group;
 - a **policy** for the combiner's evidence (2.3), and optionally
   application checks: one on the sender, one on each release;
+- its **role**, and the groups its keys may move to (9.4);
 - optionally, the **combiner's identity key**;
 - any number of shares, at most one for each dealing, each kept with its
   dealing.
@@ -1021,9 +1025,10 @@ Any other `kind` is answered with `01`.
 
 **Release (`02`).** The party decides as in 2.3, step 3, with one
 difference: "the dealing" is whichever of its dealings has the id in the
-request. If it holds none with that id the answer is `03`. The application
+request. If it holds none with that id the answer is `03`. The payload
+must be a purpose that the party's role allows (9.4). The application
 check on a release, if there is one, is given the verified evidence, the
-payload, that dealing, and what the party knows of the sender.
+purpose, that dealing, and what the party knows of the sender.
 
 **Take (`03`).** The party decides as in 5.3, step 3, with the combiner as
 its dealer. Before it answers `00` it stores the share and the dealing. If
@@ -1070,8 +1075,9 @@ and that its context is that of the key it means to use.
 
 **2.** It asks parties for their shares, in any order, until it has *t*:
 a channel to party *i* as in 6.3, a `01` request, then a `02` request made
-as section 2 says. The payload is empty in this version. A party that
-refuses or cannot be reached is passed over.
+as section 2 says. The payload is the purpose of the operation it is
+about to do (section 9). A party that refuses or cannot be reached is
+passed over.
 
 **3.** With *t* shares it combines them (1.5), does the one operation, and
 erases the secret and the shares. With fewer, the use fails.
@@ -1151,9 +1157,9 @@ forgotten their shares, the ones that remain say nothing about the secret.
 - **The secret is in one place while it is made and while it is used.**
   The combiner sees it. If the combiner is an attested enclave, that place
   is as good as the enclave. If it is not, it is an ordinary process.
-- **A party cannot tell one use from another.** The payload is empty, so a
-  party approves a key, not each signature or decryption. Per-use approval
-  comes with roles (DESIGN.md, 2.1).
+- **A party takes the combiner's word for what a use is.** Each request
+  says what the share is wanted for (section 9), and that is as true as
+  the combiner's code is honest.
 - **By evidence alone, it does not say whose combiner it is.** Anyone who
   can run the named code in a good enough place is the combiner, unless
   the party's check on the sender narrows it (6.6).
@@ -1174,7 +1180,7 @@ forgotten their shares, the ones that remain say nothing about the secret.
 
 This section adds one message of its own, the `04` request; one status,
 `07`; and `06` as a possible answer to a `03` request. The `05` request is
-section 7's.
+section 7's, and status `08` is section 9's.
 What the combiner and the parties store is their own business and is not
 part of the protocol. This implementation's combiner keeps the record of
 8.8, which holds nothing secret.
@@ -1305,9 +1311,9 @@ same public key and the same context.
   *n*, or all of these. It is how a party is added, removed or replaced,
   and how a key will move to a later version of the sharing scheme (1.11).
 
-Both are the same steps, and they send nothing new: only the requests of
-6.2. To a party they look like a key being used, a key being made and a key
-being removed.
+Both are the same steps, and they send no new kind of request: only those
+of 6.2. A party is asked for its share, given a new one and told to forget
+the old one.
 
 The secret is in one place while this happens, the combiner, exactly as it
 is each time the key is used (6.8). Moving shares to a new group without
@@ -1397,7 +1403,8 @@ each of its retired dealings to every party.
   share by its dealing, not by its group, and goes on releasing it.
 - **The combiner takes the receiving group from somewhere it trusts**,
   as the parties do. Whoever chooses the group chooses who holds the key
-  next.
+  next, as far as *t* parties go along: each gives its share for a move
+  only to a group it knows (9.4).
 - **Wipe a machine that leaves.** A party that is no longer in the group
   is asked to forget (8.4) and is not relied on to answer. What it keeps
   is one share of a dealing the others have forgotten.
@@ -1450,10 +1457,9 @@ asked has said it holds no share of it.
   before it was replaced.
 - **Forgetting is a request** (6.8). An honest party follows it. Whether
   its storage really gives up what was deleted is the machine's business.
-- **A party has no say in a move.** It cannot tell a release for a
-  reshare from a release for a use, so it cannot refuse to let the key go
-  to a group it does not know. Per-use approval comes with roles
-  (DESIGN.md, 2.1).
+- **A party's say in a move is the group's id.** It gives its share for
+  a key to be dealt again only to a group it knows (9.4). It is not told
+  why.
 - **The record is not protected against being put back** (6.8), and here
   an old record is worse than none: see the rule above. State that cannot
   be rolled back comes later (DESIGN.md, 7.4).
@@ -1478,3 +1484,171 @@ business (6.9); this implementation's record for a key is:
 | length of the dealing in use, big-endian | 2 |
 | the dealing in use (1.6) | that many |
 | ids of the retired dealings | 64 each |
+
+## 9. What a share is asked for: purposes and roles, version 1
+
+### 9.1 What it does
+
+Every time the combiner asks a party for a share of a group's key (6.4,
+8.3), it says what the share is wanted for. That is the **purpose**: which
+operation, on what, and whatever the application adds to justify it. The
+purpose is the payload of the request (2.3), so it is bound into the
+combiner's evidence, and what a party approved is what the combiner's code
+asked for.
+
+A party does three things with it:
+
+- It refuses a purpose that its **role** does not allow. A party with the
+  *recovery* role gives its share only for the key to be dealt again, never
+  for the key to be used.
+- It lets a key be dealt again only to a group it knows: its own, or one
+  it has been told the key may move to.
+- It shows the purpose to the application's check (2.3, step 3, check 6),
+  which can then approve each use, and not only each key.
+
+### 9.2 A purpose
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| `operation` | 1 |
+| `subject` | 64 |
+| `note` | the rest, 0 to 16384 |
+
+| `operation` | Meaning | `subject` |
+|---|---|---|
+| `01` | Sign a message with the key | H(message) |
+| `02` | Decapsulate a ciphertext with the key | H(ciphertext) |
+| `03` | Seal data | 64 zero bytes |
+| `04` | Unseal a blob | H(blob) |
+| `05` | Deal the key again (section 8) | the id (5.2) of the receiving group |
+
+H is SHA-512 of the bytes exactly as the caller gave them, with no label,
+so that anyone who has the message can work out the subject.
+
+The `note` is the application's: a ticket, a warrant, signatures of people
+who approved, the message itself. This protocol carries it and gives it no
+meaning.
+
+### 9.3 What the combiner sends
+
+- **To use a key** (6.4, step 2): the purpose of the one operation it is
+  about to do, with that operation's subject.
+- **To deal a key again** (8.3, step 1): operation `05`, with the id of the
+  receiving group. For a refresh that is the group that holds the key.
+
+The payload of every `02` request (6.2) is a purpose. The note is whatever
+the application gave the combiner for this operation, or empty.
+
+### 9.4 What a party does
+
+A party has a **role**:
+
+| Role | Gives its share for |
+|---|---|
+| *full* | any operation |
+| *recovery* | operation `05` only |
+
+and a list, usually empty, of the ids of groups its keys **may move to**.
+Both are the party's own settings, like its policy (6.2). They are not
+part of the group (5.2).
+
+On a `02` request, after the evidence has passed (2.3, step 3, checks 4
+and 5) and before the application's check, the party refuses unless every
+one of these holds, in this order:
+
+1. The payload is a purpose of this version, with an operation in the
+   table of 9.2 and a note of an allowed length. If not, the answer is
+   `01`.
+2. The party's role allows the operation. If not, the answer is `08`.
+3. If the operation is `05`: the subject is the id of the party's own
+   group, or of a group on its list. If not, the answer is `08`.
+
+The application's check is then given the operation, the subject and the
+note, with everything it was given before.
+
+The combiner, if it knows the parties' roles, does not ask a party for
+what its role rules out.
+
+### 9.5 Rules for using it
+
+- **The purpose is the truth only if the combiner's code tells it.** The
+  policy must name code (2.4) that states what it is about to do, does
+  that one thing, and forgets the secret (6.6).
+- **Enough full parties.** A recovery party does not count towards the
+  *t* a use needs. With *r* recovery parties, a key can be used only
+  while *t* of the other *n* − *r* can be reached, and *t* ≤ *n* − *r* must
+  hold or it can never be used.
+- **A party that stays is started with the new group** before a reshare
+  (8.5); that is how it knows the key may move there. **A party that
+  leaves** and whose share is needed for the move is told the new group
+  as one its keys may move to.
+- **The note is not secret from the parties**, and a party's check sees
+  it as the combiner sent it. Anything in it that must be believed has to
+  prove itself: a signature the check verifies, say.
+- **To let parties see what is signed**, the application puts the message
+  in the note, and the check compares its digest with the subject.
+- **The check should refuse what it does not understand.** A later
+  version may add operations; a party of this version answers them `01`.
+
+### 9.6 Why it holds
+
+**What a party approved is what was asked.** The purpose is the payload,
+the payload is under the binding, and the binding is the nonce in the
+combiner's evidence (2.5). Nobody between the combiner's code and the
+party can change the operation, the subject or the note.
+
+**A use needs *t* parties to agree to that use.** Each party the combiner
+asks sees the same kind of request for the same subject, and each decides
+for itself. Honest combiner code that is refused by too many has no
+secret to work with.
+
+**A key moves only where *t* of its parties allow.** Honest combiner code
+that is told to deal a key to some group says so to every party it asks.
+A party gives its share only if that group is its own or on its list. So
+whoever controls what the combiner is told, its files or its operator,
+cannot move a key by that alone: *t* parties must have been told of the
+group too.
+
+**A recovery share stays out of ordinary use.** Its party refuses every
+request that is not for dealing the key again, and honest combiner code
+uses what it collects for the stated purpose only.
+
+### 9.7 What it does not give
+
+- **A purpose is the combiner's word.** Once the combiner holds *t*
+  shares it holds the secret, whatever it said it wanted them for (6.8).
+  The evidence says which code gave its word. With no evidence, at a
+  policy that asks for no level, it is the word of whoever holds the
+  combiner's identity key.
+- **A role is not a property of a share.** Any *t* shares give the
+  secret. A recovery party that is dishonest can give its share to
+  anyone, for anything.
+- **One approval opens the whole key for a moment.** A party that
+  approves one signature has given the combiner its share of the whole
+  signing key, and one that approves one unsealing its share of the
+  secret that seals everything. Keys that are never put together
+  (DESIGN.md, 6.3, *Threshold*) are what would change that.
+- **The subject is a digest.** A party cannot see what is signed or
+  decrypted unless the application shows it (9.5). Sealing shows nothing.
+- **Each party decides alone.** It does not learn who else was asked or
+  what they answered, and nothing counts uses, limits their rate or
+  delays them. Those need state that cannot be rolled back (DESIGN.md,
+  7.4).
+- **Taking and forgetting shares carry no purpose** (6.2). A party cannot
+  refuse to be given a share, or to forget one, on the application's
+  say-so.
+- **It does not tell a refresh from a reshare** except by the group's id,
+  and does not say why a key is being dealt again.
+
+### 9.8 Encodings
+
+This section adds the purpose (9.2) as the payload of a `02` request to a
+party of a group, and one status:
+
+| `status` | Meaning |
+|---|---|
+| `08` | The party does not give its share for this purpose |
+
+A party that is not a group's (sections 2 and 4) takes any payload, as
+before.

@@ -27,6 +27,24 @@ use crate::{
 
 const SEAL_ROOT: &str = "seal-root";
 
+/// What a secret is wanted for: the one operation about to be done with it.
+///
+/// A source that has the secret to hand ignores this. One that has to ask
+/// others for it, as a group's combiner asks the members for their shares,
+/// tells them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Use<'a> {
+    /// Signing this message.
+    Sign(&'a [u8]),
+    /// Decapsulating this ciphertext.
+    Decapsulate(&'a [u8]),
+    /// Sealing data. What is sealed is not said.
+    Seal,
+    /// Unsealing this blob.
+    Unseal(&'a [u8]),
+}
+
 /// Something that can make 32-byte secrets and produce them again later.
 pub trait SeedSource: Send + Sync {
     /// What this is.
@@ -43,8 +61,8 @@ pub trait SeedSource: Send + Sync {
     fn create(&self, context: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Seed)>;
 
     /// Produces a secret again from the bytes [`create`](Self::create)
-    /// returned for the same `context`.
-    fn recover(&self, context: &[u8], stored: &[u8]) -> Result<Seed>;
+    /// returned for the same `context`, for the one use `wanted`.
+    fn recover(&self, context: &[u8], stored: &[u8], wanted: Use<'_>) -> Result<Seed>;
 
     /// Destroys whatever this source keeps elsewhere for a secret, given
     /// what [`create`](Self::create) returned for it. Called when a key is
@@ -158,9 +176,9 @@ impl<S: SeedSource> SeededKeys<S> {
         Ok(record)
     }
 
-    fn seed(&self, name: &KeyName, record: &KeyRecord) -> Result<Seed> {
-        self.source
-            .recover(&key_context(name, record.algorithm), &record.private)
+    fn seed(&self, name: &KeyName, record: &KeyRecord, wanted: Use<'_>) -> Result<Seed> {
+        let context = key_context(name, record.algorithm);
+        self.source.recover(&context, &record.private, wanted)
     }
 
     /// Drops a secret that was made and will not be used. There is nothing
@@ -169,14 +187,14 @@ impl<S: SeedSource> SeededKeys<S> {
         let _ = self.source.forget(context, stored);
     }
 
-    /// The key that seals blobs, made on first use.
-    fn seal_root(&self, create: bool) -> Result<Seed> {
+    /// The key that seals blobs, made the first time something is sealed.
+    fn seal_root(&self, wanted: Use<'_>) -> Result<Seed> {
         let name = KeyName::internal(SEAL_ROOT)?;
         loop {
             if let Some(stored) = self.store.get(&name)? {
-                return self.source.recover(SEAL_CONTEXT, &stored);
+                return self.source.recover(SEAL_CONTEXT, &stored, wanted);
             }
-            if !create {
+            if wanted != Use::Seal {
                 // Nothing was ever sealed here, so nothing can be unsealed.
                 return Err(Error::UnsealFailed);
             }
@@ -289,7 +307,7 @@ impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
         let record = self.record(name)?;
         match record.algorithm {
             Algorithm::Sig(algorithm) => {
-                let seed = self.seed(name, &record)?;
+                let seed = self.seed(name, &record, Use::Sign(message))?;
                 soft::sign(algorithm, &seed, message)
             }
             other => Err(Error::AlgorithmMismatch {
@@ -302,7 +320,7 @@ impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
         let record = self.record(name)?;
         match record.algorithm {
             Algorithm::Kem(algorithm) => {
-                let seed = self.seed(name, &record)?;
+                let seed = self.seed(name, &record, Use::Decapsulate(ciphertext))?;
                 soft::decapsulate(algorithm, &seed, ciphertext)
             }
             other => Err(Error::AlgorithmMismatch {
@@ -312,16 +330,17 @@ impl<S: SeedSource> KeyEnclave for SeededKeys<S> {
     }
 
     fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        let root = self.seal_root(true)?;
+        let root = self.seal_root(Use::Seal)?;
         soft::seal(&root, self.source.provider(), &[], plaintext, aad)
     }
 
     fn unseal(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let wanted = Use::Unseal(blob);
         let blob = SealedBlob::decode(blob).map_err(|_| Error::UnsealFailed)?;
         if blob.provider != self.source.provider() {
             return Err(Error::UnsealFailed);
         }
-        let root = self.seal_root(false)?;
+        let root = self.seal_root(wanted)?;
         soft::unseal(&root, &blob, aad)
     }
 }
