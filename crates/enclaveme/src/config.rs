@@ -72,11 +72,15 @@ impl Config {
                     crate::TeeMemorySeeds,
                     Arc::new(crate::MemoryStore::new()),
                 );
-                return Ok(Enclave::from_parts(Arc::new(keys), Some(Arc::new(vm))));
+                // The VM's keys are not stored, but what an application
+                // keeps beside them still has somewhere to go.
+                return Ok(Enclave::from_parts(Arc::new(keys), Some(Arc::new(vm)))
+                    .with_store(self.key_store().ok()));
             }
             let seeds = enclaveme_tpm::TpmSeeds::open()?;
-            let keys = enclaveme_tpm::TpmEnclave::new(seeds, self.key_store()?);
-            Ok(Enclave::from_parts(Arc::new(keys), None))
+            let store = self.key_store()?;
+            let keys = enclaveme_tpm::TpmEnclave::new(seeds, store.clone());
+            Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
         }
         #[cfg(not(target_os = "linux"))]
         Err(Error::NoEnclave)
@@ -87,8 +91,9 @@ impl Config {
     /// [`Protection::Software`](crate::Protection::Software).
     #[cfg(feature = "software")]
     pub fn software(self) -> Result<Enclave> {
-        let keys = crate::SoftwareEnclave::new(crate::SoftwareSeeds, self.key_store()?);
-        Ok(Enclave::from_parts(Arc::new(keys), None))
+        let store = self.key_store()?;
+        let keys = crate::SoftwareEnclave::new(crate::SoftwareSeeds, store.clone());
+        Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
     }
 
     // Used by backends that keep records in the library's store.

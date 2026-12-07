@@ -44,7 +44,8 @@ enclave, which its operator's hypervisor protects, shows the Operator level. A
 place launched with debugging enabled counts as no protection at all.
 
 Hardware signs more about a place than its code. `Verified` reports what
-was found, for the caller to judge. A policy does not look at any of it.
+was found, for the caller to judge. A policy can ask for the machine
+(`Policy::machine`) and looks at none of the rest.
 
 | | SEV-SNP | TDX | Nitro |
 |---|---|---|---|

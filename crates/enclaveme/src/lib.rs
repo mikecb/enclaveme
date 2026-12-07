@@ -46,6 +46,10 @@
 //! ```ignore
 //! let enclave = enclaveme::detect().or_else(|_| enclaveme::software())?;
 //! ```
+//!
+//! With the `mpc` cargo feature, keys can also be held as shares by a
+//! group of machines and used through the same types: see the `mpc`
+//! module. Its TLS library needs a C compiler to build.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -53,6 +57,8 @@
 mod config;
 mod enclave;
 mod keys;
+#[cfg(feature = "mpc")]
+pub mod mpc;
 mod place;
 #[cfg(feature = "software")]
 mod software;

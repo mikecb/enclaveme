@@ -28,12 +28,13 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Hybrid KEMs: ML-KEM-1024 + P-384 (default), ML-KEM-768 + P-256, ML-KEM-768 + X25519 | working |
 | TPM 2.0 on Linux | working, tested against a software TPM only |
 | Asking for a security level and getting an attestation back | working |
-| Verifying an attestation (`enclaveme-verify`) | SEV-SNP, TDX and Nitro working, each checked against genuine evidence; reports which machine, who launched it, firmware version and later measurements where the hardware says; no firmware-version policy or revocation checks yet |
+| Verifying an attestation (`enclaveme-verify`) | SEV-SNP, TDX and Nitro working, each checked against genuine evidence; reports which machine, who launched it, firmware version and later measurements where the hardware says; a policy can name the machine; no firmware-version policy or revocation checks yet |
 | Encrypting to an attested enclave's key | working |
 | Splitting a secret among parties, with shares each party can check (`enclaveme-mpc`) | working; [specified](crates/enclaveme-mpc/SPEC.md) and compared with the paper it follows |
 | A party releasing its share only to an attested enclave | working; tested without hardware evidence only |
 | Post-quantum channel between machines (TLS 1.3); delivering shares to parties and collecting their signed acceptances | working; [specified](crates/enclaveme-mpc/SPEC.md); the TLS library needs a C compiler to build |
 | Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; no refresh, reshare or backup yet |
+| Setting a group up from one file, `group.toml` (`enclaveme::mpc`, cargo feature `mpc`) | working; tested without hardware evidence only |
 | A combiner in an enclave proving its identity key to the group with hardware evidence | written; tested without hardware evidence only |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |

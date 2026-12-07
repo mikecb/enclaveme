@@ -206,6 +206,8 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Roles and per-use approval, refresh, reshare and backup, members that show
-their own evidence, and a configuration file in place of the set-up code
-above. See the project's DESIGN.md, section 7.
+Roles and per-use approval, refresh, reshare and backup, and members that
+show their own evidence. See the project's DESIGN.md, section 7.
+
+The set-up code above can be replaced by one file: the `enclaveme` crate's
+`mpc` feature reads a `group.toml` and does the rest.
