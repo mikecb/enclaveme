@@ -43,6 +43,9 @@
 //!   nothing else to know it. Its keys must then live inside that enclave.
 //! - Without one, the members know the combiner by its identity key
 //!   alone. Keep that key in this machine's own enclave.
+//! - The members are known by their identity keys. Where they run in
+//!   enclaves of their own, [`Combiner::members_attested`] has each show
+//!   its evidence as well, before it is sent or asked anything.
 //! - The store holds nothing secret, only what was dealt in public. If it
 //!   is lost, or put back from an older copy,
 //!   [`rebuild`](SeededKeys::rebuild) makes it again from what the members
@@ -79,12 +82,14 @@ use enclaveme_core::{
     Algorithm, Attestation, ComputeEnclave, Error, KemAlgorithm, KeyEnclave, KeyName, KeyPolicy,
     Protection, Provider, Result,
 };
+use enclaveme_verify::Policy;
 use zeroize::Zeroizing;
 
 use crate::channel::{Channel, Identity};
 use crate::group::Group;
 use crate::member::{
-    KIND_CONTEXTS, KIND_DEALINGS, KIND_FORGET, KIND_HELD, KIND_RECORD, KIND_TAKE, KIND_VOUCH,
+    KIND_CONTEXTS, KIND_DEALINGS, KIND_FORGET, KIND_HELD, KIND_RECORD, KIND_SHOW, KIND_TAKE,
+    KIND_VOUCH,
 };
 use crate::purpose::{Purpose, Role};
 use crate::release;
@@ -122,6 +127,9 @@ struct Holders {
     /// What each member gives its share for, where that is known: one for
     /// each member, or none.
     roles: Vec<Role>,
+    /// What each member's evidence must meet, if they are to show it
+    /// (7.4).
+    evidence: Option<Policy>,
     dial: Box<Dial>,
 }
 
@@ -337,6 +345,7 @@ impl Combiner {
                 id: group.id(),
                 group,
                 roles: Vec::new(),
+                evidence: None,
                 dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
             },
             former: None,
@@ -476,6 +485,30 @@ impl Combiner {
         Ok(self)
     }
 
+    /// Requires every member of this combiner's group to show evidence for
+    /// its identity key that meets `policy` (`SPEC.md`, 7.4), on every
+    /// channel, before it is sent or asked anything. A member that does
+    /// not is treated as one that cannot be reached: it is given no
+    /// share, and none is asked of it.
+    ///
+    /// The members are still known by their identity keys, from the
+    /// group; this says what they must be as well. For the evidence to
+    /// mean anything the policy names a level above none and the code,
+    /// and the members run in enclaves of their own
+    /// ([`Member::showing`](crate::member::Member::showing)). It names
+    /// what every member must be, not which member is on which machine.
+    ///
+    /// A combiner for another group, given to
+    /// [`moving_from`](Self::moving_from),
+    /// [`backing_up`](Self::backing_up) or
+    /// [`with_backup_group`](Self::with_backup_group), brings what it
+    /// requires of its own members with it.
+    #[must_use]
+    pub fn members_attested(mut self, policy: Policy) -> Self {
+        self.now.evidence = Some(policy);
+        self
+    }
+
     /// Has the application add a note to each request for a share
     /// (`SPEC.md`, 9.2): whatever the members' own checks
     /// ([`Member::approve`](crate::member::Member::approve)) want to see
@@ -510,7 +543,9 @@ impl Combiner {
 
     /// A channel to member `member` of a group, which must prove that
     /// group's key for the number. If this combiner runs in an enclave,
-    /// the member is shown the evidence for its identity key first.
+    /// the member is shown the evidence for its identity key first. If
+    /// the group's members are to show theirs, the member's is then
+    /// asked for and checked.
     fn channel(&self, holders: &Holders, member: u8) -> Result<Channel<Box<dyn Stream>>> {
         let key = holders
             .group
@@ -522,6 +557,14 @@ impl Combiner {
             let statement = vouch::statement(&channel, &self.identity, self.tee.as_deref())?;
             let request = [&[KIND_VOUCH][..], &statement.to_bytes()].concat();
             release::exchange(&mut channel, &request)?;
+        }
+        if let Some(policy) = &holders.evidence {
+            let statement = release::exchange(&mut channel, &[KIND_SHOW])?;
+            let statement = Attestation::from_bytes(&statement).map_err(|_| {
+                Error::InvalidInput("a member's evidence for its identity key cannot be read")
+            })?;
+            vouch::judge(&statement, policy, Some(key), channel.binding())
+                .map_err(|rejection| Error::Backend(Box::new(rejection)))?;
         }
         Ok(channel)
     }
@@ -1516,6 +1559,7 @@ impl fmt::Debug for Combiner {
             )
             .field("backing_up", &(self.task == Task::BackUp))
             .field("attested", &self.tee.is_some())
+            .field("members_attested", &self.now.evidence.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2098,6 +2142,80 @@ mod tests {
         // What is left with the members is the key that seals.
         enclave.delete(&key).unwrap();
         assert_eq!(setup.shares_held(), 3);
+    }
+
+    #[test]
+    fn members_that_show_evidence_are_dealt_to_and_asked() {
+        let setup = setup();
+        // A test process has no evidence to give, so a policy that asks
+        // for none lets the messages be checked.
+        let attested = |policy: Policy| {
+            let combiner = setup.combiner_as(&setup.combiner).members_attested(policy);
+            VirtualEnclave::new(combiner, setup.records.clone())
+        };
+        let enclave = attested(Policy::new());
+        let key = name("key");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let signature = enclave.sign(&key, b"message").unwrap();
+        soft::verify(
+            SigAlgorithm::MlDsa87,
+            &info.public_key,
+            b"message",
+            &signature,
+        )
+        .unwrap();
+        let held = setup.shares_held();
+
+        // A combiner that wants members in hardware-protected enclaves
+        // gives these none and asks them nothing.
+        let hardware = Policy::at_least(enclaveme_core::Level::Hardware).any_measurement();
+        let enclave = attested(hardware);
+        assert!(matches!(
+            enclave.sign(&key, b"message"),
+            Err(Error::QuorumUnavailable { have: 0, need: 2 })
+        ));
+        assert!(
+            enclave
+                .generate(&name("other"), SIG, &KeyPolicy::new())
+                .is_err()
+        );
+        assert_eq!(setup.shares_held(), held);
+    }
+
+    #[test]
+    fn a_member_that_cannot_show_evidence_is_not_counted() {
+        let setup = setup_with(Policy::new(), |member| match member.number() {
+            3 => member.showing(Arc::new(crate::member::testing::Silent)),
+            _ => member,
+        });
+        let attested = || {
+            let combiner = setup
+                .combiner_as(&setup.combiner)
+                .members_attested(Policy::new());
+            VirtualEnclave::new(combiner, setup.records.clone())
+        };
+
+        // Making a key needs every member, and one is not what is asked.
+        assert!(matches!(
+            attested().generate(&name("key"), SIG, &KeyPolicy::new()),
+            Err(Error::Refused { .. })
+        ));
+        assert_eq!(setup.shares_held(), 0);
+
+        // A combiner that asks for no evidence makes it.
+        let key = name("key");
+        setup
+            .enclave()
+            .generate(&key, SIG, &KeyPolicy::new())
+            .unwrap();
+
+        // Two members show theirs, which is enough to use it.
+        attested().sign(&key, b"message").unwrap();
+        setup.set_down(&[1]);
+        assert!(matches!(
+            attested().sign(&key, b"message"),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
     }
 
     #[test]

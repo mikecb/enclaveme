@@ -14,7 +14,7 @@ implemented. So far there are twelve:
 5. Groups of parties, getting each party its share, and their acceptances.
 6. A key held by a group: made, used and removed by a combiner.
 7. An identity key vouched for by the evidence of the enclave that holds
-   it.
+   it, by either end of a channel.
 8. Dealing a key again: refresh, and reshare to another group.
 9. Saying what a share is wanted for, so that a party can approve each
    use and hold to its role.
@@ -973,6 +973,8 @@ A party holds:
   application checks: one on the sender, one on each release;
 - its **role**, and the groups its keys may move to (9.4);
 - optionally, the **combiner's identity key**;
+- optionally, the **compute enclave** it runs in, whose evidence it shows
+  for its own identity key when asked (7.4);
 - any number of shares, at most one for each dealing, each kept with its
   dealing;
 - the latest version it was told of each of its combiner's states
@@ -1032,8 +1034,18 @@ Otherwise a request is `kind` ‖ body:
 | `07` | Which version of a state do you hold | as 11.8 | as 11.8 |
 | `08` | Which keys do you hold shares of | as 12.9 | as 12.9 |
 | `09` | Which dealings of this key do you hold | as 12.9 | as 12.9 |
+| `0a` | Show me the evidence for your identity key | empty | as 7.4 |
 
 Any other `kind` is answered with `01`.
+
+**What the combiner may require of a party.** The combiner always knows
+a party by its identity key, from the group. It may require evidence as
+well: a policy for the parties' evidence, one for each group it reaches.
+Then on every channel to a party of that group, after vouching for its
+own key if it does, and before any other request, it sends `0a` and
+checks the answer as 7.4 says. A party whose answer does not pass is
+treated as one that cannot be reached: it is sent nothing more and
+counts for nothing.
 
 **Release (`02`).** The party decides as in 2.3, step 3, with one
 difference: "the dealing" is whichever of its dealings has the id in the
@@ -1139,6 +1151,10 @@ been (10.5).
   says.
 - **A party keeps each share sealed by its own machine's enclave**, where
   it has one, and never writes it down unprotected.
+- **A combiner that requires the parties' evidence asks before
+  anything else** on each channel, a share above all (6.2). The policy
+  names the code and a level above none; one policy for a group names
+  what every party must be, not which party is on which machine.
 - **The combiner erases** the secret and the shares after every step that
   used them.
 
@@ -1198,9 +1214,9 @@ forgotten their shares, the ones that remain say nothing about the secret.
 ### 6.9 Encodings
 
 This section adds one message of its own, the `04` request; one status,
-`07`; and `06` as a possible answer to a `03` request. The `05` request is
-section 7's, status `08` is section 9's, and the `06` and `07` requests
-and status `09` are section 11's.
+`07`; and `06` as a possible answer to a `03` request. The `05` and `0a`
+requests are section 7's, status `08` is section 9's, and the `06` and
+`07` requests and status `09` are section 11's.
 What the combiner and the parties store is their own business and is not
 part of the protocol. This implementation's combiner keeps the record of
 10.9, which holds nothing secret.
@@ -1210,13 +1226,16 @@ part of the protocol. This implementation's combiner keeps the record of
 ### 7.1 What it does
 
 An identity key (3.2) says who is at the other end of a channel. It does
-not say what code they run or where. Here the initiator of a channel adds
+not say what code they run or where. Here either end of a channel adds
 that: it shows the hardware's evidence that its identity key is held
 inside an enclave, made for this very channel.
 
-The responder can then know the initiator by what it is, with no need to
-have been told its key in advance. That is what an enclave needs whose
-keys last only as long as it runs.
+When the initiator vouches (7.3), the responder can know it by what it
+is, with no need to have been told its key in advance. That is what an
+enclave needs whose keys last only as long as it runs. When the
+responder vouches (7.4), on the initiator's request, the initiator
+learns what the responder runs as well as who it is: the responder is
+always known by its key (3.3).
 
 ### 7.2 The statement
 
@@ -1263,7 +1282,42 @@ Being vouched for lasts as long as the channel and applies to nothing
 else. For that long the responder keeps what the evidence showed, for
 whatever it decides later on the same channel.
 
-### 7.4 Rules for using it
+### 7.4 The other way: the responder vouches
+
+**1.** The initiator asks with one request. 6.2 gives it the kind `0a`,
+with an empty body. A responder answers it only for an initiator it
+would answer anything else for: evidence can say which machine the
+responder is on, and hardware makes it slowly.
+
+**2.** The responder makes an attestation of its own identity key with
+the channel's binding (3.9) as the nonce, carrying the hardware's
+evidence if it runs in a TEE, and answers:
+
+| `status` | Body | Meaning |
+|---|---|---|
+| `00` | the attestation (2.2) | The statement for the responder's identity key on this channel |
+| `01` | none | The request could not be read |
+| `06` | none | The responder itself failed, for example its hardware gave no evidence |
+| `07` | none | The responder does not answer this initiator (6.2) |
+
+A responder that does not run in a TEE answers `00` with no evidence in
+the attestation. A responder that does not know the request answers
+`01`.
+
+**3.** The initiator refuses the responder unless every one of these
+holds, in this order:
+
+1. The answer is `00` and the attestation can be read.
+2. It passes verification (`enclaveme-verify`) against the initiator's
+   policy for the responder, with the policy's nonce set to the binding
+   the initiator computes for itself from its end of the channel.
+3. It is of an ML-DSA-87 signing key, and that key is the identity key
+   the responder proved in opening this channel: the one the initiator
+   expected (3.3).
+
+As in 7.3, it lasts as long as the channel and applies to nothing else.
+
+### 7.5 Rules for using it
 
 - **The code that vouches must keep the key inside.** The enclave makes
   its identity key itself, holds it in its protected memory, and never
@@ -1273,9 +1327,11 @@ whatever it decides later on the same channel.
 - **The policy must be worth passing.** It names a level above none and
   the code. An attestation with no evidence passes a policy that asks for
   nothing, and proves nothing.
-- **Vouch once on each channel**, before the requests that need it.
+- **Vouch once on each channel**, before the requests that need it. An
+  initiator that requires the responder's evidence asks for it before
+  it sends anything that the evidence is to protect.
 
-### 7.5 Why it holds
+### 7.6 Why it holds
 
 The hardware signs the measurement of the code together with a digest of
 the statement: the label, the key and the nonce. Evidence that verifies
@@ -1288,7 +1344,7 @@ or kept from an earlier one, carries another nonce and is refused.
 
 **The other end is that code.** The initiator proved in the TLS handshake
 that it holds the private half of the identity key, and the code the
-evidence names keeps that half inside the enclave (7.4). So whatever
+evidence names keeps that half inside the enclave (7.5). So whatever
 arrives on this channel comes from that code, running in that place, now.
 
 Someone who took an identity key out of an enclave by some other means
@@ -1296,14 +1352,23 @@ could open channels with it, but could not vouch: fresh evidence for the
 stolen key and a new channel's binding can only be made by the hardware,
 for code that asks, and the accepted code asks only for its own key.
 
-### 7.6 What it does not give
+**The same holds the other way.** Both ends get the same binding, and
+the responder proved its key in the TLS handshake as the initiator did.
+A statement cannot be turned round: each is about the key of the end
+that made it, and the end that checks it requires the other end's key.
+Evidence a responder showed on one channel is refused on any other, so
+a responder that is not the accepted code cannot pass on what one that
+is showed.
+
+### 7.7 What it does not give
 
 - **It does not say whose enclave it is.** Any machine that runs the
   accepted code in an accepted place passes. A protocol that cares which
   one uses the identity key as well, looks at what else the evidence says
   about the place (6.2), or has the code decide whom it serves.
-- **It is one-way.** Only the initiator vouches. A responder is still
-  known by its identity key alone.
+- **Each end asks on its own.** The initiator vouches when it chooses;
+  the responder when asked. Neither is done unless the protocol that uses
+  this one does it.
 - **It inherits the verifier's limits**: no revocation checks, a firmware
   version and later measurements that it reports but does not judge, and
   a measurement that for a VM may cover only its firmware

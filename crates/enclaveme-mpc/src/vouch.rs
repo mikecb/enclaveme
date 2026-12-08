@@ -2,11 +2,13 @@
 //! section 7.
 //!
 //! An [`Identity`] says who is at the other end of a [`Channel`]. It does
-//! not say what code they run or where. The side that opened the channel
-//! adds that with [`statement`]: an attestation that its identity key is
-//! held in the enclave it runs in, made for this channel. The other side
-//! judges it with [`check`], and can then know the caller by what it is,
-//! without having been told its key beforehand.
+//! not say what code they run or where. Either side can add that with
+//! [`statement`]: an attestation that its identity key is held in the
+//! enclave it runs in, made for this channel. The other side judges it
+//! with [`check`]. The side that opened the channel can then be known by
+//! what it is, without having been told its key beforehand; the side that
+//! accepted it, which is always known by its key, can show what it runs
+//! as well (7.3).
 //!
 //! [`Combiner`](crate::combiner::Combiner) and
 //! [`Member`](crate::member::Member) do both for themselves.
@@ -30,25 +32,32 @@ use crate::channel::{Channel, Identity};
 /// The statement that `identity`'s key is held in this place, made for
 /// `channel`, with the evidence of `tee` if this process runs in one.
 ///
-/// `identity` must be the one this side proved when it opened the channel.
+/// `identity` must be the one this side proved in opening or accepting
+/// the channel.
 pub fn statement<S: Read + Write>(
     channel: &Channel<S>,
     identity: &Identity,
     tee: Option<&dyn ComputeEnclave>,
 ) -> Result<Attestation> {
-    let mut attestation = Attestation::of_signing_key(
-        SigAlgorithm::MlDsa87,
-        identity.public_key(),
-        channel.binding(),
-    );
+    make(identity, channel.binding(), tee)
+}
+
+/// [`statement`], for the channel with this binding.
+pub(crate) fn make(
+    identity: &Identity,
+    binding: &[u8],
+    tee: Option<&dyn ComputeEnclave>,
+) -> Result<Attestation> {
+    let mut attestation =
+        Attestation::of_signing_key(SigAlgorithm::MlDsa87, identity.public_key(), binding);
     if let Some(tee) = tee {
         attestation.evidence = Some(tee.attest(&attestation.report_data())?);
     }
     Ok(attestation)
 }
 
-/// Judges a statement that arrived over `channel` from the side that
-/// opened it (7.3, step 2).
+/// Judges a statement that arrived over `channel` from the other side
+/// (7.3, step 2, and 7.4, step 2).
 ///
 /// On success the other end of this channel is code and a place that
 /// `policy` accepts, for as long as the channel lasts.
@@ -125,6 +134,21 @@ mod tests {
         let attestation = statement(&near, &caller, None).unwrap();
         assert_eq!(
             check(&far, &attestation, &Policy::new()).unwrap_err(),
+            Rejection::Mismatch
+        );
+    }
+
+    #[test]
+    fn the_side_that_accepted_can_vouch_too() {
+        let (caller, answerer) = (identity(), identity());
+        let (near, far) = pair(Some(&caller), &answerer);
+        let attestation = statement(&far, &answerer, None).unwrap();
+        check(&near, &attestation, &Policy::new()).unwrap();
+
+        // Sent back the other way, it is about the wrong key.
+        let attestation = statement(&near, &caller, None).unwrap();
+        assert_eq!(
+            check(&near, &attestation, &Policy::new()).unwrap_err(),
             Rejection::Mismatch
         );
     }
