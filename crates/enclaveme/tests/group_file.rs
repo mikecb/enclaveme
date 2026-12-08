@@ -798,3 +798,63 @@ fn an_old_copy_of_the_combiners_disk_is_brought_up_to_date_and_its_state_refused
         Err(Error::RolledBack)
     ));
 }
+
+#[test]
+fn a_rebuild_finds_the_keys_backup_again() {
+    let machines = Machines::new();
+    let files = machines.dirs[4].path();
+    let combiner = machines.plain_combiner();
+    let locals: Vec<&Enclave> = machines.members.iter().collect();
+    let backup_dirs: Vec<TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let backup_machines: Vec<Enclave> = backup_dirs.iter().map(|d| machine(d.path())).collect();
+    let backup_locals: Vec<&Enclave> = backup_machines.iter().collect();
+    let backup = files.join("backup.toml");
+    start_group(
+        &backup,
+        &backup_locals,
+        "role = \"recovery\"",
+        &combiner,
+        |local| mpc::Member::open(local, &backup).unwrap(),
+    );
+    let file = files.join("group.toml");
+    start_group(&file, &locals, "", &combiner, |local| {
+        let member = mpc::Member::open(local, &file).unwrap();
+        member.moving_to(&backup).unwrap()
+    });
+    let local = &machines.combiner;
+    let enclave = mpc::connect(local, &file).unwrap();
+    let key = enclave.signing_key("release").unwrap();
+    let blob = enclave.seal(b"api token").unwrap();
+    mpc::backup(local, &file, &backup).unwrap();
+    let shares =
+        |dirs: &[TempDir]| -> Vec<usize> { dirs.iter().map(|dir| shares_in(dir.path())).collect() };
+    assert_eq!(shares(&backup_dirs), [2, 2, 2]);
+    drop(enclave);
+
+    // The combiner's disk is lost, and its records are made again with
+    // the backup's group asked too.
+    put_back(machines.dirs[3].path(), &[]);
+    let done = mpc::rebuild_with_backups(local, &file, &[&backup]).unwrap();
+    assert!(done.is_complete(), "{:?}", done.failed);
+    assert_eq!(done.rebuilt.len(), 2);
+    // Each machine of both groups holds one share of the key and one of
+    // what seals: new ones, with the old forgotten.
+    assert_eq!(shares(&machines.dirs[..3]), [2, 2, 2]);
+    assert_eq!(shares(&backup_dirs), [2, 2, 2]);
+
+    // The records name the backup again: the key cannot be deleted
+    // until it is forgotten.
+    let enclave = mpc::connect(local, &file).unwrap();
+    let again = enclave.signing_key("release").unwrap();
+    assert_eq!(again.public_key().as_bytes(), key.public_key().as_bytes());
+    assert_eq!(*enclave.unseal(&blob).unwrap(), *b"api token");
+    assert!(matches!(
+        enclave.delete_key("release"),
+        Err(Error::InvalidInput(_))
+    ));
+    let done = mpc::rebuild_with_backups(local, &file, &[&backup]).unwrap();
+    assert_eq!((done.current.len(), done.rebuilt.len()), (2, 0));
+    mpc::forget_backup(local, &backup).unwrap();
+    assert_eq!(shares(&backup_dirs), [0, 0, 0]);
+    enclave.delete_key("release").unwrap();
+}

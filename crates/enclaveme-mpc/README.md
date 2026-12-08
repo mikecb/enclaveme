@@ -256,7 +256,9 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   that is missing is made, one that names forgotten shares is brought up
   to date, and one whose key was deleted is removed. It needs *t*
   members. A key is not made again under a name the members hold:
-  rebuild instead.
+  rebuild instead. A combiner `with_backup_group` asks a backup's members
+  the same, and makes again each backup they hold that the record does
+  not name.
 - **Known by evidence alone, the combiner is any machine that runs the
   named code** in a good enough place, whoever operates it. A combiner in
   an enclave shows each member the evidence for its identity key on every

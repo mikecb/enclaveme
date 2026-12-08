@@ -1842,10 +1842,10 @@ does not give":
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
 - **The combiner's records are not backed up by this.** While the
-  holding group is there they are made again from its members (7.13).
-  When it is lost too, the application's copy is all that says what the
-  backup's shares are of. Asking the backup's members as 7.13 asks the
-  holding group's would close this.
+  holding group is there they are made again from its members, and the
+  backups from the backup's members (7.13). When the holding group is
+  lost too, the application's copy is all that says what the backup's
+  shares are of.
 - **A restore does not reach the group that was lost.** Its machines are
   not asked to forget. If they were out of reach and not gone, *t* of
   them still hold the key.
@@ -2036,6 +2036,40 @@ that names its group as a backup's holder is not rebuilt as the key's.
 A record naming another group is taken as one from before a reshare to
 this one, and brought up to date.
 
+Decision: **a backup is found from its members, and made again.** A
+combiner `with_backup_group` (`enclaveme::mpc::rebuild_with_backups`)
+asks each backup group's members the same `09` question. Where *t* of
+them hold a dealing of a key, the key had a backup there. If the record
+names that dealing, it is kept; if not, as for a record made from
+nothing, the backup is made again exactly as `backup` makes it: the
+secret is collected from the holding group as "deal again" to the backup
+group, its public key checked against the record's, and dealt to the
+backup's members, with everything they held retired first and forgotten
+after. Where every member of the backup group answered and none holds a
+usable dealing, the key has no backup there and a stale record's backup
+is struck off. So a key made after the last backup, or whose backup was
+forgotten, is not given one.
+
+- **Why not adopt the dealing the backup's members report.** A dealing
+  carries no public key, so nothing outside the backup's *t* members
+  could check that it is of the key's secret. A record built on their
+  word could make a later restore bring back a different key, which
+  would only show when the holding group is already gone. Dealing again
+  costs one more collection from the holding group, and ends with a
+  backup known to be whole, as 7.11 requires of every backup.
+- **Why not make a backup for every key.** A key with no backup may be
+  one made after the last backup, or one whose backup was forgotten on
+  purpose. The backup's members are the record of which keys had one.
+- **Making a backup forgets what no record names.** `backup` now asks
+  the backup's members what they hold of each key first, and retires
+  whatever the record does not name. Run after a rebuild that did not
+  ask them, it replaces the old backup and has it forgotten, instead of
+  leaving shares of the key with them that no record lists.
+- **Asked only when told.** Backup groups are kept switched off, so
+  `rebuild` does not ask them; `rebuild_with_backups` is for after a
+  loss, and needs *t* of each backup's members to answer before anything
+  changes, and all of them to make a backup again.
+
 Decision: **rebuilding gives back keys, not states.** The key that seals
 comes back, so a `State` that is still on the disk opens; whether it is
 the latest is still for the members' versions to say (7.12). A lost state
@@ -2058,9 +2092,9 @@ a rebuild and loses nothing, and a rolled-back `State` is still refused.
 What this step leaves open, each written into the specification's "what
 it does not give":
 
-- **Backups are not found.** A record made from nothing names no backup.
-  Make the backup again; the old backup group's shares are of a dealing
-  no record names until its members are asked as well.
+- **A backup is found only in the groups the combiner is told of**, and
+  *t* of a backup's members can hide it, or have one made where there was
+  none; they hold the key either way.
 - **States are not brought back.**
 - **The members' word for which keys exist**, as above, where no record
   survives.
@@ -2366,11 +2400,11 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    Records made again from the members (7.13): after the combiner's disk
    is lost or put back from an older copy, the members say which keys and
    dealings they hold and the records are rebuilt, with rolled-back
-   states still refused.
+   states still refused, and each key's backup found from the backup's
+   members and made again.
    That is all of Track A. *Left open*, in the order they would help
    most: a ready-made check for signed approvals; members that show their
-   own evidence; backups found from their members as well (7.11 to
-   7.13).
+   own evidence.
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2485,6 +2519,7 @@ PQ Threshold mode.
 | 78 | Rebuilding the combiner's records | The members are the authority on which dealings exist; they say which keys (`08`) and which dealings (`09`) they hold. A record is current if *t* hold its dealing and it lists every other usable one; otherwise the key is put together as "deal again" to the group and dealt again, with everything else found retired; it is gone if every member answered and none is usable. Needs *t* members (7.13) |
 | 79 | Rebuilt keys | Must keep the public key of any record that survives, or the record is left alone. Making a key is refused with `KeyExists` when *t* members hold a dealing of its context, so no second secret is made under one context (7.13) |
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
+| 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
 
 ## 15. Open questions
 

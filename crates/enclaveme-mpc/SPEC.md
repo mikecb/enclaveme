@@ -1716,8 +1716,13 @@ group (9.4).
 **2.** It deals the secret with the backup group's *t* and *n* and the
 same context: a new dealing, B.
 
-**3.** It adds the id of B to the retired dealings and writes the record,
-before any share of B leaves (8.3, step 3).
+**3.** It asks every party of the backup group which dealings with the
+key's context it holds (`09`, 12.3). It adds the id of B, and of every
+dealing it is told of that the record does not name as in use or as a
+backup, to the retired dealings, and writes the record, before any share
+of B leaves (8.3, step 3). A dealing found this way is a backup that no
+record named, as after 12.4 made a record from nothing; it is forgotten
+in step 7.
 
 **4.** It gives each party of the backup group its share of B (6.3, step
 3).
@@ -1790,9 +1795,10 @@ first.
   first time.
 - **Keep a copy of the combiner's records with the backup**, taken after
   the backup was made. While *t* of the holding group's parties are left,
-  section 12 makes the records again from them. When the holding group is
-  lost too, a backup without a record is shares that nobody knows the use
-  of. Keys made after the copy are not in it.
+  section 12 makes the records again from them, and finds the backups
+  when the backup groups are asked too (12.4, step 7). When the holding
+  group is lost too, a backup without a record is shares that nobody
+  knows the use of. Keys made after the copy are not in it.
 - **A key made after a backup has none** until the backup is made again.
   A restore leaves such a key as it is, brings back the others, and says
   that something was left.
@@ -1830,8 +1836,9 @@ as a backup afterwards (8.6).
   combiner.
 - **Nothing for the combiner's records.** They are not secret, and they
   are not backed up by this. Section 12 makes them again from the holding
-  group's parties; to restore from the backup after the holding group is
-  lost, the application keeps a copy.
+  group's parties, and the backups with them from the backup groups'; to
+  restore from the backup after the holding group is lost, the
+  application keeps a copy.
 - **The group that held the key is not told to forget.** If its parties
   are not gone but only out of reach, *t* of them still hold the key
   afterwards. Wipe any that turn up (8.5).
@@ -2067,6 +2074,11 @@ is missing is made, one that is out of date is replaced, and one whose
 key is gone is removed. The parties are the authority on which dealings
 exist; the combiner's storage is a copy of what they told it.
 
+The parties of a backup group (section 10) can be asked the same
+questions. Where *t* of them hold a dealing of a key, the key has a
+backup there, and if the record does not name it the backup is made
+again.
+
 The parties are asked only what they hold already. Each dealing is public
 (1.6), so they reveal nothing secret: only which keys exist, by their
 contexts. The questions are behind the sender rule like any other
@@ -2095,27 +2107,34 @@ holds shares by their dealing (8.5). The combiner sorts that out (12.4).
 
 ### 12.4 Rebuilding a record
 
-The combiner works with one group, the one that holds the key. For each
-context it was told of by `08`, and each record it has:
+The combiner works with one group, the one that holds the key, and with
+any groups it is told hold backups of the keys. For each context it was
+told of by `08`, and each record it has:
 
 **1.** It sends a `09` request with the context to every party, and needs
-answers from *t* of them. A dealing is **usable** if it has the group's
-*t* and *n*, and at least *t* parties said they hold it.
+answers from *t* of them. A dealing is **usable** by a group if it has
+the group's *t* and *n*, and at least *t* of the group's parties said
+they hold it. It sends the same request to every party of each backup
+group, and needs answers from that group's *t*. Nothing has changed if
+too few answer.
 
 **2.** If it has a record, the record names this group, the record's
 dealing is usable, and every other usable dealing is among the record's
-retired dealings, the record is **current**. Nothing changes.
+retired dealings, the holding group's part of the record is **current**.
+It goes on at step 7.
 
 **3.** If no dealing is usable:
 
 - if the record names another group, that group may hold the key, and
   nothing changes here;
-- if the record names a backup, the key is to be restored from that
-  (10.4), and nothing changes here;
+- if the record names a backup, or a backup group holds a dealing it
+  can use, the key is to be restored from that (10.4), and nothing
+  changes here;
 - if every party answered, the key is **gone**: fewer than *t* shares of
   any dealing of it are left (6.5). The combiner sends a `04` request for
   every dealing found, and for those the record named, to every party,
-  and removes the record;
+  and the same for what each backup group's parties hold, and removes
+  the record;
 - otherwise the parties that did not answer may hold it, and nothing
   changes.
 
@@ -2141,6 +2160,31 @@ up (8.4).
 If a party does not take D′, the record names the dealing the secret came
 from, which *t* parties hold. The key can be used, and the next refresh
 replaces it.
+
+**7.** For each backup group, from what its parties said in step 1:
+
+- if the record names a backup this group holds and its dealing is
+  usable by the group, the backup is **current**. Any other dealing its
+  parties hold that the record does not list is retired and cleared up;
+- if no dealing is usable by the group and some of its parties did not
+  answer, they may hold it, and the backup on the record, if any, is
+  kept;
+- if no dealing is usable and every party answered, the key has no
+  backup here. A backup the record names here is struck off, and its
+  dealing and anything else the parties hold are retired and cleared up;
+- otherwise the parties hold a backup the record does not name, and it
+  is **made again** as in 10.3, steps 1 to 7, from the dealing the
+  record now names: the secret is collected from the holding group as
+  "deal again" to the backup group (9.2), its public key checked as in
+  step 5, and dealt to the backup group as a new dealing B. Every dealing
+  the parties said they hold is retired with B before any share of B
+  leaves. If they all take B it is the group's backup, and whatever
+  backup the record named there before is retired.
+
+The record is current if the holding group's part was and no backup
+changed. A backup that could not be made again leaves the record as the
+steps before left it, and the key is reported as failed, to be tried
+again.
 
 ### 12.5 Making a key that already exists
 
@@ -2170,10 +2214,15 @@ a key needs every party (6.3).
   A record that names this group as holding a backup of the key is not
   rebuilt: the backup's shares would become the key's, and the record
   would forget the group that holds it.
-- **Backups.** A record that is found names its backups and keeps them. A
-  record made from nothing names none, and the backup group still holds
-  shares of a dealing nobody remembers. Make the backup again, and have
-  the old one forgotten by its parties.
+- **Backups.** Rebuild with the backup groups after a loss. A record made
+  from nothing names no backup, and only asking the backup's parties
+  (step 7) finds it; a rebuild without them leaves their shares unnamed
+  until the backup is made again (10.3, step 3). The backup's parties
+  must be running, all of them for a backup to be made again, and the
+  holding group's parties must know their group (9.4), as when the
+  backup was first made. Asking them costs a `09` request to each at
+  every rebuild, so rebuild with the holding group alone at a start, and
+  with the backup groups after a loss.
 - **States are not rebuilt** (section 11). The parties remember a state's
   version and never its value. A state that was lost stays lost, and an
   older copy is still refused after the records are rebuilt.
@@ -2213,6 +2262,20 @@ leaves, as in 8.6.
 have its public key (step 5). What was used under that key, signatures
 and ciphertexts and sealed data, is still the key's.
 
+**A backup that is found is the key's.** It is not taken on its
+parties' word: no public key can be checked against a dealing, so a
+dealing *t* of them report could be of any secret. It is made again
+from the holding group's shares, whose secret has the record's public
+key (step 5), and what the parties held is forgotten, as when a backup
+is made again (10.3). What its parties report decides only whether the
+key gets a backup there, and *t* of them could already restore the key
+or refuse to.
+
+**A backup that was forgotten is not brought back.** It was forgotten
+once *n* − *t* + 1 of its parties had forgotten its shares (10.5), so
+none is usable, and a key made after the backup has none there either.
+Neither is given one.
+
 **Rolled-back state stays refused.** Rebuilding touches only the records
 of keys. It brings back the key that seals, so a state that was kept
 unseals; whether it is the latest is section 11's, and is decided by the
@@ -2228,9 +2291,13 @@ parties' versions as before.
   a dealing it alone holds is not usable.
 - **Nothing when the group is gone.** Fewer than *t* parties that answer
   rebuild nothing. A backup then needs a copy of the records (10.6).
-- **Backups are not found.** A record made from nothing names no backup
-  (12.6). The backup's parties could be asked the same questions; that
-  is not done yet.
+- **Backups the combiner is not told of.** A backup is found only in the
+  groups the combiner is given, and only where *t* of their parties
+  answer and hold it.
+- **The backup's parties' word for whether there is one.** *t* of them
+  can hide a backup, and the key is given none there; they could already
+  forget their shares. They can also have a backup made where there was
+  none; it is of the key, which they could already restore.
 - **States are not brought back** (12.6).
 - **It notices more than it protects.** Whoever controls the combiner's
   storage can still delete it, and stop the keys being used until they

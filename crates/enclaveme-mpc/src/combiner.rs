@@ -301,6 +301,9 @@ pub struct Combiner {
     now: Holders,
     /// A group whose keys are being moved to this one, or backed up by it.
     former: Option<Holders>,
+    /// Groups that hold backups of this group's keys, whose backups a
+    /// rebuild finds and makes again (12.4, step 7).
+    backups: Vec<Holders>,
     /// What `renew` does.
     task: Task,
     /// What the application adds to each request for a share.
@@ -337,6 +340,7 @@ impl Combiner {
                 dial: Box::new(move |member| Ok(Box::new(dial(member)?) as Box<dyn Stream>)),
             },
             former: None,
+            backups: Vec::new(),
             task: Task::Move,
             note: None,
             identity,
@@ -414,6 +418,30 @@ impl Combiner {
         self
     }
 
+    /// This combiner, also reaching the group that `backup` is for: one
+    /// that holds backups of this combiner's group's keys.
+    ///
+    /// Only [`VirtualEnclave::rebuild`](SeededKeys::rebuild) uses it
+    /// (`SPEC.md`, 12.4, step 7). For each key it asks the backup's
+    /// members which dealings of it they hold. Where they hold one that
+    /// the threshold of them could use and the record does not name, the
+    /// key's backup is made again, as
+    /// [`backing_up`](Self::backing_up) makes it, and what they held is
+    /// forgotten. A record made from nothing gets its backup back this
+    /// way. A key whose backup's members hold nothing usable has no
+    /// backup there, and is given none.
+    ///
+    /// The members of this combiner's group must know the backup's
+    /// group ([`Member::moving_to`](crate::member::Member::moving_to)),
+    /// the threshold of the backup's members must answer, and every one
+    /// of them must be running for a backup to be made again. Call it
+    /// once for each group that holds backups.
+    #[must_use]
+    pub fn with_backup_group(mut self, backup: Combiner) -> Self {
+        self.backups.push(backup.now);
+        self
+    }
+
     /// This combiner, for a group whose backups are to be forgotten.
     ///
     /// [`VirtualEnclave::renew`](SeededKeys::renew) then has this
@@ -475,7 +503,9 @@ impl Combiner {
 
     /// The groups this combiner reaches.
     fn everyone(&self) -> impl Iterator<Item = &Holders> {
-        core::iter::once(&self.now).chain(&self.former)
+        core::iter::once(&self.now)
+            .chain(&self.former)
+            .chain(&self.backups)
     }
 
     /// A channel to member `member` of a group, which must prove that
@@ -635,9 +665,14 @@ impl Combiner {
     /// Gives every member of this combiner's group its share (6.3, step
     /// 3). The error is that of the first member that did not take one.
     fn deliver(&self, dealing: &Dealing, shares: &[Share]) -> Result<()> {
+        self.deliver_to(&self.now, dealing, shares)
+    }
+
+    /// Gives every member of a group its share.
+    fn deliver_to(&self, holders: &Holders, dealing: &Dealing, shares: &[Share]) -> Result<()> {
         shares.iter().try_for_each(|share| {
-            let mut channel = self.channel(&self.now, share.party())?;
-            self.now
+            let mut channel = self.channel(holders, share.party())?;
+            holders
                 .group
                 .deliver_as(&mut channel, dealing, share, &[KIND_TAKE])
                 .map(drop)
@@ -666,17 +701,17 @@ impl Combiner {
         gone
     }
 
-    /// Asks every member of this combiner's group which dealings with this
-    /// context it holds shares of (12.4).
-    fn survey(&self, context: &[u8]) -> Result<Survey> {
+    /// Asks every member of a group which dealings with this context it
+    /// holds shares of (12.4).
+    fn survey(&self, holders: &Holders, context: &[u8]) -> Result<Survey> {
         if context.len() > MAX_CONTEXT_LEN {
             return Err(Error::InvalidInput("the context is too long"));
         }
         let request = [&[KIND_DEALINGS][..], context].concat();
         let mut answered = 0;
         let mut found: Vec<Found> = Vec::new();
-        for member in 1..=self.now.group.parties() {
-            let Ok(mut channel) = self.channel(&self.now, member) else {
+        for member in 1..=holders.group.parties() {
+            let Ok(mut channel) = self.channel(holders, member) else {
                 continue;
             };
             let Ok(answer) = release::exchange(&mut channel, &request) else {
@@ -750,7 +785,7 @@ impl SeedSource for Combiner {
         let group = &self.now.group;
         // A member that does not answer will not take a share either, and
         // the delivery below says why.
-        let survey = self.survey(context)?;
+        let survey = self.survey(&self.now, context)?;
         if survey.usable(group).next().is_some() {
             return Err(Error::KeyExists);
         }
@@ -848,6 +883,10 @@ impl SeedSource for Combiner {
     ///
     /// The key is gone if every member answered and no dealing is held by
     /// the threshold of them, and the record names no backup.
+    ///
+    /// Then, for each group [`with_backup_group`](Combiner::with_backup_group),
+    /// the key's backup there is found and, if the record does not name
+    /// it, made again (12.4, step 7).
     fn rebuild(
         &self,
         context: &[u8],
@@ -856,6 +895,11 @@ impl SeedSource for Combiner {
         save: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<Rebuild> {
         self.plain("rebuilding records while moving or backing up keys")?;
+        if self.backups.iter().any(|backup| backup.id == self.now.id) {
+            return Err(Error::InvalidInput(
+                "a backup has to be held by another group than the key",
+            ));
+        }
         let kept = stored
             .map(|stored| self.record(context, stored))
             .transpose()?;
@@ -868,19 +912,29 @@ impl SeedSource for Combiner {
             ));
         }
         let group = &self.now.group;
-        let survey = self.survey(context)?;
+        let survey = self.survey(&self.now, context)?;
         if survey.answered < group.threshold() {
             return Err(Error::QuorumUnavailable {
                 have: survey.answered,
                 need: group.threshold(),
             });
         }
+        // What the backups' members hold, asked before anything changes.
+        let mut backups = Vec::with_capacity(self.backups.len());
+        for holders in &self.backups {
+            let survey = self.survey(holders, context)?;
+            if survey.answered < holders.group.threshold() {
+                return Err(Error::QuorumUnavailable {
+                    have: survey.answered,
+                    need: holders.group.threshold(),
+                });
+            }
+            backups.push((holders, survey));
+        }
 
         // The record is current if the members can use the dealing it
         // names and it lists every other they could.
-        if let Some(kept) = &kept
-            && kept.group == self.now.id
-        {
+        let current = kept.as_ref().is_some_and(|kept| {
             let in_use = kept.dealing.id();
             let named = survey
                 .usable(group)
@@ -889,110 +943,30 @@ impl SeedSource for Combiner {
                 let id = found.dealing.id();
                 id == in_use || kept.retired.contains(&id)
             });
-            if named && listed {
-                return Ok(Rebuild::Current);
-            }
-        }
-
-        // Most held first; of those held as widely, the one the record
-        // names.
-        let named = kept.as_ref().map(|kept| kept.dealing.id());
-        let mut usable: Vec<&Found> = survey.usable(group).collect();
-        usable.sort_by_key(|found| {
-            (
-                core::cmp::Reverse(found.holders.len()),
-                Some(found.dealing.id()) != named,
-            )
+            kept.group == self.now.id && named && listed
         });
-        if usable.is_empty() {
-            // Another group may still hold it: this one cannot say.
-            if kept.as_ref().is_some_and(|kept| kept.group != self.now.id) {
-                return Err(Error::Store(
-                    "a stored key record is for a key another group holds".to_owned(),
-                ));
-            }
-            if kept.as_ref().is_some_and(|kept| !kept.backups.is_empty()) {
-                return Err(Error::Store(
-                    "the group holds no usable share of the key: restore it from its backup"
-                        .to_owned(),
-                ));
-            }
-            if survey.answered < group.parties() {
-                return Err(Error::QuorumUnavailable {
-                    have: survey.answered,
-                    need: group.parties(),
-                });
-            }
-            // What is left, fewer than the threshold hold.
-            let mut left: Vec<_> = survey.ids().collect();
-            if let Some(kept) = &kept {
-                left.push(kept.dealing.id());
-                left.extend(&kept.retired);
-            }
-            left.sort_unstable();
-            left.dedup();
-            self.forget_among(&self.now, &left);
-            return Ok(Rebuild::Gone);
-        }
 
-        let mut failure = None;
-        let mut collected = None;
-        for candidate in usable {
-            let purpose = Purpose::dealing_to(&self.now.id);
-            match self.collect(&self.now, &candidate.dealing, purpose) {
-                Ok(seed) => {
-                    collected = Some((seed, candidate.dealing.clone()));
-                    break;
-                }
-                Err(error) => failure = Some(error),
+        let mut record = match kept {
+            Some(kept) if current => kept,
+            kept => {
+                let Some(record) =
+                    self.rebuild_held(context, kept, &survey, &backups, found, save)?
+                else {
+                    return Ok(Rebuild::Gone);
+                };
+                record
             }
-        }
-        let Some((seed, source)) = collected else {
-            return Err(failure.unwrap_or(Error::QuorumUnavailable {
-                have: 0,
-                need: group.threshold(),
-            }));
         };
-        found(&seed)?;
-        let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
-        drop(seed);
 
-        // Everything else found, and whatever the old record named, is
-        // retired; so is the new dealing, until every member has it.
-        let mut retired: Vec<[u8; ID_LEN]> = survey.ids().collect();
-        let mut backups = Vec::new();
-        if let Some(kept) = kept {
-            retired.push(kept.dealing.id());
-            retired.extend(kept.retired);
-            backups = kept.backups;
+        let mut changed = !current;
+        for (holders, survey) in &backups {
+            changed |= self.rebuild_backup(context, &mut record, holders, survey, found, save)?;
         }
-        retired.push(dealing.id());
-        let source_id = source.id();
-        retired.retain(|id| *id != source_id);
-        retired.sort_unstable();
-        retired.dedup();
-        let mut record = Record {
-            group: self.now.id,
-            dealing: source,
-            backups,
-            retired,
-        };
-        // Written down before any share of it leaves.
-        save(&record.to_bytes()?)?;
-
-        let delivered = self.deliver(&dealing, &shares);
-        drop(shares);
-        if delivered.is_ok() {
-            let new = dealing.id();
-            record.retired.retain(|id| *id != new);
-            let replaced = core::mem::replace(&mut record.dealing, dealing).id();
-            record.retired.push(replaced);
-            save(&record.to_bytes()?)?;
-        }
-        if self.clear_up(&mut record) {
-            save(&record.to_bytes()?)?;
-        }
-        Ok(Rebuild::Rebuilt)
+        Ok(if changed {
+            Rebuild::Rebuilt
+        } else {
+            Rebuild::Current
+        })
     }
 
     /// Deals the secret again, to this combiner's group (8.3): a refresh
@@ -1053,6 +1027,21 @@ impl SeedSource for Combiner {
         let group = &self.now.group;
         let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
         drop(seed);
+
+        // A group that is to hold a backup may hold dealings of the key
+        // that no record names: a backup whose record was made again from
+        // nothing (12.6). They go on the record, to be forgotten.
+        if self.task == Task::BackUp {
+            let kept: Vec<_> = core::iter::once(&record.dealing)
+                .chain(record.backups.iter().map(|backup| &backup.dealing))
+                .map(Dealing::id)
+                .collect();
+            for id in self.survey(&self.now, context)?.ids() {
+                if !kept.contains(&id) && !record.retired.contains(&id) {
+                    record.retired.push(id);
+                }
+            }
+        }
 
         // Written down before any share of it leaves.
         record.retired.push(dealing.id());
@@ -1153,6 +1142,235 @@ impl Combiner {
             record.retired.push(id);
         }
         save(&record.to_bytes()?)
+    }
+
+    /// 12.4, steps 3 to 6: the record of a key whose record is missing or
+    /// not current, made again from what the group's members hold. `None`
+    /// if the key is gone.
+    fn rebuild_held(
+        &self,
+        context: &[u8],
+        kept: Option<Record>,
+        survey: &Survey,
+        backups: &[(&Holders, Survey)],
+        found: &mut dyn FnMut(&Seed) -> Result<()>,
+        save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Option<Record>> {
+        let group = &self.now.group;
+        // Most held first; of those held as widely, the one the record
+        // names.
+        let named = kept.as_ref().map(|kept| kept.dealing.id());
+        let mut usable: Vec<&Found> = survey.usable(group).collect();
+        usable.sort_by_key(|found| {
+            (
+                core::cmp::Reverse(found.holders.len()),
+                Some(found.dealing.id()) != named,
+            )
+        });
+        if usable.is_empty() {
+            // Another group may still hold it: this one cannot say.
+            if kept.as_ref().is_some_and(|kept| kept.group != self.now.id) {
+                return Err(Error::Store(
+                    "a stored key record is for a key another group holds".to_owned(),
+                ));
+            }
+            let backed_up = backups
+                .iter()
+                .any(|(holders, survey)| survey.usable(&holders.group).next().is_some());
+            if backed_up || kept.as_ref().is_some_and(|kept| !kept.backups.is_empty()) {
+                return Err(Error::Store(
+                    "the group holds no usable share of the key: restore it from its backup"
+                        .to_owned(),
+                ));
+            }
+            if survey.answered < group.parties() {
+                return Err(Error::QuorumUnavailable {
+                    have: survey.answered,
+                    need: group.parties(),
+                });
+            }
+            // What is left, fewer than the threshold hold.
+            let mut left: Vec<_> = survey.ids().collect();
+            if let Some(kept) = &kept {
+                left.push(kept.dealing.id());
+                left.extend(&kept.retired);
+            }
+            left.sort_unstable();
+            left.dedup();
+            self.forget_among(&self.now, &left);
+            for (holders, survey) in backups {
+                self.forget_among(holders, &survey.ids().collect::<Vec<_>>());
+            }
+            return Ok(None);
+        }
+
+        let mut failure = None;
+        let mut collected = None;
+        for candidate in usable {
+            let purpose = Purpose::dealing_to(&self.now.id);
+            match self.collect(&self.now, &candidate.dealing, purpose) {
+                Ok(seed) => {
+                    collected = Some((seed, candidate.dealing.clone()));
+                    break;
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        let Some((seed, source)) = collected else {
+            return Err(failure.unwrap_or(Error::QuorumUnavailable {
+                have: 0,
+                need: group.threshold(),
+            }));
+        };
+        found(&seed)?;
+        let (dealing, shares) = deal(&seed, group.threshold(), group.parties(), context)?;
+        drop(seed);
+
+        // Everything else found, and whatever the old record named, is
+        // retired; so is the new dealing, until every member has it.
+        let mut retired: Vec<[u8; ID_LEN]> = survey.ids().collect();
+        let mut backups = Vec::new();
+        if let Some(kept) = kept {
+            retired.push(kept.dealing.id());
+            retired.extend(kept.retired);
+            backups = kept.backups;
+        }
+        retired.push(dealing.id());
+        let source_id = source.id();
+        retired.retain(|id| *id != source_id);
+        retired.sort_unstable();
+        retired.dedup();
+        let mut record = Record {
+            group: self.now.id,
+            dealing: source,
+            backups,
+            retired,
+        };
+        // Written down before any share of it leaves.
+        save(&record.to_bytes()?)?;
+
+        let delivered = self.deliver(&dealing, &shares);
+        drop(shares);
+        if delivered.is_ok() {
+            let new = dealing.id();
+            record.retired.retain(|id| *id != new);
+            let replaced = core::mem::replace(&mut record.dealing, dealing).id();
+            record.retired.push(replaced);
+            save(&record.to_bytes()?)?;
+        }
+        if self.clear_up(&mut record) {
+            save(&record.to_bytes()?)?;
+        }
+        Ok(Some(record))
+    }
+
+    /// 12.4, step 7: the key's backup in one group that holds backups,
+    /// found from what that group's members hold (`survey`) and made
+    /// again if the record does not name it. Returns whether the record
+    /// changed.
+    ///
+    /// The backup's members are the authority on whether there is one: a
+    /// dealing the threshold of them hold is one. It is not taken on their
+    /// word, which no public key could check, but made again from the
+    /// group that holds the key, and what they held is forgotten.
+    fn rebuild_backup(
+        &self,
+        context: &[u8],
+        record: &mut Record,
+        holders: &Holders,
+        survey: &Survey,
+        found: &mut dyn FnMut(&Seed) -> Result<()>,
+        save: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let named = record
+            .backup_of(&holders.id)
+            .map(|at| record.backups[at].dealing.id());
+        let usable = survey.usable(&holders.group).next().is_some();
+        let named_usable = named.is_some_and(|named| {
+            survey
+                .usable(&holders.group)
+                .any(|found| found.dealing.id() == named)
+        });
+        // Dealings the members hold that the record does not list.
+        let unlisted = |record: &Record| -> Vec<[u8; ID_LEN]> {
+            survey
+                .ids()
+                .filter(|id| Some(*id) != named && !record.retired.contains(id))
+                .collect()
+        };
+
+        if named_usable || (!usable && survey.answered < holders.group.parties()) {
+            // The backup on record is good, or the members that did not
+            // answer may hold it: whatever else turned up is cleared up.
+            let unlisted = unlisted(record);
+            if unlisted.is_empty() {
+                return Ok(false);
+            }
+            record.retired.extend(unlisted);
+            save(&record.to_bytes()?)?;
+            if self.clear_up(record) {
+                save(&record.to_bytes()?)?;
+            }
+            return Ok(true);
+        }
+
+        if !usable {
+            // Every member answered and fewer than the threshold hold
+            // anything: there is no backup here, whatever the record says.
+            let mut unlisted = unlisted(record);
+            if let Some(at) = record.backup_of(&holders.id) {
+                unlisted.push(record.backups.remove(at).dealing.id());
+            }
+            if unlisted.is_empty() {
+                return Ok(false);
+            }
+            record.retired.extend(unlisted);
+            save(&record.to_bytes()?)?;
+            if self.clear_up(record) {
+                save(&record.to_bytes()?)?;
+            }
+            return Ok(true);
+        }
+
+        // The members hold a backup the record does not name: it is made
+        // again from the group that holds the key, as in 10.3.
+        let purpose = Purpose::dealing_to(&holders.id);
+        let seed = self.collect(&self.now, &record.dealing, purpose)?;
+        found(&seed)?;
+        let backup_group = &holders.group;
+        let (dealing, shares) = deal(
+            &seed,
+            backup_group.threshold(),
+            backup_group.parties(),
+            context,
+        )?;
+        drop(seed);
+
+        // What they hold, and the new dealing until they all have it, are
+        // retired before any share of it leaves. The backup on record, if
+        // any, stays one until then.
+        let new = dealing.id();
+        record.retired.extend(unlisted(record));
+        record.retired.push(new);
+        save(&record.to_bytes()?)?;
+
+        let delivered = self.deliver_to(holders, &dealing, &shares);
+        drop(shares);
+        if delivered.is_ok() {
+            record.retired.retain(|id| *id != new);
+            let backup = Backup {
+                group: holders.id,
+                dealing,
+            };
+            if let Some(old) = backup_at(backup, &mut record.backups) {
+                record.retired.push(old.dealing.id());
+            }
+            save(&record.to_bytes()?)?;
+        }
+        if self.clear_up(record) {
+            save(&record.to_bytes()?)?;
+        }
+        delivered.map(|()| true)
     }
 }
 
@@ -3575,5 +3793,214 @@ mod tests {
         ));
         assert_eq!(setup.records.get(&key).unwrap().unwrap(), before);
         assert_eq!(setup.holders(&setup.dealing(&key)), [1, 2, 3]);
+    }
+
+    /// A combiner for `setup`'s group whose members know `backup`'s
+    /// group, and that reaches `backup`'s group as one holding backups.
+    fn rebuilding_with(setup: &Setup, backup: &Started) -> Combiner {
+        told(setup, &backup.group).with_backup_group(backup.combiner(&setup.combiner))
+    }
+
+    #[test]
+    fn a_rebuild_finds_a_keys_backup_and_makes_it_again() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let (key, later) = (name("key"), name("later"));
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        let held = setup.record(&key).backups[0].dealing.id();
+        // A key made after the backup has none.
+        enclave.generate(&later, SIG, &KeyPolicy::new()).unwrap();
+
+        // The combiner's disk is lost. Rebuilt from the group alone, the
+        // record names no backup, though the backup's members hold one.
+        drop(enclave);
+        let records = Arc::new(MemoryStore::default());
+        let done = enclave_with(&setup, &records).rebuild().unwrap();
+        assert!(done.is_complete(), "{:?}", done.failed);
+        assert!(record_in(&records, &key).backups.is_empty());
+        assert_eq!(holding(&backup.members, &held), [1, 2, 3]);
+
+        // Rebuilt knowing the backup's group, the backup is made again:
+        // new shares for its members, and the old ones forgotten.
+        let enclave = VirtualEnclave::new(rebuilding_with(&setup, &backup), records.clone());
+        let done = enclave.rebuild().unwrap();
+        assert!(done.is_complete(), "{:?}", done.failed);
+        assert_eq!(done.rebuilt, std::slice::from_ref(&key));
+        assert_eq!(done.current, std::slice::from_ref(&later));
+        let record = record_in(&records, &key);
+        let [again] = &record.backups[..] else {
+            panic!("one backup");
+        };
+        assert_eq!(again.group, backup.group.id());
+        assert_ne!(again.dealing.id(), held);
+        assert_eq!(holding(&backup.members, &again.dealing.id()), [1, 2, 3]);
+        assert_eq!(holding(&backup.members, &held), [0u8; 0]);
+        assert!(record.retired.is_empty());
+        // The key made after the backup is still without one, and the
+        // backup's members were given nothing of it.
+        assert!(record_in(&records, &later).backups.is_empty());
+        assert_eq!(shares_on(&backup_machines), 3);
+        assert_eq!(enclave.load(&key).unwrap(), info);
+
+        // Once found, it is current.
+        let again = enclave.rebuild().unwrap();
+        assert_eq!(again.current.len(), 2);
+        assert!(again.rebuilt.is_empty());
+
+        // And it is a backup the key can be restored from.
+        let combiner = setup.combiner.identity.public_key();
+        let machines = [machine(), machine(), machine()];
+        let new = start(2, &machines, combiner);
+        let addresses: Vec<SocketAddr> = backup_machines
+            .iter()
+            .map(|machine| {
+                let tell = |member: Member| member.role(Role::Recovery).moving_to(&new.group);
+                serve_with(&backup.group, machine, combiner, tell).1
+            })
+            .collect();
+        let from_backup = combiner_at(&backup.group, &setup.combiner, addresses);
+        let restoring = new.combiner(&setup.combiner).moving_from(from_backup);
+        let restored = VirtualEnclave::new(restoring, records.clone());
+        // The key made after the backup is left where it is.
+        assert!(restored.renew().is_err());
+        assert_eq!(record_in(&records, &key).group, new.group.id());
+        verify(
+            &info.public_key,
+            b"restored",
+            &restored.sign(&key, b"restored").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_rebuild_replaces_a_backup_an_old_copy_names() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        // A copy is taken, and the backup is made again since.
+        let copy = copy_of(&setup.records);
+        let old = record_in(&copy, &key).backups[0].dealing.id();
+        back_up(&setup, &backup).unwrap();
+        let newer = setup.record(&key).backups[0].dealing.id();
+        assert_eq!(holding(&backup.members, &old), [0u8; 0]);
+
+        // The copy names a backup nobody holds. The group's record is
+        // current; the backup is not, and is made again.
+        let enclave = VirtualEnclave::new(rebuilding_with(&setup, &backup), copy.clone());
+        let done = enclave.rebuild().unwrap();
+        assert_eq!(done.rebuilt, std::slice::from_ref(&key));
+        let record = record_in(&copy, &key);
+        let made = record.backups[0].dealing.id();
+        assert!(made != old && made != newer);
+        assert_eq!(holding(&backup.members, &made), [1, 2, 3]);
+        assert_eq!(holding(&backup.members, &newer), [0u8; 0]);
+        assert_eq!(shares_on(&backup_machines), 3);
+        assert!(record.retired.is_empty());
+    }
+
+    #[test]
+    fn a_forgotten_backup_is_not_made_again() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        let copy = copy_of(&setup.records);
+        let forgetting = backup.combiner(&setup.combiner).forgetting_backups();
+        VirtualEnclave::new(forgetting, setup.records.clone())
+            .renew()
+            .unwrap();
+        assert_eq!(shares_on(&backup_machines), 0);
+
+        // The copy from before still names the backup. Every member of
+        // the backup's group says it holds nothing, so there is none.
+        let enclave = VirtualEnclave::new(rebuilding_with(&setup, &backup), copy.clone());
+        let done = enclave.rebuild().unwrap();
+        assert_eq!(done.rebuilt, std::slice::from_ref(&key));
+        assert!(record_in(&copy, &key).backups.is_empty());
+        assert_eq!(shares_on(&backup_machines), 0);
+        // And the key can be deleted again.
+        enclave.delete(&key).unwrap();
+    }
+
+    #[test]
+    fn a_rebuild_needs_the_threshold_of_the_backups_members() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        let held = setup.record(&key).backups[0].dealing.id();
+
+        // Only one of the backup's members can be reached: whether the
+        // key has a backup cannot be told, and nothing is changed.
+        let records = Arc::new(MemoryStore::default());
+        let mut addresses = backup.addresses.clone();
+        addresses[0] = nowhere();
+        addresses[1] = nowhere();
+        let unreached = combiner_at(&backup.group, &setup.combiner, addresses);
+        let combiner = told(&setup, &backup.group).with_backup_group(unreached);
+        let done = VirtualEnclave::new(combiner, records.clone())
+            .rebuild()
+            .unwrap();
+        assert!(matches!(
+            done.failed.as_slice(),
+            [(failed, Error::QuorumUnavailable { have: 1, need: 2 })] if *failed == key
+        ));
+        assert!(records.get(&key).unwrap().is_none());
+        assert_eq!(setup.shares_held(), 3);
+        assert_eq!(holding(&backup.members, &held), [1, 2, 3]);
+
+        // A group that holds the keys is not one of their backups.
+        let combiner = setup
+            .combiner_as(&setup.combiner)
+            .with_backup_group(setup.combiner_as(&setup.combiner));
+        let done = VirtualEnclave::new(combiner, records.clone())
+            .rebuild()
+            .unwrap();
+        assert!(matches!(
+            done.failed.as_slice(),
+            [(failed, Error::InvalidInput(_))] if *failed == key
+        ));
+    }
+
+    #[test]
+    fn making_a_backup_again_forgets_one_no_record_names() {
+        let setup = setup();
+        let enclave = setup.enclave();
+        let key = name("key");
+        enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+        let backup_machines = [machine(), machine(), machine()];
+        let backup = backup_group(&setup, &backup_machines);
+        back_up(&setup, &backup).unwrap();
+        let held = setup.record(&key).backups[0].dealing.id();
+
+        // Rebuilt without the backup's group, the record names none.
+        let records = Arc::new(MemoryStore::default());
+        enclave_with(&setup, &records).rebuild().unwrap();
+        assert!(record_in(&records, &key).backups.is_empty());
+
+        // Making the backup again has the one nobody named forgotten.
+        let combiner = backup
+            .combiner(&setup.combiner)
+            .backing_up(told(&setup, &backup.group));
+        VirtualEnclave::new(combiner, records.clone())
+            .renew()
+            .unwrap();
+        let record = record_in(&records, &key);
+        assert_eq!(record.backups.len(), 1);
+        assert_eq!(holding(&backup.members, &held), [0u8; 0]);
+        assert_eq!(shares_on(&backup_machines), 3);
+        assert!(record.retired.is_empty());
     }
 }

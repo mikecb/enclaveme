@@ -244,7 +244,8 @@
 //! - The combiner's records are the files named `key-_g-….bin` in its
 //!   enclave's store directory. None of them is secret. If they are lost,
 //!   or put back from an older copy, [`rebuild`] makes them again from
-//!   what the members hold, with `threshold` of them reachable.
+//!   what the members hold, with `threshold` of them reachable. If the
+//!   keys have a backup, [`rebuild_with_backups`] finds it again too.
 //! - A backup is no use without a copy of the records if the group that
 //!   holds the keys is lost too: keep one with the backup, taken at any
 //!   time after the backup was made. Keys made after the copy are not in
@@ -403,7 +404,8 @@ pub fn connect_with(
 /// one put back from an older copy is still refused: the members
 /// remember its latest version, not its value. A key's [`backup`] is
 /// kept if the record that is found names it; a record made from nothing
-/// names none, so run [`backup`] again afterwards. It is safe to run at
+/// names none. If the group's keys have a backup, use
+/// [`rebuild_with_backups`] instead, which finds it. It is safe to run at
 /// every start: once the records are right it finds nothing to do.
 ///
 /// # Errors
@@ -414,6 +416,55 @@ pub fn connect_with(
 /// its record is as it was.
 pub fn rebuild(local: &Enclave, group: impl AsRef<Path>) -> Result<Rebuilt> {
     VirtualEnclave::new(user(local, group.as_ref())?, records(local)?).rebuild()
+}
+
+/// [`rebuild`], for a group whose keys have a [`backup`] with the groups
+/// in the files at `backups`: each key's backup is found again too.
+///
+/// The members of each backup's group are asked which keys they hold
+/// shares of. Where `threshold` of them hold a share of a key that the
+/// record does not say they hold, such as when the record was made from
+/// nothing, the backup is made again: put together from the group's
+/// shares, dealt to the backup's members as [`backup`] does, and what
+/// they held before forgotten. Their word is not taken for what they
+/// hold: the backup they end up with is one the combiner made. A key
+/// whose backup's members hold nothing has no backup there, and is given
+/// none, so a key made after the last [`backup`], or one whose backup
+/// was forgotten, stays without one.
+///
+/// ```no_run
+/// # fn main() -> enclaveme::Result<()> {
+/// let local = enclaveme::detect()?;
+/// let done = enclaveme::mpc::rebuild_with_backups(&local, "group.toml", &["backup.toml"])?;
+/// assert!(done.is_complete());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Each backup's members must be running, and the group's members must
+/// know the backup's group ([`Member::moving_to`]), as for [`backup`].
+/// Once the backups are found it finds nothing to do, as [`rebuild`]
+/// does, but it still asks the backup's members each time: run
+/// [`rebuild`] at every start and this one after a loss.
+///
+/// # Errors
+///
+/// As [`rebuild`], and for each file as [`connect`] does. A key is listed
+/// as failed if fewer than `threshold` of a backup's members answer,
+/// with its record as it was. It is also listed as failed if its backup
+/// could not be made again, such as when one of the backup's members
+/// refused: its record is then brought up to date without the backup,
+/// and running this again tries the backup again.
+pub fn rebuild_with_backups<P: AsRef<Path>>(
+    local: &Enclave,
+    group: impl AsRef<Path>,
+    backups: &[P],
+) -> Result<Rebuilt> {
+    let mut combiner = user(local, group.as_ref())?;
+    for backup in backups {
+        combiner = combiner.with_backup_group(self::combiner(local, backup.as_ref())?);
+    }
+    VirtualEnclave::new(combiner, records(local)?).rebuild()
 }
 
 /// Gives every member a new share of each of the group's keys, and has
@@ -498,7 +549,9 @@ pub fn reshare(local: &Enclave, from: impl AsRef<Path>, to: impl AsRef<Path>) ->
 /// ([`Member::moving_to`]): they give their shares for nothing else.
 ///
 /// Running it again replaces the backup: its members get new shares,
-/// forget the old ones, and get shares of the keys made since.
+/// forget the old ones, and get shares of the keys made since. Shares
+/// they hold of a key that its record does not name as their backup,
+/// such as after [`rebuild`], are forgotten too.
 ///
 /// ```no_run
 /// # fn main() -> enclaveme::Result<()> {
