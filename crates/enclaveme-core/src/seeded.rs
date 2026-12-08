@@ -177,8 +177,10 @@ pub struct SeededKeys<S> {
     store: Arc<dyn KeyStore>,
 }
 
-/// What a key's secret is bound to: its algorithm and its name.
-fn key_context(name: &KeyName, algorithm: Algorithm) -> Vec<u8> {
+/// What a key's secret is bound to: its algorithm and its name. This is
+/// the context a [`SeedSource`] is given for the key, and so the context
+/// of a virtual enclave's dealing of it.
+pub fn key_context(name: &KeyName, algorithm: Algorithm) -> Vec<u8> {
     let mut context = Vec::with_capacity(6 + name.as_str().len());
     context.extend_from_slice(b"key/");
     context.extend_from_slice(&algorithm.id().to_be_bytes());
@@ -186,7 +188,8 @@ fn key_context(name: &KeyName, algorithm: Algorithm) -> Vec<u8> {
     context
 }
 
-const SEAL_CONTEXT: &[u8] = b"seal";
+/// The context of the secret that seals.
+pub const SEAL_CONTEXT: &[u8] = b"seal";
 
 /// The record name and algorithm a context is for, if it is one this
 /// type makes: a key's, or the one that seals, which has no algorithm.

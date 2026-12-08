@@ -1834,8 +1834,8 @@ does not give":
   and nothing counts uses, limits their rate or delays them. The state
   for that is there now (7.12), and nothing is built on it yet.
 - **A member does not check an approval itself.** It hands the note to
-  the application's check. A ready-made check for signatures by named
-  approvers over the purpose would fit here, and is not written.
+  the application's check. Signatures by named approvers over the
+  purpose are now ready-made (7.14); anything else is the application's.
 - **Members do not vouch.** A member is known by its identity key, listed
   in the group. Members that run in TEEs cannot yet show the combiner
   their evidence.
@@ -2099,6 +2099,59 @@ it does not give":
 - **The members' word for which keys exist**, as above, where no record
   survives.
 - **The secret is put together to rebuild a key**, as at every use.
+
+### 7.14 Signed approvals
+
+Every member's check (7.11) could already ask for anything in the note,
+and the common thing to ask for is that some people agreed: two of the
+three release managers signed this build, a second person approved this
+payment. This step makes that check ready-made (specification, section
+13; `approval::Approvers`, `Member::approved_by`).
+
+Decision: **an approval is a signature over one use of one key in one
+group.** The approver signs, under a label of its own, the group's id, the
+operation, the subject (the digest of the message, ciphertext or blob, or
+the id of the receiving group) and the key's context. The member builds
+that statement itself from what it holds and what it was asked, so the
+note carries only signatures and who made them; there is nothing in it
+to misread.
+
+- **Why the group and the key.** Without the key's context, an approval to
+  sign a message with a test key would sign it with the release key.
+  Without the group, an approval given for one group's key of a name would
+  serve another group's key of the same name. Both are cheap to bind and
+  the approver knows both.
+- **Why no time.** Nothing in a member has a clock it can trust (7.12), so
+  an expiry would be the combiner's word. An approval is for one subject,
+  so reusing it repeats the same use; an application that needs "once"
+  keeps that in a `State` of its own.
+- **Why ML-DSA, and only it.** Approvers' keys are EnclaveMe signing keys,
+  in whatever enclave the approver has; the library verifies ML-DSA-87
+  and ML-DSA-65 in software. P-256 passkeys would be convenient and are
+  not post-quantum; they are left out until something needs them.
+- **The note's length limits the count.** At 16 KiB a note holds three
+  ML-DSA-87 signatures or four ML-DSA-65. A list that needs more than fits
+  is refused when it is given, not at the first use. Raising the limit
+  would change the purpose's encoding (9.2) and is not worth it yet.
+- **Dealing again is usually exempt.** `not_for(Operation::DealAgain)`
+  lets refresh, reshare and backup go ahead with nobody signing; where a
+  key may go is still the member's to decide (7.11). Without it each needs
+  approvals for the receiving group's id, which suits a key that must not
+  move without people agreeing.
+- **The check replaces, and composes.** `Member::approved_by` is the whole
+  check. An application that wants approvals and something more calls
+  `Approvers::approve` from its own check.
+
+What this step leaves open, each written into the specification's "what
+it does not give":
+
+- **No expiry, count or revocation.** An approval is good for its subject
+  for as long as it exists; a key taken off one member's list still counts
+  on members not yet told.
+- **At most three or four approvers per use**, by the note's length.
+- **It is about people, not the combiner.** With *t* shares the combiner
+  has the key, approved or not; approvals decide what honest combiner code
+  does.
 
 ## 8. Sealed blob format
 
@@ -2402,9 +2455,10 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    dealings they hold and the records are rebuilt, with rolled-back
    states still refused, and each key's backup found from the backup's
    members and made again.
-   That is all of Track A. *Left open*, in the order they would help
-   most: a ready-made check for signed approvals; members that show their
-   own evidence.
+   Signed approvals (7.14): a member gives its share only for a use
+   that enough named people signed.
+   That is all of Track A. *Left open*: members that show their own
+   evidence.
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2520,6 +2574,7 @@ PQ Threshold mode.
 | 79 | Rebuilt keys | Must keep the public key of any record that survives, or the record is left alone. Making a key is refused with `KeyExists` when *t* members hold a dealing of its context, so no second secret is made under one context (7.13) |
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
+| 82 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
 
 ## 15. Open questions
 

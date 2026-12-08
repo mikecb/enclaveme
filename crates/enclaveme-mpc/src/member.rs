@@ -70,6 +70,7 @@ use enclaveme_core::{Attestation, Error, KeyEnclave, KeyName, KeyStore, Level, R
 use enclaveme_verify::Policy;
 use zeroize::Zeroizing;
 
+use crate::approval::Approvers;
 use crate::channel::{Caller, Channel, Identity};
 use crate::group::Group;
 use crate::purpose::{Operation, Role};
@@ -341,6 +342,19 @@ impl Member {
     pub fn approve(mut self, check: impl Fn(&Asking<'_>) -> bool + Send + Sync + 'static) -> Self {
         self.check = Some(Box::new(check));
         self
+    }
+
+    /// Gives the share only for a use that enough of `approvers` signed
+    /// (`SPEC.md`, section 13): the ready-made [`approve`](Self::approve).
+    /// It replaces any check given before. An application that checks more
+    /// calls [`Approvers::approve`] from its own check instead.
+    ///
+    /// Each approval is for this member's group, the key's context, the
+    /// operation and its subject. The combiner's application sends the
+    /// approvals in the note ([`approval::note`](crate::approval::note)).
+    pub fn approved_by(self, approvers: Approvers) -> Self {
+        let group = self.group_id;
+        self.approve(move |asking| approvers.approve(&group, asking))
     }
 
     /// This member's number in the group, counting from 1.
@@ -1401,6 +1415,59 @@ mod tests {
         assert_eq!(ask(Use::Sign(b"pay 9000"), b"pay 90"), Err(5));
         assert_eq!(ask(Use::Sign(b"pay 100"), b""), Err(5));
         assert_eq!(ask(Use::Unseal(b"pay 100"), b"pay 100"), Err(5));
+    }
+
+    #[test]
+    fn a_member_approved_by_people_needs_their_signatures() {
+        use crate::approval::{self, Approval, Approver, Approvers};
+        use sha2::Digest;
+
+        let setup = setup();
+        let seeds = [[1u8; 32], [2; 32], [3; 32]];
+        let approvers: Vec<Approver> = seeds
+            .iter()
+            .map(|seed| {
+                let key = soft::public_key(SigAlgorithm::MlDsa87.into(), seed).unwrap();
+                Approver::new(SigAlgorithm::MlDsa87, &key).unwrap()
+            })
+            .collect();
+        let member = setup.member(1).approved_by(
+            Approvers::new(2, approvers.clone())
+                .unwrap()
+                .not_for(Operation::DealAgain),
+        );
+        let (dealing, _) = setup.give(&member, b"key");
+        let group = setup.group.id();
+        let sign = |who: usize, group: &[u8; ID_LEN], message: &[u8]| {
+            let digest: [u8; 64] = sha2::Sha512::digest(message).into();
+            let statement = approval::statement(group, dealing.context(), Operation::Sign, &digest);
+            let signature = soft::sign(SigAlgorithm::MlDsa87, &seeds[who], &statement).unwrap();
+            Approval::new(&approvers[who], &signature).unwrap()
+        };
+        let asker = Asker::new();
+        let ask = |purpose: Purpose<'_>| {
+            let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
+            let payload = purpose.to_bytes().unwrap();
+            asker
+                .ask_for(&member, &mut caller, &dealing, &payload)
+                .map(drop)
+        };
+        let signing = |message: &'static [u8], note: Vec<u8>| {
+            ask(Purpose::of(Use::Sign(message)).unwrap().with_note(&note))
+        };
+
+        let two = approval::note(&[sign(0, &group, b"m"), sign(2, &group, b"m")]).unwrap();
+        assert_eq!(signing(b"m", two.clone()), Ok(()));
+        assert_eq!(signing(b"n", two), Err(5));
+        let one = approval::note(&[sign(1, &group, b"m")]).unwrap();
+        assert_eq!(signing(b"m", one), Err(5));
+        // Approvals for another group's member do not count here.
+        let elsewhere = [9; ID_LEN];
+        let theirs =
+            approval::note(&[sign(0, &elsewhere, b"m"), sign(1, &elsewhere, b"m")]).unwrap();
+        assert_eq!(signing(b"m", theirs), Err(5));
+        // A refresh needs nobody's.
+        assert_eq!(ask(Purpose::dealing_to(&group)), Ok(()));
     }
 
     #[test]

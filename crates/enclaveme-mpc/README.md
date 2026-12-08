@@ -197,6 +197,25 @@ let member = member.approve(move |asking| {
 let spare = spare.role(Role::Recovery);
 ```
 
+Signatures by named people are ready-made (section 13 of
+[SPEC.md](SPEC.md)). Each approver signs `approval::statement` for the
+group, the key, the operation and its subject, with an ML-DSA key of
+their own, and the combiner sends the signatures as the note:
+
+```rust
+use enclaveme_mpc::approval::{self, Approvers};
+
+// Two of these three must sign each use; refreshing needs nobody.
+let member = member.approved_by(
+    Approvers::new(2, [alice, bob, carol])?.not_for(Operation::DealAgain),
+);
+
+// On the combiner: the approvals collected for this message.
+let combiner = combiner.noting(move |purpose| {
+    approval::note(&collected.for_digest(purpose.subject())).unwrap_or_default()
+});
+```
+
 The machine that uses the keys has a key enclave like any other:
 
 ```rust
@@ -310,9 +329,8 @@ What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Limits on rate and delays, a ready-made check for signed approvals, backups that need
-nobody there when they are made, and members that show their own
-evidence. See the project's DESIGN.md, section 7.
+Limits on rate and delays, backups that need nobody there when they are
+made, and members that show their own evidence. See the project's DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.
