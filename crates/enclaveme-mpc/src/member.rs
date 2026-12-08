@@ -14,6 +14,10 @@
 //! ([`Member::attested`]), by an identity key it was given
 //! ([`Member::new`]), or both.
 //!
+//! A member that runs in an enclave of its own can show the combiner the
+//! evidence for its identity key as well ([`Member::showing`]), so that
+//! the combiner deals shares only to members that are what it requires.
+//!
 //! ```no_run
 //! use std::net::TcpListener;
 //! use std::sync::Arc;
@@ -55,6 +59,9 @@
 //! - A member gives its share for a key to move only to its own group or
 //!   one it was told of ([`Member::moving_to`]). A member with the role
 //!   [`Role::Recovery`] gives its share for nothing else.
+//! - A member that shows evidence must keep its identity key inside the
+//!   enclave that makes the evidence. The evidence is only as true as
+//!   that.
 //! - Anyone who can reach the listener can open connections. Limits on
 //!   that are the network's and the application's.
 
@@ -66,7 +73,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use enclaveme_core::{Attestation, Error, KeyEnclave, KeyName, KeyStore, Level, Result};
+use enclaveme_core::{
+    Attestation, ComputeEnclave, Error, KeyEnclave, KeyName, KeyStore, Level, Result,
+};
 use enclaveme_verify::Policy;
 use zeroize::Zeroizing;
 
@@ -89,6 +98,7 @@ pub(crate) const KIND_RECORD: u8 = 6;
 pub(crate) const KIND_HELD: u8 = 7;
 pub(crate) const KIND_CONTEXTS: u8 = 8;
 pub(crate) const KIND_DEALINGS: u8 = 9;
+pub(crate) const KIND_SHOW: u8 = 10;
 
 /// How many bytes of contexts a member puts in one answer to `08` (12.3).
 pub(crate) const CONTEXTS_PAGE: usize = 1 << 16;
@@ -132,6 +142,8 @@ pub struct Member {
     moves: Vec<[u8; ID_LEN]>,
     keys: Arc<dyn KeyEnclave>,
     store: Arc<dyn KeyStore>,
+    /// The compute enclave this member runs in, if it shows its evidence.
+    tee: Option<Arc<dyn ComputeEnclave>>,
     challenges: Mutex<Challenges>,
     /// Held while a version of a state is taken, so that two are not
     /// compared with what is held at once.
@@ -242,6 +254,7 @@ impl Member {
             moves: Vec::new(),
             keys,
             store,
+            tee: None,
             challenges: Mutex::new(Challenges::new()),
             recording: Mutex::new(()),
         })
@@ -357,6 +370,24 @@ impl Member {
         self.approve(move |asking| approvers.approve(&group, asking))
     }
 
+    /// Has this member show the evidence of `tee`, the compute enclave it
+    /// runs in, for its identity key whenever its combiner asks
+    /// (`SPEC.md`, 7.4). The combiner can then deal shares only to
+    /// members that are code and a place it accepts
+    /// ([`Combiner::members_attested`](crate::combiner::Combiner::members_attested)).
+    ///
+    /// The identity key, and `keys`, must be held inside that enclave and
+    /// nowhere else. The evidence says the key is there; it is the truth
+    /// only if the code makes it so.
+    ///
+    /// A member without one still answers when asked, with no evidence:
+    /// that passes only a combiner that requires nothing.
+    #[must_use]
+    pub fn showing(mut self, tee: Arc<dyn ComputeEnclave>) -> Self {
+        self.tee = Some(tee);
+        self
+    }
+
     /// This member's number in the group, counting from 1.
     pub fn number(&self) -> u8 {
         self.number
@@ -463,6 +494,7 @@ impl Member {
             [KIND_HELD, state @ ..] => self.held(state),
             [KIND_CONTEXTS, after @ ..] => self.contexts(after),
             [KIND_DEALINGS, context @ ..] => self.dealings_with(context),
+            [KIND_SHOW] => self.show(caller),
             _ => Err(MALFORMED),
         };
         match answer {
@@ -483,6 +515,14 @@ impl Member {
             }
             Err(_) => EVIDENCE,
         }
+    }
+
+    /// 7.4, step 2: the statement for this member's identity key, made
+    /// for the caller's channel.
+    fn show(&self, caller: &Caller) -> core::result::Result<Vec<u8>, u8> {
+        vouch::make(&self.identity, caller.binding(), self.tee.as_deref())
+            .map(|statement| statement.to_bytes())
+            .map_err(|_| FAILED)
     }
 
     fn challenges(&self) -> std::sync::MutexGuard<'_, Challenges> {
@@ -817,6 +857,28 @@ pub(crate) mod testing {
         pub(crate) keys: Arc<dyn KeyEnclave>,
         pub(crate) store: Arc<MemoryStore>,
         pub(crate) identity: Identity,
+    }
+
+    /// A compute enclave that cannot make evidence, as hardware that is
+    /// busy or limited by its host cannot.
+    pub(crate) struct Silent;
+
+    impl ComputeEnclave for Silent {
+        fn kind(&self) -> enclaveme_core::TeeKind {
+            enclaveme_core::TeeKind::SevSnp
+        }
+
+        fn attest(&self, _report_data: &[u8]) -> Result<enclaveme_core::AttestationEvidence> {
+            Err(Error::Unsupported {
+                capability: "evidence, just now",
+            })
+        }
+
+        fn derive_key(&self, _context: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+            Err(Error::Unsupported {
+                capability: "derived keys",
+            })
+        }
     }
 
     pub(crate) fn machine() -> Machine {
@@ -1669,6 +1731,51 @@ mod tests {
             member.answer(&mut anonymous, &[KIND_CHALLENGE]),
             [NOT_THE_COMBINER]
         );
+    }
+
+    #[test]
+    fn a_member_shows_its_combiner_the_statement_for_its_own_key() {
+        let setup = setup();
+        let member = setup.member(1);
+        let own = setup.machines[0].identity.public_key();
+
+        let mut caller = setup.caller(4);
+        let answer = member.answer(&mut caller, &[KIND_SHOW]);
+        assert_eq!(answer[0], DONE);
+        let statement = Attestation::from_bytes(&answer[1..]).unwrap();
+        // About this member's key, for this channel. A test process has
+        // no evidence to put in it.
+        vouch::judge(&statement, &Policy::new(), Some(own), &[4; BINDING_LEN]).unwrap();
+        assert!(statement.evidence.is_none());
+        assert!(vouch::judge(&statement, &Policy::new(), Some(own), &[5; BINDING_LEN]).is_err());
+
+        // A request with anything after the kind is not this one.
+        assert_eq!(member.answer(&mut caller, &[KIND_SHOW, 0]), [MALFORMED]);
+
+        // A member whose enclave cannot make evidence says so.
+        let silent = setup.member(2).showing(Arc::new(testing::Silent));
+        assert_eq!(silent.answer(&mut setup.caller(4), &[KIND_SHOW]), [FAILED]);
+    }
+
+    #[test]
+    fn a_member_shows_nothing_to_a_stranger() {
+        let setup = setup();
+        // Evidence can say which machine a member is on, and hardware
+        // makes it slowly. Only the combiner is shown it.
+        let member = setup.member(1).showing(Arc::new(testing::Silent));
+        let stranger = machine();
+        let mut caller = Caller::new(Some(stranger.identity.public_key()), [4; BINDING_LEN]);
+        assert_eq!(member.answer(&mut caller, &[KIND_SHOW]), [NOT_THE_COMBINER]);
+
+        let attested = setup.member_built(2, false, true, Policy::new());
+        let mut caller = setup.caller(4);
+        assert_eq!(
+            attested.answer(&mut caller, &[KIND_SHOW]),
+            [NOT_THE_COMBINER]
+        );
+        let key = setup.combiner.identity.public_key();
+        assert_eq!(attested.answer(&mut caller, &vouching(key, 4)), [DONE]);
+        assert_eq!(attested.answer(&mut caller, &[KIND_SHOW])[0], DONE);
     }
 
     #[test]

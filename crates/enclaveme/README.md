@@ -129,6 +129,12 @@ What to know:
   change a member's copy decides who gets its shares.
 - **A member needs an enclave that keeps keys across restarts**, such as a
   TPM. A confidential VM does not yet, and is refused as a member.
+- **The combiner can require the members' evidence too**, with a `[members]`
+  section in the file: `level` and `measurements`, and optionally
+  `machines`. A member that does not show evidence that meets it gets no
+  share and is asked nothing. Such a member must run in a TEE that keeps its
+  identity key inside and across restarts; none that `detect()` finds does
+  yet.
 - **Making a key needs every member; using one needs the threshold.** So does
   a refresh need every member. It gives each a new share of the same keys, and
   shares stolen before it are of no use with shares stolen after it. A member

@@ -1428,8 +1428,27 @@ nonce. Evidence for one channel is refused on any other, and nothing of
 our own is added to TLS. The cost is one piece of evidence from the
 hardware for each channel.
 
-Only the side that opens a channel vouches so far. The side that answers,
-a member of a group, is still known by its identity key alone.
+**Members that show their own evidence.** The side that answers a
+channel, a member of a group, is known by its identity key, which the
+combiner has from the group. Where members run in TEEs of their own, the
+combiner can ask each to vouch as well (`SPEC.md`, 7.4): the member
+answers with an attestation of its identity key for the channel's
+binding, and the combiner checks it against a policy for the group's
+members before it sends a share or asks for one. Built as
+`Member::showing` and `Combiner::members_attested`, and as an optional
+`[members]` section of `group.toml`.
+
+Decision: **a member shows its evidence only when asked, and only to its
+combiner.** Asking is the combiner's choice, one policy for each group
+it reaches. A member that does not pass is treated as one that cannot be
+reached, so a key is made only if every member passes and used only if
+*t* do. The request is behind the sender rule, because evidence can name
+the machine and hardware makes it slowly. The statement is the same one
+the combiner makes for itself, on the same binding: each is about the
+key of the end that made it, so neither can be passed off as the other.
+A member's TEE must keep the identity key inside it and across restarts,
+which none that `detect()` finds does yet (no derived keys), so for now
+such a member's enclave is one the application puts together.
 
 ### 7.6 Implementation: our own MPC library
 
@@ -1836,9 +1855,10 @@ does not give":
 - **A member does not check an approval itself.** It hands the note to
   the application's check. Signatures by named approvers over the
   purpose are now ready-made (7.14); anything else is the application's.
-- **Members do not vouch.** A member is known by its identity key, listed
-  in the group. Members that run in TEEs cannot yet show the combiner
-  their evidence.
+- **Members vouch only where a TEE keeps their keys.** A member is
+  known by its identity key, listed in the group, and can show its
+  evidence as well (7.5). No TEE that `detect()` finds keeps keys across
+  restarts yet, which a member needs for its shares.
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
 - **The combiner's records are not backed up by this.** While the
@@ -2455,10 +2475,12 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    dealings they hold and the records are rebuilt, with rolled-back
    states still refused, and each key's backup found from the backup's
    members and made again.
+   Members that show their own evidence (7.5): the combiner can require
+   each member to vouch for its identity key with its TEE's evidence
+   before it sends or asks anything.
    Signed approvals (7.14): a member gives its share only for a use
    that enough named people signed.
-   That is all of Track A. *Left open*: members that show their own
-   evidence.
+   That is all of Track A. Nothing in it is left open.
 5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
@@ -2574,6 +2596,7 @@ PQ Threshold mode.
 | 79 | Rebuilt keys | Must keep the public key of any record that survives, or the record is left alone. Making a key is refused with `KeyExists` when *t* members hold a dealing of its context, so no second secret is made under one context (7.13) |
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
+| 82 | Members' evidence | A combiner may require a policy of each group's members; on every channel it asks with `0a`, after vouching for itself, and checks a statement of the member's identity key on the channel's binding before anything else. A member answers only its combiner. One that fails counts as unreachable. `[members]` in `group.toml` (7.5) |
 | 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
 
 ## 15. Open questions
