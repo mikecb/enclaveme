@@ -12,7 +12,13 @@ readme = "README.md"
 
 [dependencies]
 enclaveme-core = { workspace = true }
+hkdf = "0.13.0"
+sha2 = { version = "0.11.3", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
+
+# The one ioctl on the SEV-SNP guest device, for derived keys.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

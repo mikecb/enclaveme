@@ -259,16 +259,20 @@
 //!
 //! - Every machine must get the file from somewhere it trusts. Whoever
 //!   can change a member's copy decides who gets its shares.
-//! - A member needs an enclave that keeps its keys across restarts, such
-//!   as a TPM. In a confidential VM, whose keys last only as long as the
-//!   process, [`Member::open`] refuses rather than lose shares later.
+//! - A member needs an enclave that keeps its keys across restarts: a
+//!   TPM, or an SEV-SNP VM, whose keys `detect()` derives from the
+//!   hardware's key for the VM. In a TDX VM, whose keys last only as long
+//!   as the process, [`Member::open`] refuses rather than lose shares
+//!   later.
 //! - A member started with a file that has `[members]` must run in a
 //!   TEE, and keep its identity key inside it as well as across
-//!   restarts: the evidence says the key is there. None of the TEEs that
-//!   `enclaveme::detect()` finds keeps keys across restarts yet, so for
-//!   now that is an [`Enclave`] the application puts together itself.
+//!   restarts: the evidence says the key is there. `enclaveme::detect()`
+//!   in an SEV-SNP VM gives such an enclave; [`Config::tee`](crate::Config::tee) makes one
+//!   over a TEE of the application's own. Its keys are bound to the
+//!   VM's measurement, so a member whose code changes has a new identity
+//!   key and no shares: run the new code as a new member and reshare.
 //! - A combiner in a confidential VM needs no `key` in the file: it
-//!   proves a fresh identity key to the members with its evidence every
+//!   proves its identity key to the members with its evidence every
 //!   time. What it keeps on disk is public, and useless without the
 //!   members.
 //! - At level `"none"` the key is whole, in an ordinary process, every
@@ -346,9 +350,10 @@ const NO_STORE: Error = Error::InvalidInput(
 /// made in `local`, the machine's own enclave, the first time this is
 /// asked, and never leaves it.
 ///
-/// In a confidential VM the key lasts only as long as the process. That
-/// suits a combiner, which proves its key with evidence instead of having
-/// it written in the file, and does not suit a member.
+/// In a TDX VM the key lasts only as long as the process. That suits a
+/// combiner, which proves its key with evidence instead of having it
+/// written in the file, and does not suit a member. In an SEV-SNP VM it
+/// is kept across restarts, bound to the VM's measurement.
 pub fn identity(local: &Enclave) -> Result<String> {
     Ok(hex(own_identity(local)?.public_key()))
 }

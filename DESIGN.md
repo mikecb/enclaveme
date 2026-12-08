@@ -522,12 +522,50 @@ device (`/dev/sev-guest`, `/dev/tdx_guest`); otherwise the TPM is tried.
 Azure markers, Nitro and `detect_all()` are not built yet.
 
 **Keys inside a confidential VM (decision).** There, `detect()`
-holds keys in the VM's memory (TeeMemory) and does not store them, so they
-last as long as the process. A vTPM run by the host is deliberately not
-used: the host would see every seed, lowering the keys below the protection
-the VM itself gives. That is the usual arrangement on clouds other than
-Azure. Persistent keys there need a root the host cannot see: SNP's
-measurement-bound derived key, or key release against attestation (2.1).
+uses keys in the VM's memory (TeeMemory). A vTPM run by the host is
+deliberately not used: the host would see every seed, lowering the keys
+below the protection the VM itself gives. That is the usual arrangement on
+clouds other than Azure. Persistent keys there need a root the host cannot
+see: SNP's measurement-bound derived key, or key release against
+attestation (2.1). Where there is none, as in TDX, keys are not stored and
+last as long as the process.
+
+**Keys derived in an SEV-SNP VM (decision).** Where the VM can get a
+derived key from the secure processor, `detect()` derives every key from
+it and keeps the records in the store, so keys outlast the process
+(`TeeDerivedEnclave`; `Config::tee` builds one over any TEE that derives
+keys). It works as the TPM backend does (8.1), with the VM's derived key in
+place of the TPM's HMAC key:
+
+- **Nothing secret is stored.** A key's seed is derived at every use from
+  the VM's key, a random nonce made with the key, and the key's context.
+  The record holds the nonce and a check value beside the public key, so
+  a record opened by the wrong VM fails with `UnsealFailed` instead of
+  giving another key. `seal()` uses one more derived seed, as on a TPM.
+- **What the hardware mixes in.** The chip's own key (VCEK), the launch
+  measurement, the guest policy, and the VM's privilege level (VMPL).
+  Not the firmware version, the image or family ids or the guest SVN.
+  So the same code launched the same way on the same machine gets the
+  same keys after a restart; other code, a changed policy or another
+  machine get others, and the host never sees them.
+- **Bound to the exact measurement.** There is no signer to bind to
+  without an ID block, so an upgrade of the VM's code loses its keys.
+  For a group's member that means starting the new code as a new member
+  and resharing to it (7.11). Binding to an ID-block family id, which
+  would survive upgrades, is a later option.
+- **To be confirmed on real hardware:** that a firmware (TCB) update
+  leaves the derived key unchanged, given that the VCEK depends on the
+  TCB version. If it does not, keys are lost at an update, which a member
+  of a group recovers from as from a lost disk.
+- **Falls back, visibly.** Where no key can be derived (no permission on
+  `/dev/sev-guest`, which usually needs root, or a host that withholds the
+  chip key), `detect()` uses keys in memory as before, and the enclave
+  reports itself as not persistent, which a member refuses (7.4).
+- **One `unsafe` block.** The derived key is one ioctl on
+  `/dev/sev-guest`, the only call in `enclaveme-cvm` that is not a file
+  operation. It is written there with `libc`, not taken from the `sev`
+  crate (6.5), whose required `dirs` dependency brings in an MPL-2.0
+  crate.
 
 **Azure is the exception (decision).** In an Azure confidential VM the vTPM
 runs inside the VM's protected memory (section 4), out of the host's reach.
@@ -710,7 +748,7 @@ command and no code:
 | Target | Root of the agent's stored keys | Notes |
 |---|---|---|
 | SGX | SGX sealing key (symmetric, bound to the CPU and the enclave identity) | Sealed blobs live on the host's disk; 128-bit keys |
-| SEV-SNP (inside a CVM) | SNP derived key, bound to the measurement | Via `SoftwareKeys`, no agent |
+| SEV-SNP (inside a CVM) | SNP derived key, bound to the measurement | Via `TeeDerivedEnclave`, no agent (5.5) |
 | Nitro | **None built in**: no persistent storage and no sealing key | See below |
 
 Decision for Nitro: **per-boot keys at first**, which is enough for
@@ -1098,9 +1136,12 @@ the primary document was not read, that is said.
   needs a validated module cannot get one from v0.x.
 - **Licence policy:** dependencies must be permissively licensed. No GPL or
   AGPL crates (this rules out `tdx-quote` and `configfs-tsm`, see 6.4).
-- Confidential VMs: `sev` (Apache-2.0) for SNP guest reports; for TDX, the
-  kernel's configfs-tsm interface is used directly (it is a few file
-  operations), with Intel's `tdx-guest` (BSD-3-Clause) as an alternative.
+- Confidential VMs: the kernel's configfs-tsm interface for SNP reports
+  and TDX quotes, used directly (it is a few file operations), and one
+  ioctl on `/dev/sev-guest` through `libc` for SNP derived keys. The `sev`
+  crate (Apache-2.0) was the plan, and is not used: it requires `dirs`,
+  which brings in an MPL-2.0 crate (5.5). Intel's `tdx-guest`
+  (BSD-3-Clause) is an alternative for TDX.
   The MIT-licensed `az-snp-vtpm` / `az-tdx-vtpm` crates are a reference for
   the Azure path.
 - Nitro: `aws-nitro-enclaves-nsm-api` and the sync `vsock` crate.
@@ -1260,7 +1301,7 @@ itself by its identity key, and the combiner is whoever meets the
   software one by name). It holds the machine's identity key under a
   reserved name. A member also seals its shares with it, so a member
   whose enclave forgets its keys when the process ends is refused: that
-  is a confidential VM today, until its keys can outlast a restart.
+  is a TDX VM today. An SEV-SNP VM's keys outlast a restart (5.5).
 - **The combiner keeps the group's key records in its own store**, beside
   its own keys and apart from them (each under a reserved prefix). They
   are public. A combiner in a confidential VM therefore keeps them in
@@ -1446,9 +1487,11 @@ reached, so a key is made only if every member passes and used only if
 the machine and hardware makes it slowly. The statement is the same one
 the combiner makes for itself, on the same binding: each is about the
 key of the end that made it, so neither can be passed off as the other.
-A member's TEE must keep the identity key inside it and across restarts,
-which none that `detect()` finds does yet (no derived keys), so for now
-such a member's enclave is one the application puts together.
+A member's TEE must keep the identity key inside it and across restarts.
+`detect()` gives such an enclave in an SEV-SNP VM, whose keys are derived
+from the hardware's key for the VM (5.5, decision 84), and `Config::tee`
+makes one over a TEE of the application's own. A TDX VM has no key to
+derive from, so its members cannot do this until key release (2.1).
 
 ### 7.6 Implementation: our own MPC library
 
@@ -1857,8 +1900,9 @@ does not give":
   purpose are now ready-made (7.14); anything else is the application's.
 - **Members vouch only where a TEE keeps their keys.** A member is
   known by its identity key, listed in the group, and can show its
-  evidence as well (7.5). No TEE that `detect()` finds keeps keys across
-  restarts yet, which a member needs for its shares.
+  evidence as well (7.5). Of the TEEs that `detect()` finds, only an
+  SEV-SNP VM keeps keys across restarts (5.5), which a member needs for
+  its shares; a TDX VM does not.
 - **Vouching has not met real hardware.** The tests have no evidence to
   give, so they exercise the messages with a policy that asks for none.
 - **The combiner's records are not backed up by this.** While the
@@ -2419,8 +2463,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    KEMs; `enclaveme-tpm` on Linux (8.1); attested computation in place
    (5.9) and `enclaveme-cvm` evidence for SNP and TDX through the kernel's
    report interface, not yet run on real hardware. `detect()` finds both.
-   *Still to do:* SNP derived keys, Azure SNP through the vTPM, and
-   `enclaveme-nitro`.
+   SNP derived keys keep keys across restarts in an SEV-SNP VM (5.5), not
+   yet run on real hardware either.
+   *Still to do:* Azure SNP through the vTPM, and `enclaveme-nitro`.
 2. **v0.1 verifier** — a minimal `enclaveme-verify`: signature chains and
    level derivation (5.9) for SNP, TDX and Nitro evidence, and encrypting
    to an attested enclave's key (2.1).
@@ -2563,7 +2608,7 @@ PQ Threshold mode.
 | 46 | Blockchain signatures | None for now; added when chains move to post-quantum signatures |
 | 47 | Encrypting to an attested enclave | Ships with the minimal verifier |
 | 48 | Identity protocols | Blind signatures, OPRFs and credentials are out of scope for now |
-| 49 | Keys inside a confidential VM | Held in VM memory and not stored; a vTPM run by the host is not used for them (5.5) |
+| 49 | Keys inside a confidential VM | Held in VM memory; a vTPM run by the host is not used for them. Not stored where the VM has no key to derive them from; for SEV-SNP see 84 (5.5) |
 | 50 | Azure vTPM | Runs inside the VM's protected memory and is vouched for by the hardware report, so it may be used, unlike a host-run vTPM (4, 5.5) |
 | 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access. Stated plainly. An application secret mixed into the derivation is a planned option (8.1) |
 | 52 | Checking without the data | `matches_digests` is first-class beside `matches`; salted commitments for guessable inputs are the application's; the nonce is for freshness only (5.9) |
@@ -2598,6 +2643,7 @@ PQ Threshold mode.
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
 | 82 | Members' evidence | A combiner may require a policy of each group's members; on every channel it asks with `0a`, after vouching for itself, and checks a statement of the member's identity key on the channel's binding before anything else. A member answers only its combiner. One that fails counts as unreachable. `[members]` in `group.toml` (7.5) |
 | 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
+| 84 | Keys in an SEV-SNP VM | Derived at each use from the secure processor's key for the VM (VCEK, measurement, policy, VMPL) and a stored nonce, with a check value; records in the store, so they outlast the process. Exact-measurement binding; firmware version not mixed in. `detect()` falls back to memory-only keys where none can be derived. One ioctl through `libc`, not the `sev` crate (5.5, 6.5) |
 
 ## 15. Open questions
 

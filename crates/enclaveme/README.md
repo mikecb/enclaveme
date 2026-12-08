@@ -21,7 +21,9 @@ let plain = enclave.unseal(&blob)?;
 ```
 
 On Linux, `detect()` finds a confidential VM (SEV-SNP or TDX) or a TPM 2.0; it
-returns `NoEnclave` everywhere else for now. The `software` cargo feature adds a backend with no hardware
+returns `NoEnclave` everywhere else for now. In an SEV-SNP VM, keys are derived
+from the hardware's key for the VM and kept across restarts; in a TDX VM they
+last as long as the process. The `software` cargo feature adds a backend with no hardware
 protection, for development and tests. It is never chosen automatically:
 
 ```rust
@@ -127,14 +129,16 @@ What to know:
   process, known only by its identity key.
 - **Every machine must get the file from somewhere it trusts.** Whoever can
   change a member's copy decides who gets its shares.
-- **A member needs an enclave that keeps keys across restarts**, such as a
-  TPM. A confidential VM does not yet, and is refused as a member.
+- **A member needs an enclave that keeps keys across restarts**: a TPM, or an
+  SEV-SNP VM, where `detect()` derives keys from the hardware's key for the VM
+  and its measurement. A TDX VM has no such key, and is refused as a member.
 - **The combiner can require the members' evidence too**, with a `[members]`
   section in the file: `level` and `measurements`, and optionally
   `machines`. A member that does not show evidence that meets it gets no
   share and is asked nothing. Such a member must run in a TEE that keeps its
-  identity key inside and across restarts; none that `detect()` finds does
-  yet.
+  identity key inside and across restarts: `detect()` in an SEV-SNP VM, or
+  `Config::tee` over a TEE of the application's own. Those keys are bound to
+  the code, so a member whose code changes starts again as a new member.
 - **Making a key needs every member; using one needs the threshold.** So does
   a refresh need every member. It gives each a new share of the same keys, and
   shares stolen before it are of no use with shares stolen after it. A member

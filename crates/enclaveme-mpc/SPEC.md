@@ -1325,7 +1325,9 @@ As in 7.3, it lasts as long as the channel and applies to nothing else.
   its identity key itself, holds it in its protected memory, and never
   lets it out. The statement is only as true as the measured code makes
   it. In `enclaveme` that is the case for keys of an enclave found by
-  `detect()` in a confidential VM.
+  `detect()` in a confidential VM. A member's key must also outlast a
+  restart; of those, only an SEV-SNP VM's keys do, being derived from
+  the hardware's key for the VM.
 - **The policy must be worth passing.** It names a level above none and
   the code. An attestation with no evidence passes a policy that asks for
   nothing, and proves nothing.

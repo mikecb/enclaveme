@@ -33,9 +33,11 @@
 //! for now. It finds:
 //!
 //! - an AMD SEV-SNP or Intel TDX confidential VM the process runs in. Keys
-//!   are then held in the VM's protected memory ([`Protection::TeeMemory`])
-//!   and last as long as the process, and results can be attested
-//!   ([`Enclave::at_least`]);
+//!   are then used in the VM's protected memory ([`Protection::TeeMemory`])
+//!   and results can be attested ([`Enclave::at_least`]). In an SEV-SNP VM
+//!   that can derive keys, they are derived from the hardware's key for
+//!   this VM and kept across restarts ([`TeeDerivedEnclave`]); otherwise,
+//!   as in TDX, they last as long as the process;
 //! - otherwise a TPM 2.0, where keys reach [`Protection::HardwareSealed`].
 //!
 //! The other backend is the software one, behind the `software` cargo
@@ -79,7 +81,7 @@ pub use place::{Attested, Place};
 #[cfg(feature = "software")]
 pub use software::{SoftwareEnclave, SoftwareSeeds};
 pub use store::{FileStore, MemoryStore};
-pub use tee::{TeeMemoryEnclave, TeeMemorySeeds};
+pub use tee::{TeeDerivedEnclave, TeeDerivedSeeds, TeeMemoryEnclave, TeeMemorySeeds};
 
 /// Finds the best enclave available to this process.
 ///
