@@ -2574,7 +2574,7 @@ PQ Threshold mode.
 | 79 | Rebuilt keys | Must keep the public key of any record that survives, or the record is left alone. Making a key is refused with `KeyExists` when *t* members hold a dealing of its context, so no second secret is made under one context (7.13) |
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
-| 82 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
+| 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
 
 ## 15. Open questions
 
