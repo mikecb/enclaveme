@@ -146,7 +146,10 @@ What to know:
   older copy. It needs `threshold` of the members, brings back every key
   and the key that seals, and drops keys deleted since. Run it before
   making keys or sealing; it is safe to run at every start. It does not
-  bring back a `State`, and an older copy of one is still refused.
+  bring back a `State`, and an older copy of one is still refused. If the
+  keys have a backup, `enclaveme::mpc::rebuild_with_backups` asks the
+  backup's members too, and makes again each backup the records no
+  longer name.
 - **A key with a backup cannot be deleted** until the backup has been
   forgotten (`enclaveme::mpc::forget_backup`), which needs its members.
 - **A `Budget` is spent before what it is spent on is done**, and a
