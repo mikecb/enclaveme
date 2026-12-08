@@ -373,6 +373,9 @@ name = "enclaveme-cvm"
 version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
+ "hkdf",
+ "libc",
+ "sha2",
  "tempfile",
  "zeroize",
 ]

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use enclaveme_core::{Error, KeyName, KeyStore, Result};
+use enclaveme_core::{ComputeEnclave, Error, KeyName, KeyStore, Result};
 
 use crate::Enclave;
 use crate::store::FileStore;
@@ -56,11 +56,13 @@ impl Config {
     /// to software. Today it looks, on Linux, for:
     ///
     /// 1. A confidential VM the process runs in (SEV-SNP or TDX). Keys are
-    ///    then held in the VM's protected memory and are **not stored**:
-    ///    they last as long as the process, and the store settings here are
-    ///    not used. A TPM is deliberately not used for keys there, because a
-    ///    confidential VM's TPM is usually run by the host the VM is
-    ///    protected from.
+    ///    then used in the VM's protected memory. Where the VM can derive
+    ///    keys from the hardware's key for it, as an SEV-SNP VM can, they
+    ///    are derived from it and their records kept in the store, so they
+    ///    outlast the process ([`Config::tee`]). Otherwise, as in TDX, they
+    ///    are **not stored** and last as long as the process. A TPM is
+    ///    deliberately not used for keys there, because a confidential
+    ///    VM's TPM is usually run by the host the VM is protected from.
     /// 2. Otherwise a TPM 2.0, with key records in the store.
     ///
     /// Other backends add their probes here as they land.
@@ -68,14 +70,19 @@ impl Config {
         #[cfg(target_os = "linux")]
         {
             if let Some(vm) = enclaveme_cvm::Cvm::detect() {
+                let vm: Arc<dyn ComputeEnclave> = Arc::new(vm);
+                if let Ok(enclave) = self.clone().tee(vm.clone()) {
+                    return Ok(enclave);
+                }
                 let keys = crate::TeeMemoryEnclave::new(
                     crate::TeeMemorySeeds,
                     Arc::new(crate::MemoryStore::new()),
                 );
                 // The VM's keys are not stored, but what an application
                 // keeps beside them still has somewhere to go.
-                return Ok(Enclave::from_parts(Arc::new(keys), Some(Arc::new(vm)))
-                    .with_store(self.key_store().ok()));
+                return Ok(
+                    Enclave::from_parts(Arc::new(keys), Some(vm)).with_store(self.key_store().ok())
+                );
             }
             let seeds = enclaveme_tpm::TpmSeeds::open()?;
             let store = self.key_store()?;
@@ -84,6 +91,25 @@ impl Config {
         }
         #[cfg(not(target_os = "linux"))]
         Err(Error::NoEnclave)
+    }
+
+    /// Keys derived from `tee`'s own key, the TEE this process runs in,
+    /// with their records in the store, so that they outlast the process
+    /// ([`TeeDerivedEnclave`](crate::TeeDerivedEnclave)).
+    ///
+    /// [`detect`](Self::detect) does this by itself in an SEV-SNP VM. It is
+    /// here for a TEE of the application's own, and for tests.
+    ///
+    /// Fails if `tee` cannot derive keys (often [`Error::Unsupported`]) or
+    /// there is nowhere to keep the records.
+    pub fn tee(self, tee: Arc<dyn ComputeEnclave>) -> Result<Enclave> {
+        // Asked once now, so that a TEE that cannot derive keys is found
+        // out here and not at the first key.
+        tee.derive_key(b"enclaveme probe")?;
+        let store = self.key_store()?;
+        let keys =
+            crate::TeeDerivedEnclave::new(crate::TeeDerivedSeeds::new(tee.clone()), store.clone());
+        Ok(Enclave::from_parts(Arc::new(keys), Some(tee)).with_store(Some(store)))
     }
 
     /// An enclave in name only: keys held by ordinary software, stored
