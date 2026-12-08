@@ -614,6 +614,38 @@ fn a_file_that_asks_for_a_tee_needs_one() {
 }
 
 #[test]
+fn a_file_that_asks_for_members_in_a_tee_needs_them() {
+    let mut machines = Machines::new();
+    let plain = machines.file(&machines.plain_combiner());
+    let measurement = "4d".repeat(48);
+    let members =
+        format!("\n[members]\nlevel = \"hardware\"\nmeasurements = [\"{measurement}\"]\n");
+    let attested = plain.with_file_name("attested.toml");
+    std::fs::write(
+        &attested,
+        std::fs::read_to_string(&plain).unwrap() + &members,
+    )
+    .unwrap();
+
+    // A process with no evidence to show cannot be such a member.
+    assert!(matches!(
+        mpc::Member::open(&machines.members[0], &attested),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // A combiner that reads it gives members without evidence nothing.
+    machines.serve(&plain);
+    let enclave = mpc::connect(&machines.combiner, &attested).unwrap();
+    assert!(enclave.signing_key("release").is_err());
+    for dir in &machines.dirs[..3] {
+        assert_eq!(shares_in(dir.path()), 0);
+    }
+    // The same members, asked for nothing, take the key.
+    let enclave = mpc::connect(&machines.combiner, &plain).unwrap();
+    enclave.signing_key("release").unwrap();
+}
+
+#[test]
 fn a_member_must_keep_its_keys_across_restarts() {
     let machines = Machines::new();
     let file = machines.file(&machines.plain_combiner());

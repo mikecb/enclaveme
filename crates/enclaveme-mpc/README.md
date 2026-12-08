@@ -265,6 +265,13 @@ What to know (section 6 of [SPEC.md](SPEC.md) has the rest):
   connection (section 7 of [SPEC.md](SPEC.md)), so it can restart with new
   keys and still be the combiner. `Member::admit` can hold it to one
   machine.
+- **Members can show their own evidence.** A member made `showing` its
+  TEE answers the combiner's request with the evidence for its identity
+  key, and a combiner made `members_attested(policy)` asks every member
+  for it before sending or asking anything (section 7 of
+  [SPEC.md](SPEC.md)). One that does not pass counts as unreachable. The
+  policy is one for the group: it names what every member must be, not
+  which is on which machine.
 - **An address proves nothing.** It is the last hop's, and whatever the
   network makes it. Use it to narrow who is answered, never by itself.
 - Tested with processes that have no hardware evidence only.
@@ -310,9 +317,9 @@ What to know (section 11 of [SPEC.md](SPEC.md) has the rest):
 
 ## Not here yet
 
-Limits on rate and delays, a ready-made check for signed approvals, backups that need
-nobody there when they are made, and members that show their own
-evidence. See the project's DESIGN.md, section 7.
+Limits on rate and delays, a ready-made check for signed approvals, and
+backups that need nobody there when they are made. See the project's
+DESIGN.md, section 7.
 
 The set-up code above can be replaced by one file: the `enclaveme` crate's
 `mpc` feature reads a `group.toml` and does the rest.

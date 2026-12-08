@@ -31,6 +31,11 @@
 //! measurements = ["…"]         # the code it may run
 //! machines = ["…"]             # optional: only on these machines
 //! # key = "…"                  # optional: only the holder of this identity key
+//!
+//! # Optional: what every member must be, where they run in TEEs too.
+//! # [members]
+//! # level = "hardware"
+//! # measurements = ["…"]
 //! ```
 //!
 //! On every machine, once, to learn the key that goes in the file:
@@ -184,6 +189,14 @@
 //!     machine a place is on; TDX does not yet.
 //!   - `key`: if given, the combiner's identity key. Needed at level
 //!     `"none"`, where it is all that says who the combiner is.
+//! - `[members]`: optional. What the combiner requires of every member,
+//!   beyond its `key`: evidence for that key, on every connection, from
+//!   a place and code that meet it. A member that does not show it is
+//!   given no share and asked nothing, as if it could not be reached.
+//!   - `level`: `"hardware"` or `"operator"`, as above.
+//!   - `measurements`: the code the members may run. Needed.
+//!   - `machines`: if given, the only machines a member may run on. Any
+//!     member may be on any of them.
 //!
 //! # State that cannot be put back
 //!
@@ -230,6 +243,11 @@
 //! - A member needs an enclave that keeps its keys across restarts, such
 //!   as a TPM. In a confidential VM, whose keys last only as long as the
 //!   process, [`Member::open`] refuses rather than lose shares later.
+//! - A member started with a file that has `[members]` must run in a
+//!   TEE, and keep its identity key inside it as well as across
+//!   restarts: the evidence says the key is there. None of the TEEs that
+//!   `enclaveme::detect()` finds keeps keys across restarts yet, so for
+//!   now that is an [`Enclave`] the application puts together itself.
 //! - A combiner in a confidential VM needs no `key` in the file: it
 //!   proves a fresh identity key to the members with its evidence every
 //!   time. What it keeps on disk is public, and useless without the
@@ -880,14 +898,18 @@ fn combiner_of(local: &Enclave, file: GroupFile) -> Result<Combiner> {
             "the group file asks for a combiner in a TEE, and this process is not in one",
         ));
     }
-    Combiner::tcp(
+    let combiner = Combiner::tcp(
         file.group,
         identity,
         keys.clone(),
         tee.cloned(),
         &file.addresses,
     )?
-    .roles(&file.roles)
+    .roles(&file.roles)?;
+    Ok(match file.members {
+        Some(policy) => combiner.members_attested(policy),
+        None => combiner,
+    })
 }
 
 /// One of the machines that hold the shares of a group's keys.
@@ -920,12 +942,21 @@ impl Member {
                 capability: "holding shares in an enclave that forgets its keys when the process ends",
             });
         }
+        if file.members.is_some() && local.tee().is_none() {
+            return Err(Error::InvalidInput(
+                "the group file asks for members in a TEE, and this process is not in one",
+            ));
+        }
         let identity = own_identity(local)?;
         let (keys, store) = (keys.clone(), store.clone());
         let inner = match &file.combiner {
             Some(key) => member::Member::new(file.group, identity, key, file.policy, keys, store),
             None => member::Member::attested(file.group, identity, file.policy, keys, store),
         }?;
+        let inner = match local.tee() {
+            Some(tee) => inner.showing(tee.clone()),
+            None => inner,
+        };
         let number = usize::from(inner.number());
         let inner = inner.role(file.roles[number - 1]);
         let address = &file.addresses[number - 1];
@@ -1020,6 +1051,8 @@ struct GroupFile {
     combiner: Option<Vec<u8>>,
     /// What each member gives its share for, in the group's order.
     roles: Vec<Role>,
+    /// What every member's evidence must meet, if the file asks for any.
+    members: Option<Policy>,
 }
 
 /// Something wrong with a group file, said so that it can be put right.
@@ -1049,7 +1082,11 @@ impl GroupFile {
 
     fn parse(text: &str) -> Parsed<Self> {
         let file: Table = text.parse().map_err(|error| format!("{error}"))?;
-        known(&file, "the file", &["threshold", "member", "combiner"])?;
+        known(
+            &file,
+            "the file",
+            &["threshold", "member", "combiner", "members"],
+        )?;
 
         let threshold = match file.get("threshold") {
             Some(Value::Integer(threshold)) => u8::try_from(*threshold).ok(),
@@ -1130,13 +1167,13 @@ impl GroupFile {
                 "{PLACE}: list the `measurements` of the code the combiner may run"
             ));
         }
-        let mut policy = Policy::at_least(level);
-        for measurement in &measurements {
-            policy = policy.measurement(measurement);
-        }
-        for machine in &machines {
-            policy = policy.machine(machine);
-        }
+        let policy = policy(level, &measurements, &machines);
+
+        let members = match file.get("members") {
+            None => None,
+            Some(Value::Table(members)) => Some(Self::members(members)?),
+            Some(_) => return Err("[members] must be a table".into()),
+        };
 
         Ok(GroupFile {
             group,
@@ -1144,8 +1181,47 @@ impl GroupFile {
             policy,
             combiner: key,
             roles,
+            members,
         })
     }
+
+    /// What the `[members]` section says each member must show.
+    fn members(members: &Table) -> Parsed<Policy> {
+        const PLACE: &str = "[members]";
+        known(members, PLACE, &["level", "measurements", "machines"])?;
+        let level = match string(members, PLACE, "level")? {
+            "operator" => Level::Operator,
+            "hardware" => Level::Hardware,
+            "none" => {
+                return Err(format!(
+                    "{PLACE}: at level \"none\" members show nothing; \
+                     leave the section out"
+                ));
+            }
+            _ => return Err(format!("{PLACE}: `level` is \"hardware\" or \"operator\"")),
+        };
+        let measurements = list(members, PLACE, "measurements")?;
+        let machines = list(members, PLACE, "machines")?;
+        if measurements.is_empty() {
+            return Err(format!(
+                "{PLACE}: list the `measurements` of the code the members may run"
+            ));
+        }
+        Ok(policy(level, &measurements, &machines))
+    }
+}
+
+/// A policy that asks for `level`, one of `measurements`, and, if any are
+/// given, one of `machines`.
+fn policy(level: Level, measurements: &[Vec<u8>], machines: &[Vec<u8>]) -> Policy {
+    let mut policy = Policy::at_least(level);
+    for measurement in measurements {
+        policy = policy.measurement(measurement);
+    }
+    for machine in machines {
+        policy = policy.machine(machine);
+    }
+    policy
 }
 
 /// Refuses a table with a setting that is not one of `names`.
@@ -1329,6 +1405,50 @@ mod tests {
         // The same group, whoever reads the file.
         let again = GroupFile::parse(&text).unwrap();
         assert_eq!(again.group.id(), parsed.group.id());
+    }
+
+    #[test]
+    fn a_file_can_say_what_the_members_must_be() {
+        let combiner = format!("level = \"none\"\nkey = \"{}\"\n", key(9));
+        let with = |members: &str| format!("{}\n[members]\n{members}", file(&combiner));
+
+        // Without the section the members show nothing.
+        assert!(
+            GroupFile::parse(&file(&combiner))
+                .unwrap()
+                .members
+                .is_none()
+        );
+
+        let measurement = "4d".repeat(48);
+        let chip = "c1".repeat(64);
+        let parsed = GroupFile::parse(&with(&format!(
+            "level = \"operator\"\nmeasurements = [\"{measurement}\"]\nmachines = [\"{chip}\"]\n"
+        )))
+        .unwrap();
+        let members = parsed.members.unwrap();
+        assert_eq!(members.minimum().integrity, Level::Operator);
+        assert!(members.names_code());
+        // What the combiner must be is said apart from it.
+        assert_eq!(parsed.policy.minimum().integrity, Level::None);
+
+        for (members, said) in [
+            ("level = \"none\"\n", "leave the section out"),
+            ("level = \"hardware\"\n", "`measurements`"),
+            ("level = \"high\"\nmeasurements = [\"4d\"]\n", "`level`"),
+            (
+                "level = \"hardware\"\nmeasurements = [\"4d\"]\nkey = \"00\"\n",
+                "`key` is not a setting",
+            ),
+        ] {
+            let problem = problem(&with(members));
+            assert!(
+                problem.contains("[members]") && problem.contains(said),
+                "{problem}"
+            );
+        }
+        let text = format!("members = 1\n{}", file(&combiner));
+        assert!(problem(&text).contains("[members] must be a table"));
     }
 
     #[test]

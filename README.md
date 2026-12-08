@@ -37,6 +37,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Setting a group up from one file, `group.toml` (`enclaveme::mpc`, cargo feature `mpc`) | working; tested without hardware evidence only |
 | State that cannot be put back: a value whose latest version the group's members remember, so an older copy of its file is refused (`enclaveme::mpc::State`), and a budget of attempts or spending kept that way (`enclaveme::mpc::Budget`) | working; [specified](crates/enclaveme-mpc/SPEC.md); notices and does not repair; fails if more than half of the members' own files are put back too |
 | A combiner in an enclave proving its identity key to the group with hardware evidence | written; tested without hardware evidence only |
+| Members in enclaves proving their identity keys to the combiner with hardware evidence, before any share is sent or asked for | written; tested without hardware evidence only; no enclave that `detect()` finds keeps a member's keys across restarts yet |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys, Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
 | Everything after v0.1 | not started |
