@@ -20,6 +20,8 @@
 //! - [`member`] is a machine that holds a share of each of a group's keys.
 //! - [`purpose`] is what a share is asked for, so that a member can approve
 //!   each use of a key and keep to its role.
+//! - [`approval`] is a ready-made check for that: signatures by enough
+//!   of a list of named people over each use.
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
 //!   collecting enough shares for each use. It also deals the keys again:
@@ -35,6 +37,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod approval;
 pub mod channel;
 pub mod combiner;
 pub mod group;

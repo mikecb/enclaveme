@@ -108,6 +108,17 @@ let enclave = mpc::connect_with(&local, "group.toml", move |purpose| {
 })?;
 ```
 
+Signatures by named people are ready-made. Each approver signs
+`mpc::statement(...)` for the key, the operation and the digest with an
+ML-DSA key of their own, and each member checks them:
+
+```rust
+// Two of these three sign every use; refresh and reshare need nobody.
+let approvers = mpc::Approvers::new(2, [alice, bob, carol])?.not_for(Operation::DealAgain);
+let member = mpc::Member::open(&local, "group.toml")?.approved_by(approvers);
+// The combiner sends what it collected: mpc::approval::note(&approvals).
+```
+
 What to know:
 
 - **The key is whole while it is used**, in the one process that uses it. The

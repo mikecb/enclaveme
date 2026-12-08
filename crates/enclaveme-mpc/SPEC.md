@@ -4,7 +4,7 @@
 exactly what has and has not been checked.
 
 Each protocol in `enclaveme-mpc` is written down here before it is
-implemented. So far there are twelve:
+implemented. So far there are thirteen:
 
 1. Splitting a secret into shares that can be checked.
 2. A party releasing its share to an enclave that proves what it is.
@@ -24,6 +24,8 @@ implemented. So far there are twelve:
     an enclave's state is the latest.
 12. Rebuilding the combiner's records from what the parties hold, after
     they were lost or put back.
+13. Signed approvals: a ready-made check (9.4) that gives a share only
+    for a use that enough named people signed.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -2387,3 +2389,131 @@ none is the end. A body that is not of these forms could not be read.
 |---|---|
 | `01` | The request could not be read |
 | `06` | The party itself failed, for example its storage |
+
+## 13. Signed approvals, version 1
+
+### 13.1 What it does
+
+A party's check (9.4) can ask anything of the note. This section is one
+check, ready-made: the party gives its share only if *k* people, from a
+list the party was given, have each signed a statement of this one use of
+this key. The combiner's application collects the signatures and sends
+them as the note. Nothing changes in the messages of sections 6 and 9.
+
+### 13.2 The statement
+
+What an approver signs, for the group with id G (5.2), the key's context
+C (the dealing's, 1.6), and the purpose's operation and subject (9.2):
+
+| Field | Bytes |
+|---|---|
+| `"enclaveme/v1/approval"` | 21 |
+| version, `01` | 1 |
+| G | 64 |
+| `operation` | 1 |
+| `subject` | 64 |
+| C | the rest, 0 to 255 |
+
+G is the group whose parties are asked: the group that holds the key, or
+for a restore (10.4) the backup's group. For a key of a virtual enclave,
+C is `"key/"` ‖ the algorithm's id, big-endian (2) ‖ the key's name, and
+for the secret that seals it is `"seal"`.
+
+An approver signs it with ML-DSA-87 or ML-DSA-65 (FIPS 204), with an
+empty context string, as any EnclaveMe signing key does.
+
+### 13.3 The note
+
+| Field | Bytes |
+|---|---|
+| version, `01` | 1 |
+| `count` | 1 |
+| `count` approvals, each: | |
+| — approver id | 32 |
+| — algorithm: `01` ML-DSA-87, `02` ML-DSA-65 | 1 |
+| — signature | 4627 for ML-DSA-87, 3309 for ML-DSA-65 |
+| the application's own | the rest |
+
+An approver's id is the first 32 bytes of SHA-512(`"enclaveme/v1/approver"`
+‖ algorithm ‖ public key). With a note of at most 16,384 bytes (9.2), a
+note holds at most three ML-DSA-87 approvals, or four ML-DSA-65. Anything
+after the approvals is the application's, and this check does not read it.
+
+### 13.4 What a party does
+
+A party is given a list of approvers, each an algorithm and a public key,
+a number *k* between 1 and the number of approvers, and operations that
+need no approval, usually none or `05`. Keys that appear twice count once.
+A list for which *k* approvals cannot fit in one note is refused when it
+is given.
+
+On a `02` request that has passed 9.4, steps 1 to 3, the check approves
+when:
+
+1. The operation is one that needs no approval; or
+2. The note begins with approvals of this version (13.3), and *k* distinct
+   approvers on the party's list each have an approval in it whose
+   algorithm is that approver's and whose signature verifies under the
+   approver's key over the statement (13.2) for the party's own group,
+   the dealing's context, and the purpose's operation and subject.
+
+An approval from someone not on the list, a second approval from the same
+approver, or one that does not verify, is passed over. A note that does
+not read is no approvals. Otherwise the answer is `05`, as for any check
+that refuses (4.2).
+
+### 13.5 Rules for using it
+
+- **The list comes from somewhere the party trusts**, as its policy does.
+  Whoever can change one party's list can approve anything that party
+  gives a share for; *t* such parties, any use of the key.
+- **Approvers keep their keys as the key they approve deserves**, ideally
+  in an enclave of their own. *k* of them, with a combiner whose code the
+  parties accept, can use the key at will.
+- **Exempt dealing again where nobody can sign each time.** With `05`
+  exempt, refresh, reshare and backup go ahead as before (9.4 still
+  decides where a key may go). Without it, each needs approvals for the
+  receiving group's id.
+- **Sealing needs a standing approval.** Its subject is all zeros, so an
+  approval to seal with a key is an approval to seal anything with it,
+  for as long as the approval exists.
+- **Same list, same *k*, on every party** of a group, or the key is as
+  easy to use as its *t* most lenient parties make it.
+
+### 13.6 Why it holds
+
+**An approval is for one use of one key in one group.** The statement
+binds the group's id, the operation, the subject and the key's context,
+under a label of its own, so it cannot be taken for a signature of
+another kind or moved to another message, operation, key or group. The
+party computes the statement itself from what it holds and was asked;
+nothing in the note says what was signed.
+
+**The approvals are what the combiner's code sent.** The note is in the
+purpose, the purpose is the payload, and the payload is bound into the
+combiner's evidence (9.6).
+
+***k* means *k* people.** Approvals are counted by approver id, and each
+id stands for one key on the party's list; the signature must verify
+under that key. A key listed twice is one approver.
+
+### 13.7 What it does not give
+
+- **No expiry, and no count.** An approval is good for its subject for
+  ever, and for as many uses as the combiner makes of it. Using it twice
+  signs the same message twice, or decrypts the same ciphertext twice.
+  Limits on that need a clock or state (DESIGN.md, 7.12).
+- **It says nothing of the combiner.** *t* shares are the key, approved
+  or not (9.7). The approvals decide what honest combiner code does with
+  it.
+- **The approvers see what they are shown.** They sign a digest; seeing
+  the message is up to the application that asks them.
+- **No revocation.** A key taken off a party's list stops counting there
+  at once; approvals it made are still good on parties that have not
+  been told.
+- **Three or four approvers per use at most**, by the note's length.
+
+### 13.8 Encodings
+
+This section adds no message and no status. The statement and the note
+are those of 13.2 and 13.3.

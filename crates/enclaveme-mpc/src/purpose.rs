@@ -48,7 +48,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Operation::Sign => 1,
             Operation::Decapsulate => 2,

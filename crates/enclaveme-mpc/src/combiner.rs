@@ -3414,6 +3414,81 @@ mod tests {
     }
 
     #[test]
+    fn people_approve_each_signature_with_a_key_held_by_the_group() {
+        use crate::approval::{self, Approval, Approver, Approvers};
+        use enclaveme_core::seeded::key_context;
+        use sha2::Digest;
+
+        // Two of three people sign off each use; refreshing needs nobody.
+        let seeds = [[1u8; 32], [2; 32], [3; 32]];
+        let people: Vec<Approver> = seeds
+            .iter()
+            .map(|seed| {
+                let key = soft::public_key(SIG, seed).unwrap();
+                Approver::new(SigAlgorithm::MlDsa87, &key).unwrap()
+            })
+            .collect();
+        let approvers = Approvers::new(2, people.clone())
+            .unwrap()
+            .not_for(Operation::DealAgain);
+        let setup = setup_with(Policy::new(), |member| {
+            member.approved_by(approvers.clone())
+        });
+
+        // The application on the combiner's side sends whatever approvals
+        // it has collected for the message.
+        let collected: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let shown = collected.clone();
+        let combiner = setup
+            .combiner_as(&setup.combiner)
+            .noting(move |_| shown.lock().unwrap().clone());
+        let enclave = VirtualEnclave::new(combiner, setup.records.clone());
+        let key = name("release");
+        let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
+
+        // What each person signs: this group, this key, signing, this message.
+        let approve = |who: &[usize], key: &KeyName, message: &[u8]| {
+            let digest: [u8; 64] = sha2::Sha512::digest(message).into();
+            let statement = approval::statement(
+                &setup.group.id(),
+                &key_context(key, SIG),
+                Operation::Sign,
+                &digest,
+            );
+            let approvals: Vec<Approval> = who
+                .iter()
+                .map(|&person| {
+                    let signature =
+                        soft::sign(SigAlgorithm::MlDsa87, &seeds[person], &statement).unwrap();
+                    Approval::new(&people[person], &signature).unwrap()
+                })
+                .collect();
+            *collected.lock().unwrap() = approval::note(&approvals).unwrap();
+        };
+        let nobody = |outcome: Result<Vec<u8>>| {
+            matches!(outcome, Err(Error::QuorumUnavailable { have: 0, need: 2 }))
+        };
+
+        approve(&[0, 2], &key, b"release 1.2.3");
+        let signature = enclave.sign(&key, b"release 1.2.3").unwrap();
+        verify(&info.public_key, b"release 1.2.3", &signature);
+        // Not another message with the same approvals,
+        assert!(nobody(enclave.sign(&key, b"release 6.6.6")));
+        // nor with one person's,
+        approve(&[1], &key, b"release 1.2.4");
+        assert!(nobody(enclave.sign(&key, b"release 1.2.4")));
+        // nor with approvals for another key.
+        approve(&[0, 1], &name("test"), b"release 1.2.4");
+        assert!(nobody(enclave.sign(&key, b"release 1.2.4")));
+
+        // A refresh goes ahead, and the approvals still hold after it.
+        enclave.renew().unwrap();
+        approve(&[1, 2], &key, b"release 1.2.4");
+        let signature = enclave.sign(&key, b"release 1.2.4").unwrap();
+        verify(&info.public_key, b"release 1.2.4", &signature);
+    }
+
+    #[test]
     fn only_the_groups_own_records_are_renewed() {
         // The group's records are kept beside those of a software
         // enclave, which has nothing to renew.
