@@ -224,6 +224,21 @@ let combiner = combiner.noting(move |purpose| {
 });
 ```
 
+An approver's key can come from a passkey such as a YubiKey
+(`approval::PasskeyApprover`, section 13.9 of [SPEC.md](SPEC.md)). The
+passkey's PRF (WebAuthn's `prf` extension, or CTAP2 `hmac-secret` with
+`approval::passkey_hmac_secret_salt`) gives 32 bytes after a touch and a
+PIN, and the ML-DSA key is derived from them each time. Nothing is
+stored, and the approvals are ordinary ML-DSA ones:
+
+```rust
+// Asked with user verification, for approval::passkey_prf_input(b"approvals").
+let me = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &prf_output)?;
+let listed = me.approver().clone();          // once, onto members' lists
+let approval = me.approve(&group, &context, Operation::Sign, &digest, &terms)?;
+drop(me);                                    // the key is wiped
+```
+
 Each member reads the expiry on its own clock and counts uses in its own
 store, before its share leaves. With *t* over half of *n*, an approval for
 one use is used once; otherwise up to ⌊*n* × uses / *t*⌋ times.

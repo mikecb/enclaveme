@@ -70,7 +70,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use enclaveme_core::{Error, KeyName, KeyStore, Result, SigAlgorithm, soft};
-use sha2::{Digest, Sha512};
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroizing;
 
 use crate::purpose::{MAX_NOTE_LEN, Operation, Purpose, SUBJECT_LEN};
 use crate::release::Asking;
@@ -80,6 +82,10 @@ const VERSION: u8 = 2;
 const STATEMENT_LABEL: &[u8] = b"enclaveme/v1/approval";
 const APPROVER_LABEL: &[u8] = b"enclaveme/v1/approver";
 const COUNT_LABEL: &[u8] = b"enclaveme/v1/approval-count";
+/// Begins what a passkey's PRF is asked for (13.9).
+const PASSKEY_INPUT_LABEL: &[u8] = b"enclaveme/v1/approver-passkey";
+/// The salt with which a PRF output becomes an approver's seed (13.9).
+const PASSKEY_KEY_LABEL: &[u8] = b"enclaveme/v1/approver-passkey-key";
 /// Where a member keeps its count of an approval's uses.
 const COUNT_PREFIX: &str = "approval-";
 const COUNT_VERSION: u8 = 1;
@@ -321,6 +327,117 @@ impl Approval {
     /// Who signed it.
     pub fn approver(&self) -> &[u8; APPROVER_ID_LEN] {
         &self.approver
+    }
+}
+
+/// The longest name a passkey approver's key may have (13.9).
+pub const MAX_PASSKEY_NAME_LEN: usize = 64;
+/// The length of a PRF output, from WebAuthn's `prf` extension or CTAP2's
+/// `hmac-secret`.
+pub const PRF_OUTPUT_LEN: usize = 32;
+
+/// What a passkey's PRF is asked for: the input WebAuthn's `prf`
+/// extension takes as `eval.first` (13.9).
+///
+/// `name` tells apart the approver keys one passkey can give; most
+/// people need one, and any fixed name will do. At most
+/// [`MAX_PASSKEY_NAME_LEN`] bytes.
+pub fn passkey_prf_input(name: &[u8]) -> Result<Vec<u8>> {
+    if name.len() > MAX_PASSKEY_NAME_LEN {
+        return Err(Error::InvalidInput("the passkey key's name is too long"));
+    }
+    let mut input = Vec::with_capacity(PASSKEY_INPUT_LABEL.len() + 1 + name.len());
+    input.extend_from_slice(PASSKEY_INPUT_LABEL);
+    input.push(0);
+    input.extend_from_slice(name);
+    Ok(input)
+}
+
+/// The salt to give CTAP2's `hmac-secret` for the same output as
+/// WebAuthn's `prf` gives for [`passkey_prf_input`]: SHA-256 of
+/// `"WebAuthn PRF"`, a zero byte and the input, as browsers make it.
+///
+/// For talking to a security key directly, without a browser.
+pub fn passkey_hmac_secret_salt(name: &[u8]) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"WebAuthn PRF\0");
+    hash.update(passkey_prf_input(name)?);
+    Ok(hash.finalize().into())
+}
+
+/// An approver whose key comes from a passkey: a security key such as a
+/// YubiKey, or any authenticator with WebAuthn's `prf` extension (13.9).
+///
+/// The passkey's PRF, asked for [`passkey_prf_input`], gives 32 bytes
+/// only to someone who has the passkey and passes its check; the ML-DSA
+/// key is derived from them. Nothing is stored: the same passkey, asked
+/// the same way, gives the same key again. The key is in this process's
+/// memory while this value lives, and is wiped when it is dropped, so
+/// make one, approve, and drop it.
+///
+/// Approvals made with it are ordinary ML-DSA approvals: members check
+/// them against [`approver`](Self::approver)'s public key like any other,
+/// and need not know a passkey was involved.
+///
+/// Always ask the PRF with user verification (a PIN or biometric).
+/// CTAP2 keeps two secrets per credential, one for each, so asking
+/// without it gives a different key, which no member has on its list.
+pub struct PasskeyApprover {
+    seed: soft::Seed,
+    approver: Approver,
+}
+
+impl core::fmt::Debug for PasskeyApprover {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PasskeyApprover")
+            .field("approver", &self.approver)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PasskeyApprover {
+    /// The approver for this PRF output, with a key of `algorithm`
+    /// (ML-DSA-87 or ML-DSA-65). One output gives a different key for
+    /// each algorithm.
+    pub fn from_prf(algorithm: SigAlgorithm, prf_output: &[u8]) -> Result<Self> {
+        let (code, ..) = self::algorithm(algorithm).ok_or(Error::Unsupported {
+            capability: "approvals with this algorithm",
+        })?;
+        if prf_output.len() != PRF_OUTPUT_LEN {
+            return Err(Error::InvalidInput("a PRF output is 32 bytes"));
+        }
+        let mut seed: soft::Seed = Zeroizing::new([0; soft::SEED_LEN]);
+        Hkdf::<Sha512>::new(Some(PASSKEY_KEY_LABEL), prf_output)
+            .expand(&[code], seed.as_mut_slice())
+            .expect("32 bytes is a valid length");
+        let public_key = soft::public_key(algorithm.into(), &seed)?;
+        let approver = Approver::new(algorithm, &public_key)?;
+        Ok(Self { seed, approver })
+    }
+
+    /// Who this is, for members' lists: the algorithm and public key.
+    pub fn approver(&self) -> &Approver {
+        &self.approver
+    }
+
+    /// Signs a statement made elsewhere, as by the facade's
+    /// `enclaveme::mpc::statement`. Give the signature to
+    /// [`Approval::new`] with [`approver`](Self::approver).
+    pub fn sign(&self, statement: &[u8]) -> Result<Vec<u8>> {
+        soft::sign(self.approver.algorithm, &self.seed, statement)
+    }
+
+    /// Signs the [`statement`] for one use on `terms`, for the note.
+    pub fn approve(
+        &self,
+        group: &[u8; ID_LEN],
+        context: &[u8],
+        operation: Operation,
+        subject: &[u8; SUBJECT_LEN],
+        terms: &Terms,
+    ) -> Result<Approval> {
+        let signature = self.sign(&statement(group, context, operation, subject, terms))?;
+        Approval::new(&self.approver, &signature)
     }
 }
 
@@ -772,6 +889,85 @@ mod tests {
         let time = Arc::new(Mutex::new(NOW));
         let read = time.clone();
         (time, move || at(*read.lock().unwrap()))
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn passkey_input_and_salt_are_as_written() {
+        // Worked out apart from this code (13.9).
+        assert_eq!(
+            hex(&passkey_prf_input(b"approvals").unwrap()),
+            "656e636c6176656d652f76312f617070726f7665722d706173736b657900617070726f76616c73"
+        );
+        assert_eq!(
+            hex(&passkey_hmac_secret_salt(b"approvals").unwrap()),
+            "95ac089abb8b710e77362c12763e4069c24c13e4ef834c763d982ae0a39b0be1"
+        );
+        assert!(passkey_prf_input(&[b'a'; MAX_PASSKEY_NAME_LEN]).is_ok());
+        assert!(passkey_prf_input(&[b'a'; MAX_PASSKEY_NAME_LEN + 1]).is_err());
+        assert!(passkey_hmac_secret_salt(&[b'a'; MAX_PASSKEY_NAME_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn a_passkey_gives_the_same_key_each_time() {
+        let output = [0x42; PRF_OUTPUT_LEN];
+        let first = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &output).unwrap();
+        let again = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &output).unwrap();
+        assert_eq!(first.approver(), again.approver());
+        // Seeds worked out apart from this code: HKDF-SHA-512 (13.9).
+        assert_eq!(
+            hex(first.seed.as_slice()),
+            "f4ef6ac695bbb9cbed56ad18897659371fe660572ded1964990ec6d326e4c48e"
+        );
+        let other = PasskeyApprover::from_prf(SigAlgorithm::MlDsa65, &output).unwrap();
+        assert_eq!(
+            hex(other.seed.as_slice()),
+            "5aec5492421b8d5e0730404dfc62297bbee6f656da2fb5a6f50f690ff68c1a2c"
+        );
+        assert_eq!(other.approver().algorithm(), SigAlgorithm::MlDsa65);
+        // Another passkey, another key.
+        let elsewhere = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0x43; 32]).unwrap();
+        assert_ne!(first.approver(), elsewhere.approver());
+        // The key itself is not shown.
+        assert!(!format!("{first:?}").contains("seed"));
+
+        assert!(PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0; 31]).is_err());
+        assert!(PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0; 33]).is_err());
+        assert!(PasskeyApprover::from_prf(SigAlgorithm::LegacyP256HardwareOnly, &output).is_err());
+    }
+
+    #[test]
+    fn passkey_approvals_count_like_any_other() {
+        let people = people();
+        let passkey = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0x42; 32]).unwrap();
+        let approvers =
+            Approvers::new(2, [people[0].approver.clone(), passkey.approver().clone()]).unwrap();
+        let signing = Purpose::of(Use::Sign(b"release 1.2.3")).unwrap();
+        let terms = open();
+        let approval = |subject: &[u8; SUBJECT_LEN]| {
+            passkey
+                .approve(&GROUP, CONTEXT, signing.operation(), subject, &terms)
+                .unwrap()
+        };
+        let with = |approvals: &[Approval]| note(&terms, approvals).unwrap();
+
+        let both = with(&[
+            people[0].approve_on(&GROUP, CONTEXT, &signing, &terms),
+            approval(signing.subject()),
+        ]);
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&both)));
+        // Alone it is one of two,
+        let alone = with(&[approval(signing.subject())]);
+        assert!(!approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&alone)));
+        // and for another message it approves nothing.
+        let other = with(&[
+            people[0].approve_on(&GROUP, CONTEXT, &signing, &terms),
+            approval(&[9; SUBJECT_LEN]),
+        ]);
+        assert!(!approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&other)));
     }
 
     #[test]
