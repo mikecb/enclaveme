@@ -3415,7 +3415,7 @@ mod tests {
 
     #[test]
     fn people_approve_each_signature_with_a_key_held_by_the_group() {
-        use crate::approval::{self, Approval, Approver, Approvers};
+        use crate::approval::{self, Approval, Approver, Approvers, Terms};
         use enclaveme_core::seeded::key_context;
         use sha2::Digest;
 
@@ -3446,14 +3446,16 @@ mod tests {
         let key = name("release");
         let info = enclave.generate(&key, SIG, &KeyPolicy::new()).unwrap();
 
-        // What each person signs: this group, this key, signing, this message.
-        let approve = |who: &[usize], key: &KeyName, message: &[u8]| {
+        // What each person signs: this group, this key, signing, this
+        // message, on these terms.
+        let approve_on = |terms: &Terms, who: &[usize], key: &KeyName, message: &[u8]| {
             let digest: [u8; 64] = sha2::Sha512::digest(message).into();
             let statement = approval::statement(
                 &setup.group.id(),
                 &key_context(key, SIG),
                 Operation::Sign,
                 &digest,
+                terms,
             );
             let approvals: Vec<Approval> = who
                 .iter()
@@ -3463,8 +3465,11 @@ mod tests {
                     Approval::new(&people[person], &signature).unwrap()
                 })
                 .collect();
-            *collected.lock().unwrap() = approval::note(&approvals).unwrap();
+            *collected.lock().unwrap() = approval::note(terms, &approvals).unwrap();
         };
+        let standing = Terms::new().unwrap();
+        let approve =
+            |who: &[usize], key: &KeyName, message: &[u8]| approve_on(&standing, who, key, message);
         let nobody = |outcome: Result<Vec<u8>>| {
             matches!(outcome, Err(Error::QuorumUnavailable { have: 0, need: 2 }))
         };
@@ -3486,6 +3491,17 @@ mod tests {
         approve(&[1, 2], &key, b"release 1.2.4");
         let signature = enclave.sign(&key, b"release 1.2.4").unwrap();
         verify(&info.public_key, b"release 1.2.4", &signature);
+
+        // An approval for one use signs once. Two of three members are
+        // needed, so no two can be found that have not given their share
+        // for it.
+        let once = Terms::new().unwrap().uses(1).unwrap();
+        approve_on(&once, &[0, 1], &key, b"release 1.2.5");
+        enclave.sign(&key, b"release 1.2.5").unwrap();
+        assert!(matches!(
+            enclave.sign(&key, b"release 1.2.5"),
+            Err(Error::QuorumUnavailable { have: 1, need: 2 })
+        ));
     }
 
     #[test]
