@@ -3,32 +3,42 @@
 //! A member's own check ([`Member::approve`](crate::member::Member::approve))
 //! can ask for anything in the [note](crate::purpose::Purpose::note). The
 //! check here asks for one thing: signatures by enough of a list of named
-//! people, each over this use of this key. A member that has it gives its
-//! share only when *k* of its [`Approvers`] signed the [`statement`] for
-//! the operation, its subject, the key's context and the member's group.
+//! people, each over this use of this key, on [`Terms`] they set. A member
+//! that has it gives its share only when *k* of its [`Approvers`] signed the
+//! [`statement`] for the operation, its subject, the key's context, the
+//! member's group and the terms, and only while the terms allow.
 //!
 //! ```no_run
+//! use std::time::{Duration, SystemTime};
+//!
 //! use enclaveme_core::SigAlgorithm;
-//! use enclaveme_mpc::approval::{self, Approval, Approver, Approvers};
+//! use enclaveme_mpc::approval::{self, Approval, Approver, Approvers, Terms};
 //! use enclaveme_mpc::member::Member;
 //! use enclaveme_mpc::purpose::Operation;
 //!
 //! # fn main() -> enclaveme_core::Result<()> {
 //! # let (member, alice, bob, carol): (Member, Vec<u8>, Vec<u8>, Vec<u8>) = todo!();
-//! // On each member: two of these three sign every use; a refresh needs none.
+//! // On each member: two of these three sign every use, each approval
+//! // lasts a day at most; a refresh needs none.
 //! let approvers = Approvers::new(2, [
 //!     Approver::new(SigAlgorithm::MlDsa87, &alice)?,
 //!     Approver::new(SigAlgorithm::MlDsa87, &bob)?,
 //!     Approver::new(SigAlgorithm::MlDsa87, &carol)?,
 //! ])?
+//! .lasting_at_most(Duration::from_secs(24 * 60 * 60))
 //! .not_for(Operation::DealAgain);
 //! let member = member.approved_by(approvers);
+//!
+//! // Whoever asks the approvers: good for one use, for the next hour.
+//! let terms = Terms::new()?
+//!     .until(SystemTime::now() + Duration::from_secs(60 * 60))?
+//!     .uses(1)?;
 //! # Ok(()) }
 //! ```
 //!
 //! Each approver signs, with a key of their own, the [`statement`] for the
-//! use; the application on the combiner's side puts the signatures in the
-//! note with [`note`] (see
+//! use and the terms; the application on the combiner's side puts the
+//! terms and the signatures in the note with [`note`] (see
 //! [`Combiner::noting`](crate::combiner::Combiner::noting)).
 //!
 //! # Rules for using it
@@ -37,9 +47,17 @@
 //!   trusts, as its policy does. Whoever can change a member's list can
 //!   approve anything that member gives a share for.
 //! - An approval is for one subject: one message, ciphertext or blob, or
-//!   one group a key is dealt to. It does not expire, and it can be used
-//!   again for the same subject. Sealing has no subject, so an approval to
-//!   seal with a key is an approval to seal anything with it.
+//!   one group a key is dealt to. Sealing has no subject, so an approval
+//!   to seal with a key is an approval to seal anything with it, until it
+//!   expires or is used up.
+//! - An expiry is read on each member's own clock, which is whoever runs
+//!   the member's machine. To use an approval after it expires, the
+//!   threshold of members' clocks have to be set back.
+//! - A limit on uses is counted by each member, in its store: a member
+//!   gives its share at most that many times for one approval. The
+//!   combiner needs *t* shares a use, so a group of *n* gives at most
+//!   ⌊*n* × uses / *t*⌋ uses; with *t* more than half of *n*, an approval
+//!   for one use is used once.
 //! - A note holds at most fourteen ML-DSA-87 approvals, or nineteen
 //!   ML-DSA-65. The list of approvers can be longer; only the number
 //!   needed has to fit.
@@ -48,19 +66,32 @@
 //!   9.7).
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use enclaveme_core::{Error, Result, SigAlgorithm, soft};
+use enclaveme_core::{Error, KeyName, KeyStore, Result, SigAlgorithm, soft};
 use sha2::{Digest, Sha512};
 
 use crate::purpose::{MAX_NOTE_LEN, Operation, Purpose, SUBJECT_LEN};
 use crate::release::Asking;
 use crate::sharing::ID_LEN;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const STATEMENT_LABEL: &[u8] = b"enclaveme/v1/approval";
 const APPROVER_LABEL: &[u8] = b"enclaveme/v1/approver";
+const COUNT_LABEL: &[u8] = b"enclaveme/v1/approval-count";
+/// Where a member keeps its count of an approval's uses.
+const COUNT_PREFIX: &str = "approval-";
+const COUNT_VERSION: u8 = 1;
 /// The length of an approver's id.
 pub const APPROVER_ID_LEN: usize = 32;
+/// The length of an approval's id (13.2).
+pub const APPROVAL_ID_LEN: usize = 16;
+/// The length of the terms: expiry, uses and id.
+const TERMS_LEN: usize = 8 + 4 + APPROVAL_ID_LEN;
+/// A count kept by a member: version, digest of the statement, expiry,
+/// uses made.
+const COUNT_LEN: usize = 1 + 64 + 8 + 4;
 
 /// The algorithms an approver's key may have, with their codes (13.3)
 /// and the lengths of their public keys and signatures.
@@ -83,7 +114,109 @@ fn by_code(code: u8) -> Option<(SigAlgorithm, usize)> {
         .map(|&(algorithm, _, _, signature)| (algorithm, signature))
 }
 
-/// What an approver signs to approve one use of one key (13.2).
+fn seconds(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
+}
+
+/// How long an approval lasts and how often it may be used (13.2). Every
+/// approver of one use signs the same terms.
+///
+/// The id tells apart approvals of the same use on the same terms, so
+/// that each has its own count. [`Terms::new`] picks one at random.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Terms {
+    /// Seconds since 1970 at which the approval stops counting; 0 for
+    /// never.
+    until: u64,
+    /// How many times each member gives its share for it; 0 for no limit.
+    uses: u32,
+    id: [u8; APPROVAL_ID_LEN],
+}
+
+impl Terms {
+    /// Terms with a fresh random id, no expiry and no limit on uses.
+    ///
+    /// # Errors
+    ///
+    /// Only if the system's random source fails.
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_id(*soft::random::<APPROVAL_ID_LEN>()?))
+    }
+
+    /// Terms with this id, no expiry and no limit on uses. Two approvals
+    /// of the same use on the same terms and id share one count.
+    pub fn with_id(id: [u8; APPROVAL_ID_LEN]) -> Self {
+        Self {
+            until: 0,
+            uses: 0,
+            id,
+        }
+    }
+
+    /// The approval stops counting at `time`, to the second, on each
+    /// member's clock.
+    ///
+    /// # Errors
+    ///
+    /// If `time` is not after the start of 1970.
+    pub fn until(mut self, time: SystemTime) -> Result<Self> {
+        self.until = seconds(time)
+            .filter(|&seconds| seconds > 0)
+            .ok_or(Error::InvalidInput("an approval must expire after 1970"))?;
+        Ok(self)
+    }
+
+    /// Each member gives its share for the approval at most `uses` times.
+    ///
+    /// # Errors
+    ///
+    /// If `uses` is zero.
+    pub fn uses(mut self, uses: u32) -> Result<Self> {
+        if uses == 0 {
+            return Err(Error::InvalidInput("an approval must allow a use"));
+        }
+        self.uses = uses;
+        Ok(self)
+    }
+
+    /// When the approval stops counting, if ever.
+    pub fn expires(&self) -> Option<SystemTime> {
+        (self.until != 0).then(|| UNIX_EPOCH + Duration::from_secs(self.until))
+    }
+
+    /// How many times each member gives its share for it, if limited.
+    pub fn limit(&self) -> Option<u32> {
+        (self.uses != 0).then_some(self.uses)
+    }
+
+    /// The approval's id.
+    pub fn id(&self) -> &[u8; APPROVAL_ID_LEN] {
+        &self.id
+    }
+
+    fn to_bytes(self) -> [u8; TERMS_LEN] {
+        let mut bytes = [0; TERMS_LEN];
+        bytes[..8].copy_from_slice(&self.until.to_be_bytes());
+        bytes[8..12].copy_from_slice(&self.uses.to_be_bytes());
+        bytes[12..].copy_from_slice(&self.id);
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8; TERMS_LEN]) -> Self {
+        let (until, rest) = bytes.split_first_chunk::<8>().expect("long enough");
+        let (uses, id) = rest.split_first_chunk::<4>().expect("long enough");
+        Self {
+            until: u64::from_be_bytes(*until),
+            uses: u32::from_be_bytes(*uses),
+            id: id.try_into().expect("the rest is the id"),
+        }
+    }
+}
+
+/// What an approver signs to approve one use of one key, on `terms`
+/// (13.2).
 ///
 /// `group` is the id of the group whose members are asked: the group that
 /// holds the key, or the backup a restore takes it from. `context` is the
@@ -95,13 +228,17 @@ pub fn statement(
     context: &[u8],
     operation: Operation,
     subject: &[u8; SUBJECT_LEN],
+    terms: &Terms,
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(STATEMENT_LABEL.len() + 1 + ID_LEN + 1 + 64 + context.len());
+    let mut bytes = Vec::with_capacity(
+        STATEMENT_LABEL.len() + 1 + ID_LEN + 1 + SUBJECT_LEN + TERMS_LEN + context.len(),
+    );
     bytes.extend_from_slice(STATEMENT_LABEL);
     bytes.push(VERSION);
     bytes.extend_from_slice(group);
     bytes.push(operation.code());
     bytes.extend_from_slice(subject);
+    bytes.extend_from_slice(&terms.to_bytes());
     bytes.extend_from_slice(context);
     bytes
 }
@@ -187,15 +324,17 @@ impl Approval {
     }
 }
 
-/// The note that carries these approvals (13.3), for
-/// [`Combiner::noting`](crate::combiner::Combiner::noting).
+/// The note that carries the terms and these approvals of them (13.3),
+/// for [`Combiner::noting`](crate::combiner::Combiner::noting).
 ///
 /// The application may add bytes of its own after it. The check reads
-/// only the approvals.
-pub fn note(approvals: &[Approval]) -> Result<Vec<u8>> {
+/// only the terms and the approvals.
+pub fn note(terms: &Terms, approvals: &[Approval]) -> Result<Vec<u8>> {
     let count = u8::try_from(approvals.len())
         .map_err(|_| Error::InvalidInput("too many approvals for one note"))?;
-    let mut bytes = vec![VERSION, count];
+    let mut bytes = vec![VERSION];
+    bytes.extend_from_slice(&terms.to_bytes());
+    bytes.push(count);
     for approval in approvals {
         let (code, ..) = algorithm(approval.algorithm).expect("checked when made");
         bytes.extend_from_slice(&approval.approver);
@@ -211,13 +350,14 @@ pub fn note(approvals: &[Approval]) -> Result<Vec<u8>> {
 /// An approval as a note has it: who, with what, and the signature.
 type Entry<'a> = ([u8; APPROVER_ID_LEN], SigAlgorithm, &'a [u8]);
 
-/// Reads the approvals at the start of a note. `None` if they are not
-/// well formed.
-fn read(note: &[u8]) -> Option<Vec<Entry<'_>>> {
-    let [VERSION, count, rest @ ..] = note else {
+/// Reads the terms and the approvals at the start of a note. `None` if
+/// they are not well formed.
+fn read(note: &[u8]) -> Option<(Terms, Vec<Entry<'_>>)> {
+    let [VERSION, rest @ ..] = note else {
         return None;
     };
-    let mut rest: &[u8] = rest;
+    let (terms, rest) = rest.split_first_chunk::<TERMS_LEN>()?;
+    let (count, mut rest) = rest.split_first()?;
     let mut entries = Vec::with_capacity(usize::from(*count));
     for _ in 0..*count {
         let (approver, after) = rest.split_first_chunk::<APPROVER_ID_LEN>()?;
@@ -230,16 +370,40 @@ fn read(note: &[u8]) -> Option<Vec<Entry<'_>>> {
         entries.push((*approver, algorithm, signature));
         rest = after;
     }
-    Some(entries)
+    Some((Terms::from_bytes(terms), entries))
 }
 
-/// A member's list of approvers, and how many of them must approve each
-/// use (13.4).
-#[derive(Clone, Debug)]
+type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// A member's list of approvers, how many of them must approve each use,
+/// and what terms it accepts (13.4).
+#[derive(Clone)]
 pub struct Approvers {
     needed: usize,
     approvers: Vec<Approver>,
     exempt: Vec<Operation>,
+    /// The longest an approval may last from now, if limited.
+    lasting: Option<Duration>,
+    /// The most uses an approval may allow, if limited.
+    most_uses: Option<u32>,
+    clock: Clock,
+    /// Where uses are counted, if anywhere.
+    counts: Option<Arc<dyn KeyStore>>,
+    /// Held while a count is read and written, by every clone.
+    counting: Arc<Mutex<()>>,
+}
+
+impl core::fmt::Debug for Approvers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Approvers")
+            .field("needed", &self.needed)
+            .field("approvers", &self.approvers)
+            .field("exempt", &self.exempt)
+            .field("lasting", &self.lasting)
+            .field("most_uses", &self.most_uses)
+            .field("counting", &self.counts.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Approvers {
@@ -264,7 +428,7 @@ impl Approvers {
             .map(|approver| APPROVER_ID_LEN + 1 + approver.signature_len())
             .collect();
         lengths.sort_unstable();
-        if 2 + lengths[..needed].iter().sum::<usize>() > MAX_NOTE_LEN {
+        if 2 + TERMS_LEN + lengths[..needed].iter().sum::<usize>() > MAX_NOTE_LEN {
             return Err(Error::InvalidInput(
                 "that many approvals do not fit in one note",
             ));
@@ -273,6 +437,11 @@ impl Approvers {
             needed,
             approvers,
             exempt: Vec::new(),
+            lasting: None,
+            most_uses: None,
+            clock: Arc::new(SystemTime::now),
+            counts: None,
+            counting: Arc::new(Mutex::new(())),
         })
     }
 
@@ -288,18 +457,62 @@ impl Approvers {
         self
     }
 
+    /// Accepts only approvals that expire, and no later than `lasting`
+    /// from the moment they are used. Without this, the approvers' terms
+    /// decide, and an approval with no expiry is good for ever.
+    #[must_use]
+    pub fn lasting_at_most(mut self, lasting: Duration) -> Self {
+        self.lasting = Some(lasting);
+        self
+    }
+
+    /// Accepts only approvals limited to at most `uses` uses. Without
+    /// this, the approvers' terms decide, and an approval with no limit
+    /// can be used again for its subject as often as asked.
+    ///
+    /// Zero is taken as one.
+    #[must_use]
+    pub fn used_at_most(mut self, uses: u32) -> Self {
+        self.most_uses = Some(uses.max(1));
+        self
+    }
+
+    /// Reads the time from `clock` instead of the system's clock. For a
+    /// member with a time source it trusts more than its host's clock.
+    #[must_use]
+    pub fn clock(mut self, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Counts the uses of approvals in `store`, so that a limit holds
+    /// across restarts. [`Member::approved_by`](crate::member::Member::approved_by)
+    /// gives the member's own store if none was given. Without a store,
+    /// an approval with a limit approves nothing.
+    #[must_use]
+    pub fn counting_in(mut self, store: Arc<dyn KeyStore>) -> Self {
+        self.counts = Some(store);
+        self
+    }
+
+    /// Whether uses are counted somewhere.
+    pub(crate) fn counts(&self) -> bool {
+        self.counts.is_some()
+    }
+
     /// How many approvals a use needs.
     pub fn needed(&self) -> usize {
         self.needed
     }
 
     /// Whether this request has the approvals it needs, for a member of
-    /// the group with id `group` (13.4). A request with no purpose has
-    /// none.
+    /// the group with id `group` (13.4), and if so, counts the use. A
+    /// request with no purpose has none.
     ///
     /// [`Member::approved_by`](crate::member::Member::approved_by) uses
     /// this as the member's check. An application that checks more calls
-    /// it from its own.
+    /// it from its own, and calls it last: a use that is approved is
+    /// counted, whether the share is then given or not.
     pub fn approve(&self, group: &[u8; ID_LEN], asking: &Asking<'_>) -> bool {
         asking
             .purpose()
@@ -307,16 +520,52 @@ impl Approvers {
     }
 
     /// Whether `purpose` has the approvals it needs for the key with this
-    /// context, held by the group with id `group`.
+    /// context, held by the group with id `group`, and if so, counts the
+    /// use.
     pub fn approves(&self, group: &[u8; ID_LEN], context: &[u8], purpose: &Purpose<'_>) -> bool {
         let operation = purpose.operation();
         if self.exempt.contains(&operation) {
             return true;
         }
-        let Some(entries) = read(purpose.note()) else {
+        let Some((terms, entries)) = read(purpose.note()) else {
             return false;
         };
-        let statement = statement(group, context, operation, purpose.subject());
+        let Some(now) = seconds((self.clock)()) else {
+            return false;
+        };
+        if !self.accepts(&terms, now) {
+            return false;
+        }
+        let statement = statement(group, context, operation, purpose.subject(), &terms);
+        if !self.signed(&statement, entries) {
+            return false;
+        }
+        match terms.limit() {
+            None => true,
+            Some(limit) => self.count(&statement, &terms, limit, now).unwrap_or(false),
+        }
+    }
+
+    /// Whether the terms are good now and are terms this member takes.
+    fn accepts(&self, terms: &Terms, now: u64) -> bool {
+        if terms.until != 0 && now >= terms.until {
+            return false;
+        }
+        if let Some(lasting) = self.lasting
+            && (terms.until == 0 || terms.until - now > lasting.as_secs())
+        {
+            return false;
+        }
+        if let Some(most) = self.most_uses
+            && (terms.uses == 0 || terms.uses > most)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Whether `needed` distinct listed approvers signed the statement.
+    fn signed(&self, statement: &[u8], entries: Vec<Entry<'_>>) -> bool {
         let mut counted = BTreeSet::new();
         for (id, algorithm, signature) in entries {
             if counted.contains(&id) {
@@ -328,7 +577,7 @@ impl Approvers {
             if approver.algorithm != algorithm {
                 continue;
             }
-            if soft::verify(algorithm, &approver.public_key, &statement, signature).is_ok() {
+            if soft::verify(algorithm, &approver.public_key, statement, signature).is_ok() {
                 counted.insert(id);
                 if counted.len() >= self.needed {
                     return true;
@@ -337,15 +586,112 @@ impl Approvers {
         }
         false
     }
+
+    /// Counts one use of the approval of `statement` (13.4, step 4), if
+    /// fewer than `limit` have been. The count is written before this
+    /// returns.
+    fn count(&self, statement: &[u8], terms: &Terms, limit: u32, now: u64) -> Result<bool> {
+        let Some(store) = self.counts.as_deref() else {
+            return Ok(false);
+        };
+        let digest: [u8; 64] = Sha512::new()
+            .chain_update(COUNT_LABEL)
+            .chain_update(statement)
+            .finalize()
+            .into();
+        let name = count_name(&digest);
+        let _one_at_a_time = self.counting.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = match store.get(&name)? {
+            None => None,
+            Some(record) => Some(
+                read_count(&record)
+                    .filter(|(held, ..)| *held == digest)
+                    .map(|(_, _, used)| used)
+                    .ok_or_else(|| {
+                        Error::Store("a count of an approval's uses is corrupt".into())
+                    })?,
+            ),
+        };
+        let now_used = used.unwrap_or(0);
+        if now_used >= limit {
+            return Ok(false);
+        }
+        let mut record = Vec::with_capacity(COUNT_LEN);
+        record.push(COUNT_VERSION);
+        record.extend_from_slice(&digest);
+        record.extend_from_slice(&terms.until.to_be_bytes());
+        record.extend_from_slice(&(now_used + 1).to_be_bytes());
+        match used {
+            Some(_) => store.replace(&name, &record)?,
+            None => store.create(&name, &record)?,
+        }
+        forget_expired(store, now);
+        Ok(true)
+    }
+}
+
+/// Where a member keeps the count of the approval whose digest this is.
+fn count_name(digest: &[u8; 64]) -> KeyName {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::from(COUNT_PREFIX);
+    // 52 digits, within the 64 characters of a name. The whole digest is
+    // checked when the count is read.
+    for byte in &digest[..26] {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    KeyName::internal(&name).expect("the name is short and of allowed characters")
+}
+
+/// A count as kept: the statement's digest, the expiry and the uses made.
+fn read_count(record: &[u8]) -> Option<([u8; 64], u64, u32)> {
+    let [COUNT_VERSION, rest @ ..] = record else {
+        return None;
+    };
+    let (digest, rest) = rest.split_first_chunk::<64>()?;
+    let (until, rest) = rest.split_first_chunk::<8>()?;
+    let used: &[u8; 4] = rest.try_into().ok()?;
+    Some((
+        *digest,
+        u64::from_be_bytes(*until),
+        u32::from_be_bytes(*used),
+    ))
+}
+
+/// Removes the counts of approvals that have expired: they approve
+/// nothing more. Counts of approvals that never expire are kept. A count
+/// that cannot be read is left alone.
+fn forget_expired(store: &dyn KeyStore, now: u64) {
+    let Ok(names) = store.list() else {
+        return;
+    };
+    let prefix = format!("_{COUNT_PREFIX}");
+    for name in names {
+        if !name.as_str().starts_with(&prefix) {
+            continue;
+        }
+        let expired = store
+            .get(&name)
+            .ok()
+            .flatten()
+            .and_then(|record| read_count(&record))
+            .is_some_and(|(_, until, _)| until != 0 && until <= now);
+        if expired {
+            let _ = store.delete(&name);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::member::testing::MemoryStore;
     use enclaveme_core::seeded::Use;
 
     const GROUP: [u8; ID_LEN] = [3; ID_LEN];
     const CONTEXT: &[u8] = b"key/release";
+    /// Some time in 2026, for a clock that tests set.
+    const NOW: u64 = 1_796_000_000;
 
     struct Person {
         seed: [u8; 32],
@@ -362,11 +708,36 @@ mod tests {
     }
 
     impl Person {
-        fn approve(&self, group: &[u8; ID_LEN], context: &[u8], purpose: &Purpose<'_>) -> Approval {
-            let statement = statement(group, context, purpose.operation(), purpose.subject());
+        fn approve_on(
+            &self,
+            group: &[u8; ID_LEN],
+            context: &[u8],
+            purpose: &Purpose<'_>,
+            terms: &Terms,
+        ) -> Approval {
+            let statement = statement(
+                group,
+                context,
+                purpose.operation(),
+                purpose.subject(),
+                terms,
+            );
             let signature = soft::sign(self.approver.algorithm, &self.seed, &statement).unwrap();
             Approval::new(&self.approver, &signature).unwrap()
         }
+
+        fn approve(&self, group: &[u8; ID_LEN], context: &[u8], purpose: &Purpose<'_>) -> Approval {
+            self.approve_on(group, context, purpose, &open())
+        }
+    }
+
+    /// Terms with no expiry and no limit.
+    fn open() -> Terms {
+        Terms::with_id([7; APPROVAL_ID_LEN])
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
     fn people() -> [Person; 3] {
@@ -381,6 +752,28 @@ mod tests {
         Approvers::new(2, people.iter().map(|person| person.approver.clone())).unwrap()
     }
 
+    /// A note of two people's approvals of `purpose` on `terms`.
+    fn two_approve(people: &[Person], purpose: &Purpose<'_>, terms: &Terms) -> Vec<u8> {
+        note(
+            terms,
+            &[
+                people[0].approve_on(&GROUP, CONTEXT, purpose, terms),
+                people[1].approve_on(&GROUP, CONTEXT, purpose, terms),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A clock the test moves.
+    fn clock() -> (
+        Arc<Mutex<u64>>,
+        impl Fn() -> SystemTime + Send + Sync + 'static,
+    ) {
+        let time = Arc::new(Mutex::new(NOW));
+        let read = time.clone();
+        (time, move || at(*read.lock().unwrap()))
+    }
+
     #[test]
     fn enough_named_approvers_approve_one_use() {
         let people = people();
@@ -390,7 +783,7 @@ mod tests {
             .iter()
             .map(|person| person.approve(&GROUP, CONTEXT, &signing))
             .collect();
-        let with = |approvals: &[Approval]| note(approvals).unwrap();
+        let with = |approvals: &[Approval]| note(&open(), approvals).unwrap();
 
         for pair in [[0, 1], [0, 2], [1, 2]] {
             let note = with(&[approvals[pair[0]].clone(), approvals[pair[1]].clone()]);
@@ -422,19 +815,19 @@ mod tests {
             .iter()
             .map(|person| person.approve(&GROUP, CONTEXT, &signing))
             .collect();
-        let mut full = note(&approvals).unwrap();
+        let mut full = note(&open(), &approvals).unwrap();
         full.resize(MAX_NOTE_LEN, 0);
         let bytes = signing.clone().with_note(&full).to_bytes().unwrap();
         let read = Purpose::from_bytes(&bytes).unwrap();
         assert!(approvers.approves(&GROUP, CONTEXT, &read));
         // Thirteen are not enough.
-        let short = note(&approvals[..13]).unwrap();
+        let short = note(&open(), &approvals[..13]).unwrap();
         assert!(!approvers.approves(&GROUP, CONTEXT, &signing.with_note(&short)));
         // Fifteen do not fit.
         let extra = person(SigAlgorithm::MlDsa87, 40);
         let mut too_many = approvals.clone();
         too_many.push(extra.approve(&GROUP, CONTEXT, &Purpose::of(Use::Seal).unwrap()));
-        assert!(note(&too_many).is_err());
+        assert!(note(&open(), &too_many).is_err());
     }
 
     #[test]
@@ -442,11 +835,7 @@ mod tests {
         let people = people();
         let approvers = two_of(&people);
         let signing = Purpose::of(Use::Sign(b"release 1.2.3")).unwrap();
-        let note = note(&[
-            people[0].approve(&GROUP, CONTEXT, &signing),
-            people[1].approve(&GROUP, CONTEXT, &signing),
-        ])
-        .unwrap();
+        let note = two_approve(&people, &signing, &open());
         let shown = |purpose: Purpose<'static>| purpose.with_note(&note);
 
         assert!(approvers.approves(&GROUP, CONTEXT, &shown(signing.clone())));
@@ -463,12 +852,162 @@ mod tests {
     }
 
     #[test]
+    fn the_terms_are_signed() {
+        let people = people();
+        let (_, clock) = clock();
+        let approvers = two_of(&people)
+            .clock(clock)
+            .counting_in(Arc::new(MemoryStore::default()));
+        let signing = Purpose::of(Use::Sign(b"m")).unwrap();
+        let terms = open().until(at(NOW + 60)).unwrap().uses(1).unwrap();
+        let good = two_approve(&people, &signing, &terms);
+        let terms_at = 1;
+
+        // Each part of the terms changed in the note: later, more uses,
+        // another id.
+        for (at, value) in [(terms_at + 4, 0xff), (terms_at + 11, 2), (terms_at + 12, 8)] {
+            let mut changed = good.clone();
+            changed[at] = value;
+            assert!(read(&changed).is_some());
+            assert!(!approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&changed)));
+        }
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.with_note(&good)));
+    }
+
+    #[test]
+    fn an_approval_expires() {
+        let people = people();
+        let (time, clock) = clock();
+        let approvers = two_of(&people).clock(clock);
+        let signing = Purpose::of(Use::Sign(b"m")).unwrap();
+        let terms = Terms::new().unwrap().until(at(NOW + 60)).unwrap();
+        let note = two_approve(&people, &signing, &terms);
+        let shown = signing.with_note(&note);
+
+        assert!(approvers.approves(&GROUP, CONTEXT, &shown));
+        *time.lock().unwrap() = NOW + 59;
+        assert!(approvers.approves(&GROUP, CONTEXT, &shown));
+        *time.lock().unwrap() = NOW + 60;
+        assert!(!approvers.approves(&GROUP, CONTEXT, &shown));
+        // A clock set back is believed: the member's clock is its host's.
+        *time.lock().unwrap() = NOW;
+        assert!(approvers.approves(&GROUP, CONTEXT, &shown));
+
+        assert_eq!(terms.expires(), Some(at(NOW + 60)));
+        assert!(Terms::new().unwrap().until(UNIX_EPOCH).is_err());
+    }
+
+    #[test]
+    fn an_approval_is_used_as_often_as_it_says() {
+        let people = people();
+        let store = Arc::new(MemoryStore::default());
+        let approvers = two_of(&people).counting_in(store.clone());
+        let signing = Purpose::of(Use::Sign(b"m")).unwrap();
+        let twice = Terms::new().unwrap().uses(2).unwrap();
+        let note = two_approve(&people, &signing, &twice);
+        let shown = signing.clone().with_note(&note);
+
+        assert!(approvers.approves(&GROUP, CONTEXT, &shown));
+        assert!(approvers.approves(&GROUP, CONTEXT, &shown));
+        assert!(!approvers.approves(&GROUP, CONTEXT, &shown));
+
+        // The count is in the store: a member made again from it, as after
+        // a restart, still refuses.
+        let again = two_of(&people).counting_in(store.clone());
+        assert!(!again.approves(&GROUP, CONTEXT, &shown));
+
+        // A new approval of the same use has its own count.
+        let other = Terms::new().unwrap().uses(1).unwrap();
+        let note = two_approve(&people, &signing, &other);
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note)));
+        assert!(!approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note)));
+
+        // A limit with nowhere to count approves nothing.
+        let nowhere = two_of(&people);
+        let note = two_approve(&people, &signing, &Terms::new().unwrap().uses(5).unwrap());
+        assert!(!nowhere.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note)));
+
+        // No limit, no count.
+        let before = store.list().unwrap().len();
+        let note = two_approve(&people, &signing, &open());
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.with_note(&note)));
+        assert_eq!(store.list().unwrap().len(), before);
+
+        assert!(Terms::new().unwrap().uses(0).is_err());
+        assert_eq!(twice.limit(), Some(2));
+    }
+
+    #[test]
+    fn counts_of_expired_approvals_are_forgotten() {
+        let people = people();
+        let store = Arc::new(MemoryStore::default());
+        let (time, clock) = clock();
+        let approvers = two_of(&people).clock(clock).counting_in(store.clone());
+        let signing = Purpose::of(Use::Sign(b"m")).unwrap();
+        let soon = Terms::new()
+            .unwrap()
+            .until(at(NOW + 10))
+            .unwrap()
+            .uses(3)
+            .unwrap();
+        let note = two_approve(&people, &signing, &soon);
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note)));
+        let forever = Terms::new().unwrap().uses(3).unwrap();
+        let note = two_approve(&people, &signing, &forever);
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note)));
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        // The next count after the first expires removes it.
+        *time.lock().unwrap() = NOW + 10;
+        let later = Terms::new()
+            .unwrap()
+            .until(at(NOW + 100))
+            .unwrap()
+            .uses(1)
+            .unwrap();
+        let note = two_approve(&people, &signing, &later);
+        assert!(approvers.approves(&GROUP, CONTEXT, &signing.with_note(&note)));
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_member_can_require_short_and_limited_approvals() {
+        let people = people();
+        let (_, clock) = clock();
+        let store = Arc::new(MemoryStore::default());
+        let strict = two_of(&people)
+            .clock(clock)
+            .counting_in(store)
+            .lasting_at_most(Duration::from_secs(3600))
+            .used_at_most(1);
+        let signing = Purpose::of(Use::Sign(b"m")).unwrap();
+        let shown_on = |terms: Terms| {
+            let note = two_approve(&people, &signing, &terms);
+            strict.approves(&GROUP, CONTEXT, &signing.clone().with_note(&note))
+        };
+        let terms = || Terms::new().unwrap();
+
+        assert!(shown_on(
+            terms().until(at(NOW + 3600)).unwrap().uses(1).unwrap()
+        ));
+        // Too long, no expiry, too many uses, no limit.
+        assert!(!shown_on(
+            terms().until(at(NOW + 3601)).unwrap().uses(1).unwrap()
+        ));
+        assert!(!shown_on(terms().uses(1).unwrap()));
+        assert!(!shown_on(
+            terms().until(at(NOW + 60)).unwrap().uses(2).unwrap()
+        ));
+        assert!(!shown_on(terms().until(at(NOW + 60)).unwrap()));
+    }
+
+    #[test]
     fn only_the_listed_approvers_count() {
         let people = people();
         let stranger = person(SigAlgorithm::MlDsa87, 9);
         let approvers = two_of(&people);
         let signing = Purpose::of(Use::Sign(b"m")).unwrap();
-        let note_of = |approvals: Vec<Approval>| note(&approvals).unwrap();
+        let note_of = |approvals: Vec<Approval>| note(&open(), &approvals).unwrap();
 
         let with_stranger = note_of(vec![
             people[0].approve(&GROUP, CONTEXT, &signing),
@@ -505,15 +1044,25 @@ mod tests {
         let people = people();
         let approvers = two_of(&people);
         let signing = Purpose::of(Use::Sign(b"m")).unwrap();
-        let good = note(&[
-            people[0].approve(&GROUP, CONTEXT, &signing),
-            people[2].approve(&GROUP, CONTEXT, &signing),
-        ])
+        let good = note(
+            &open(),
+            &[
+                people[0].approve(&GROUP, CONTEXT, &signing),
+                people[2].approve(&GROUP, CONTEXT, &signing),
+            ],
+        )
         .unwrap();
         assert!(approvers.approves(&GROUP, CONTEXT, &signing.clone().with_note(&good)));
-        // Cut short, another version, an unknown algorithm, a count too high.
+        // Cut short, version 1 or another, an unknown algorithm, a count
+        // too high.
+        let count_at = 1 + TERMS_LEN;
         let mut bad = vec![good[..good.len() - 1].to_vec()];
-        for (at, value) in [(0, 2), (2 + APPROVER_ID_LEN, 7), (1, 3)] {
+        for (at, value) in [
+            (0, 1),
+            (0, 3),
+            (count_at + 1 + APPROVER_ID_LEN, 7),
+            (count_at, 3),
+        ] {
             let mut other = good.clone();
             other[at] = value;
             bad.push(other);
@@ -555,5 +1104,34 @@ mod tests {
         assert!(Approver::new(SigAlgorithm::LegacyP256HardwareOnly, &[0; 65]).is_err());
         let approver = &people[0].approver;
         assert!(Approval::new(approver, &[0; 3309]).is_err());
+    }
+
+    #[test]
+    fn the_statement_and_the_note_are_laid_out_as_specified() {
+        let terms = Terms::with_id([0xab; APPROVAL_ID_LEN])
+            .until(at(0x0102_0304))
+            .unwrap()
+            .uses(5)
+            .unwrap();
+        let made = statement(&GROUP, CONTEXT, Operation::Sign, &[9; SUBJECT_LEN], &terms);
+        let expected = [
+            &b"enclaveme/v1/approval"[..],
+            &[2],
+            &GROUP,
+            &[1],
+            &[9; SUBJECT_LEN],
+            &[0, 0, 0, 0, 1, 2, 3, 4],
+            &[0, 0, 0, 5],
+            &[0xab; APPROVAL_ID_LEN],
+            CONTEXT,
+        ]
+        .concat();
+        assert_eq!(made, expected);
+
+        let empty = note(&terms, &[]).unwrap();
+        assert_eq!(empty, [&[2][..], &terms.to_bytes(), &[0]].concat());
+        let (read_terms, entries) = read(&empty).unwrap();
+        assert_eq!(read_terms, terms);
+        assert!(entries.is_empty());
     }
 }

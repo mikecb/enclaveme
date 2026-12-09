@@ -199,22 +199,34 @@ let spare = spare.role(Role::Recovery);
 
 Signatures by named people are ready-made (section 13 of
 [SPEC.md](SPEC.md)). Each approver signs `approval::statement` for the
-group, the key, the operation and its subject, with an ML-DSA key of
-their own, and the combiner sends the signatures as the note:
+group, the key, the operation, its subject and the terms (until when, how
+many uses, and a random id), with an ML-DSA key of their own, and the
+combiner sends the terms and the signatures as the note:
 
 ```rust
-use enclaveme_mpc::approval::{self, Approvers};
+use enclaveme_mpc::approval::{self, Approvers, Terms};
 
-// Two of these three must sign each use; refreshing needs nobody.
+// Two of these three must sign each use, for a day at most; refreshing
+// needs nobody.
 let member = member.approved_by(
-    Approvers::new(2, [alice, bob, carol])?.not_for(Operation::DealAgain),
+    Approvers::new(2, [alice, bob, carol])?
+        .lasting_at_most(Duration::from_secs(86_400))
+        .not_for(Operation::DealAgain),
 );
+
+// Whoever asks the approvers: once, within the hour.
+let terms = Terms::new()?.until(SystemTime::now() + Duration::from_secs(3600))?.uses(1)?;
 
 // On the combiner: the approvals collected for this message.
 let combiner = combiner.noting(move |purpose| {
-    approval::note(&collected.for_digest(purpose.subject())).unwrap_or_default()
+    let (terms, approvals) = collected.for_digest(purpose.subject());
+    approval::note(&terms, &approvals).unwrap_or_default()
 });
 ```
+
+Each member reads the expiry on its own clock and counts uses in its own
+store, before its share leaves. With *t* over half of *n*, an approval for
+one use is used once; otherwise up to ⌊*n* × uses / *t*⌋ times.
 
 The machine that uses the keys has a key enclave like any other:
 

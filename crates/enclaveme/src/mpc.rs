@@ -163,7 +163,8 @@
 //!
 //! Signatures by named people are common enough to be ready-made
 //! ([`Member::approved_by`], [`approval`]). Each person signs the
-//! [`statement`] for the use with a key of their own:
+//! [`statement`] for the use, and for how long and how often it may be
+//! used ([`Terms`]), with a key of their own:
 //!
 //! ```no_run
 //! # fn main() -> enclaveme::Result<()> {
@@ -174,6 +175,7 @@
 //! # let (alice, bob, carol): (Vec<u8>, Vec<u8>, Vec<u8>) = todo!();
 //! let people = [&alice, &bob, &carol].map(|key| Approver::new(SigAlgorithm::MlDsa87, key));
 //! let approvers = Approvers::new(2, people.into_iter().collect::<Result<Vec<_>, _>>()?)?
+//!     .lasting_at_most(std::time::Duration::from_secs(24 * 60 * 60))  // a day at most
 //!     .not_for(Operation::DealAgain);    // refresh and reshare need nobody
 //! mpc::Member::open(&local, "group.toml")?.approved_by(approvers).serve()?;
 //! # Ok(())
@@ -330,7 +332,7 @@ use toml::{Table, Value};
 use zeroize::Zeroizing;
 
 pub use enclaveme_core::seeded::Rebuilt;
-pub use enclaveme_mpc::approval::{self, Approval, Approver, Approvers};
+pub use enclaveme_mpc::approval::{self, Approval, Approver, Approvers, Terms};
 pub use enclaveme_mpc::channel::Caller;
 pub use enclaveme_mpc::purpose::{Operation, Purpose};
 pub use enclaveme_mpc::release::Asking;
@@ -418,18 +420,25 @@ pub fn connect_with(
 }
 
 /// What an approver signs to approve one use of the key `name` held by
-/// the group in this file ([`approval::statement`]): the group's id, the
-/// key's context, the operation and the [subject](Purpose::subject), which
-/// is the SHA-512 digest of the message, ciphertext or blob.
+/// the group in this file, on `terms` ([`approval::statement`]): the
+/// group's id, the key's context, the operation, the
+/// [subject](Purpose::subject), which is the SHA-512 digest of the
+/// message, ciphertext or blob, and how long and how often the approval
+/// may be used.
 ///
 /// ```no_run
 /// # fn main() -> enclaveme::Result<()> {
 /// # let (approver_key, digest): (enclaveme::SigningKey, [u8; 64]) = todo!();
-/// use enclaveme::mpc::{self, Approval, Operation};
+/// use std::time::{Duration, SystemTime};
+///
+/// use enclaveme::mpc::{self, Approval, Operation, Terms};
 /// use enclaveme::{Algorithm, SigAlgorithm};
 ///
 /// let algorithm = Algorithm::Sig(SigAlgorithm::MlDsa87);
-/// let statement = mpc::statement("group.toml", "release", algorithm, Operation::Sign, &digest)?;
+/// // Once, within the hour. Every approver of this use signs these terms.
+/// let terms = Terms::new()?.until(SystemTime::now() + Duration::from_secs(3600))?.uses(1)?;
+/// let statement =
+///     mpc::statement("group.toml", "release", algorithm, Operation::Sign, &digest, &terms)?;
 /// let signature = approver_key.sign(&statement)?;    // the approver's own key
 /// # Ok(())
 /// # }
@@ -444,6 +453,7 @@ pub fn statement(
     algorithm: enclaveme_core::Algorithm,
     operation: Operation,
     subject: &[u8; 64],
+    terms: &Terms,
 ) -> Result<Vec<u8>> {
     let file = GroupFile::read(group.as_ref())?;
     let context = enclaveme_core::seeded::key_context(&KeyName::new(name)?, algorithm);
@@ -452,6 +462,7 @@ pub fn statement(
         &context,
         operation,
         subject,
+        terms,
     ))
 }
 
@@ -1076,9 +1087,10 @@ impl Member {
 
     /// Gives a share only for a use that enough of `approvers` signed
     /// ([`approval`]): the ready-made [`approve`](Self::approve), which it
-    /// replaces. Each person signs the [`statement`] for the use; the
-    /// application on the combiner sends the signatures in the note
-    /// ([`connect_with`], [`approval::note`]).
+    /// replaces. Each person signs the [`statement`] for the use and its
+    /// [`Terms`]; the application on the combiner sends the terms and the
+    /// signatures in the note ([`connect_with`], [`approval::note`]).
+    /// Uses of approvals with a limit are counted in this machine's store.
     pub fn approved_by(mut self, approvers: Approvers) -> Self {
         self.inner = self.inner.approved_by(approvers);
         self
@@ -1632,7 +1644,15 @@ mod tests {
         let path = std::env::temp_dir().join(format!("statement-{}.toml", std::process::id()));
         std::fs::write(&path, &text).unwrap();
         let algorithm = enclaveme_core::Algorithm::Sig(enclaveme_core::SigAlgorithm::MlDsa87);
-        let made = statement(&path, "release", algorithm, Operation::Sign, &[5; 64]);
+        let terms = Terms::with_id([1; 16]);
+        let made = statement(
+            &path,
+            "release",
+            algorithm,
+            Operation::Sign,
+            &[5; 64],
+            &terms,
+        );
         std::fs::remove_file(&path).unwrap();
 
         let group = GroupFile::parse(&text).unwrap().group.id();
@@ -1640,7 +1660,7 @@ mod tests {
             enclaveme_core::seeded::key_context(&KeyName::new("release").unwrap(), algorithm);
         assert_eq!(
             made.unwrap(),
-            approval::statement(&group, &context, Operation::Sign, &[5; 64])
+            approval::statement(&group, &context, Operation::Sign, &[5; 64], &terms)
         );
     }
 

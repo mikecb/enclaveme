@@ -111,15 +111,25 @@ let enclave = mpc::connect_with(&local, "group.toml", move |purpose| {
 ```
 
 Signatures by named people are ready-made. Each approver signs
-`mpc::statement(...)` for the key, the operation and the digest with an
-ML-DSA key of their own, and each member checks them:
+`mpc::statement(...)` for the key, the operation, the digest and the terms
+(until when, and how many uses) with an ML-DSA key of their own, and each
+member checks them:
 
 ```rust
-// Two of these three sign every use; refresh and reshare need nobody.
-let approvers = mpc::Approvers::new(2, [alice, bob, carol])?.not_for(Operation::DealAgain);
+// Two of these three sign every use, for a day at most; refresh and reshare need nobody.
+let approvers = mpc::Approvers::new(2, [alice, bob, carol])?
+    .lasting_at_most(Duration::from_secs(86_400))
+    .not_for(Operation::DealAgain);
 let member = mpc::Member::open(&local, "group.toml")?.approved_by(approvers);
-// The combiner sends what it collected: mpc::approval::note(&approvals).
+// Whoever asks the approvers picks the terms: once, within the hour.
+let terms = mpc::Terms::new()?.until(SystemTime::now() + Duration::from_secs(3600))?.uses(1)?;
+// The combiner sends what it collected: mpc::approval::note(&terms, &approvals).
 ```
+
+An expiry is read on each member's clock, and uses are counted in each
+member's store. With a `threshold` over half the members, an approval for
+one use is used once; otherwise it can be used up to
+members × uses / threshold times.
 
 What to know:
 

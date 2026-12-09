@@ -25,7 +25,8 @@ implemented. So far there are thirteen:
 12. Rebuilding the combiner's records from what the parties hold, after
     they were lost or put back.
 13. Signed approvals: a ready-made check (9.4) that gives a share only
-    for a use that enough named people signed.
+    for a use that enough named people signed, until a time and for a
+    number of uses they set.
 
 ## 1. Verifiable secret sharing, version 1
 
@@ -2392,15 +2393,20 @@ none is the end. A body that is not of these forms could not be read.
 | `01` | The request could not be read |
 | `06` | The party itself failed, for example its storage |
 
-## 13. Signed approvals, version 1
+## 13. Signed approvals, version 2
 
 ### 13.1 What it does
 
 A party's check (9.4) can ask anything of the note. This section is one
 check, ready-made: the party gives its share only if *k* people, from a
 list the party was given, have each signed a statement of this one use of
-this key. The combiner's application collects the signatures and sends
-them as the note. Nothing changes in the messages of sections 6 and 9.
+this key, and only while the **terms** they signed allow: until a time,
+and for a number of uses. The combiner's application collects the
+signatures and sends them, with the terms, as the note. Nothing changes
+in the messages of sections 6 and 9.
+
+Version 1 had no terms: an approval was good for its subject for ever.
+A version 1 note is no longer read, and approves nothing.
 
 ### 13.2 The statement
 
@@ -2410,10 +2416,11 @@ C (the dealing's, 1.6), and the purpose's operation and subject (9.2):
 | Field | Bytes |
 |---|---|
 | `"enclaveme/v1/approval"` | 21 |
-| version, `01` | 1 |
+| version, `02` | 1 |
 | G | 64 |
 | `operation` | 1 |
 | `subject` | 64 |
+| terms (13.3) | 28 |
 | C | the rest, 0 to 255 |
 
 G is the group whose parties are asked: the group that holds the key, or
@@ -2424,11 +2431,26 @@ for the secret that seals it is `"seal"`.
 An approver signs it with ML-DSA-87 or ML-DSA-65 (FIPS 204), with an
 empty context string, as any EnclaveMe signing key does.
 
-### 13.3 The note
+### 13.3 The terms and the note
+
+The **terms** are the same for every approval of one use:
 
 | Field | Bytes |
 |---|---|
-| version, `01` | 1 |
+| `until`: seconds since 1970-01-01 UTC, big-endian; 0 for never | 8 |
+| `uses`: how many times each party gives its share, big-endian; 0 for no limit | 4 |
+| approval id, chosen at random by whoever asks the approvers | 16 |
+
+An approval stops counting once a party's clock reads `until` or later.
+The approval id tells apart approvals of the same use on the same
+`until` and `uses`, so that each has its own count (13.4, step 4).
+
+The note:
+
+| Field | Bytes |
+|---|---|
+| version, `02` | 1 |
+| terms | 28 |
 | `count` | 1 |
 | `count` approvals, each: | |
 | — approver id | 32 |
@@ -2438,9 +2460,9 @@ empty context string, as any EnclaveMe signing key does.
 
 An approver's id is the first 32 bytes of SHA-512(`"enclaveme/v1/approver"`
 ‖ algorithm ‖ public key). With a note of at most 65,469 bytes (9.2), a
-note holds at most fourteen ML-DSA-87 approvals, or nineteen ML-DSA-65.
-Anything after the approvals is the application's, and this check does
-not read it.
+note holds at most fourteen ML-DSA-87 approvals, or nineteen ML-DSA-65,
+after the 30 bytes of version, terms and count. Anything after the approvals is the
+application's, and this check does not read it.
 
 ### 13.4 What a party does
 
@@ -2448,22 +2470,37 @@ A party is given a list of approvers, each an algorithm and a public key,
 a number *k* between 1 and the number of approvers, and operations that
 need no approval, usually none or `05`. Keys that appear twice count once.
 A list for which *k* approvals cannot fit in one note is refused when it
-is given.
+is given. It may also be given a **longest lasting** *L*, a **most uses**
+*U*, or both, and keeps a store for counts.
 
 On a `02` request that has passed 9.4, steps 1 to 3, the check approves
-when:
+when the operation is one that needs no approval. Otherwise, with *now*
+the party's clock in seconds since 1970, it approves only when:
 
-1. The operation is one that needs no approval; or
-2. The note begins with approvals of this version (13.3), and *k* distinct
-   approvers on the party's list each have an approval in it whose
-   algorithm is that approver's and whose signature verifies under the
-   approver's key over the statement (13.2) for the party's own group,
-   the dealing's context, and the purpose's operation and subject.
+1. The note begins with terms and approvals of this version (13.3);
+2. The terms are good now and are terms the party takes: `until` is 0 or
+   later than *now*; if the party has *L*, `until` is not 0 and is at
+   most *now* + *L*; if it has *U*, `uses` is not 0 and is at most *U*;
+3. *k* distinct approvers on the party's list each have an approval in
+   the note whose algorithm is that approver's and whose signature
+   verifies under the approver's key over the statement (13.2) for the
+   party's own group, the dealing's context, the purpose's operation and
+   subject, and the note's terms; and
+4. If `uses` is not 0, the party has counted fewer than `uses` uses of
+   this approval. It then **counts this use, and stores the count before
+   it answers**. An approval is named for counting by SHA-512 of
+   `"enclaveme/v1/approval-count"` ‖ the statement. A party with no store
+   for counts does not approve an approval with a limit.
 
 An approval from someone not on the list, a second approval from the same
 approver, or one that does not verify, is passed over. A note that does
 not read is no approvals. Otherwise the answer is `05`, as for any check
 that refuses (4.2).
+
+A use counted is not given back: if the share is not sent after all, or
+the combiner does not get enough shares, the count stays. A party may
+remove the count of an approval whose `until` has passed, since it
+approves nothing more; a count with `until` 0 is kept.
 
 ### 13.5 Rules for using it
 
@@ -2479,9 +2516,22 @@ that refuses (4.2).
   receiving group's id.
 - **Sealing needs a standing approval.** Its subject is all zeros, so an
   approval to seal with a key is an approval to seal anything with it,
-  for as long as the approval exists.
-- **Same list, same *k*, on every party** of a group, or the key is as
-  easy to use as its *t* most lenient parties make it.
+  until it expires or is used up.
+- **Same list, same *k*, same *L* and *U*, on every party** of a group,
+  or the key is as easy to use as its *t* most lenient parties make it.
+- **Set *L* where approvals must not stand.** Without it, an approval
+  with `until` 0 is good for ever, as every approval was in version 1.
+  Sealing, whose subject is all zeros, is the case to think of first.
+- **Ask every approver to sign the same terms.** The application picks
+  `until`, `uses` and a fresh random id once, and shows them to each
+  approver with the use.
+- **A limit is per party.** The combiner needs *t* shares a use, and each
+  of *n* parties gives at most `uses`, so the key is used at most
+  ⌊*n* × `uses` / *t*⌋ times for one approval. With *t* greater than
+  *n* / 2, an approval for one use is used once; for more than one use,
+  or a smaller *t*, it may be used more often than it says.
+- **The counts are kept in the store a party's shares are in**, and are
+  as safe from being put back as that store is.
 
 ### 13.6 Why it holds
 
@@ -2500,12 +2550,38 @@ combiner's evidence (9.6).
 id stands for one key on the party's list; the signature must verify
 under that key. A key listed twice is one approver.
 
+**The terms are the approvers'.** They are in the statement, so a
+combiner that changes `until`, `uses` or the id in the note has
+approvals of a statement nobody signed. A new id is a new approval,
+which only the approvers can make.
+
+**An expired approval needs *t* clocks set back.** Each party reads its
+own clock. To use an approval after `until`, whoever runs the machines
+has to set back the clock of every party that gives a share, *t* of them
+a use.
+
+**A limited approval is used up.** Each party counts, under one lock, and
+stores the count before the share leaves. A party asked again after
+`uses` uses refuses, whether or not it restarted in between. When
+*t* > *n* / 2 and `uses` is 1, any two sets of *t* parties have a party
+in common, and that party refuses the second time.
+
 ### 13.7 What it does not give
 
-- **No expiry, and no count.** An approval is good for its subject for
-  ever, and for as many uses as the combiner makes of it. Using it twice
-  signs the same message twice, or decrypts the same ciphertext twice.
-  Limits on that need a clock or state (DESIGN.md, 7.12).
+- **The clock is the host's.** An expiry holds against a combiner that
+  replays a note, not against whoever runs *t* parties' machines and sets
+  their clocks back. A party with a better time source can use it.
+- **The counts are not state that cannot be put back (section 11).** A
+  party's counts are in its own store. Whoever puts back the stores of
+  *t* parties can use a limited approval again; whoever sets back the
+  clocks too can do so after it expired, and once it expired its counts
+  may already be gone.
+- **A limit is exact only when *t* > *n* / 2 and `uses` is 1** (13.5).
+- **The count is spent by asking.** A party counts a use when it
+  approves, before its share reaches the combiner. A combiner that fails
+  to collect *t* shares has still used up the parties it asked.
+- **No approval without an expiry is ever forgotten** by a party that
+  counted it.
 - **It says nothing of the combiner.** *t* shares are the key, approved
   or not (9.7). The approvals decide what honest combiner code does with
   it.
@@ -2519,5 +2595,5 @@ under that key. A key listed twice is one approver.
 
 ### 13.8 Encodings
 
-This section adds no message and no status. The statement and the note
-are those of 13.2 and 13.3.
+This section adds no message and no status. The statement, the terms and
+the note are those of 13.2 and 13.3.

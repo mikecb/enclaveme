@@ -2185,10 +2185,11 @@ to misread.
   Without the group, an approval given for one group's key of a name would
   serve another group's key of the same name. Both are cheap to bind and
   the approver knows both.
-- **Why no time.** Nothing in a member has a clock it can trust (7.12), so
-  an expiry would be the combiner's word. An approval is for one subject,
-  so reusing it repeats the same use; an application that needs "once"
-  keeps that in a `State` of its own.
+- **Terms, signed.** Version 1 had no time and no count, so an approval
+  could be replayed for ever (decision 85 replaces that). Approvers now
+  sign terms with the use: an expiry, a number of uses and a random id.
+  The terms travel once at the head of the note and are inside every
+  signature, so the combiner cannot stretch them.
 - **Why ML-DSA, and only it.** Approvers' keys are EnclaveMe signing keys,
   in whatever enclave the approver has; the library verifies ML-DSA-87
   and ML-DSA-65 in software. P-256 passkeys would be convenient and are
@@ -2209,12 +2210,54 @@ to misread.
   check. An application that wants approvals and something more calls
   `Approvers::approve` from its own check.
 
+Decision: **an expiry on each member's own clock, a count in each
+member's own store** (specification, 13.3 to 13.5; `approval::Terms`,
+`Approvers::lasting_at_most`, `Approvers::used_at_most`).
+
+```rust
+// Whoever asks the approvers: once, within the hour.
+let terms = Terms::new()?.until(SystemTime::now() + Duration::from_secs(3600))?.uses(1)?;
+// Each member: nothing that stands for more than a day.
+let approvers = Approvers::new(2, people)?.lasting_at_most(Duration::from_secs(86_400));
+```
+
+- **Why the member's clock.** Nothing in a member has a clock it can
+  trust (7.12), but each member's clock is a different host's. Before,
+  the expiry would have been the combiner's word; now a replay after it
+  needs *t* hosts to set their clocks back. `Approvers::clock` takes a
+  better source where a member has one.
+- **Why count at the members, and not in a `State`.** The members are
+  the ones who check approvals, so they count them, and the limit holds
+  whatever the combiner's application does with a note. A `State` would
+  be one more request to every member, and the combiner's count, not the
+  members'. The cost is that a count is per member: with *t* > *n* / 2
+  an approval for one use is used once, and otherwise up to
+  ⌊*n* × uses / *t*⌋ times. A group-wide count would need the members to
+  agree among themselves, which they never do.
+- **Counted before the share leaves.** Like a state, the count is stored
+  first. A use that then fails is still spent; the other way round, a
+  crash would hand out a share uncounted.
+- **The member may insist.** The approvers choose the terms, but a member
+  set up with `lasting_at_most` or `used_at_most` refuses terms looser
+  than that, so a member's operator, not only the approvers, can rule
+  out standing approvals.
+- **Counts of expired approvals are dropped** at the next count, since
+  they approve nothing more. Counts of approvals that never expire are
+  kept for good; members that want them gone require an expiry.
+- **Version 1 notes are no longer read.** The format is an experiment
+  with one user; keeping version 1 would keep approvals that never
+  expire, which is what this step removes.
+
 What this step leaves open, each written into the specification's "what
 it does not give":
 
-- **No expiry, count or revocation.** An approval is good for its subject
-  for as long as it exists; a key taken off one member's list still counts
-  on members not yet told.
+- **No revocation.** A key taken off one member's list still counts on
+  members not yet told, and an approval already signed stands until it
+  expires or is used up.
+- **The host's clock, and the host's store.** *t* members whose clocks
+  are set back, or whose stores are put back, give a used or expired
+  approval again.
+- **Exact only for one use with *t* > *n* / 2.**
 - **At most fourteen or nineteen approvals per use**, by the note's
   length.
 - **It is about people, not the combiner.** With *t* shares the combiner
@@ -2646,8 +2689,9 @@ PQ Threshold mode.
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
 | 82 | Members' evidence | A combiner may require a policy of each group's members; on every channel it asks with `0a`, after vouching for itself, and checks a statement of the member's identity key on the channel's binding before anything else. A member answers only its combiner. One that fails counts as unreachable. `[members]` in `group.toml` (7.5) |
-| 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most fourteen ML-DSA-87 or nineteen ML-DSA-65 approvals fit in one note, the note being whatever a request's payload holds after the purpose (7.14) |
+| 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. Expiry and counts: see 85; dealing again may be exempted. At most fourteen ML-DSA-87 or nineteen ML-DSA-65 approvals fit in one note, the note being whatever a request's payload holds after the purpose (7.14) |
 | 84 | Keys in an SEV-SNP VM | Derived at each use from the secure processor's key for the VM (VCEK, measurement, policy, VMPL) and a stored nonce, with a check value; records in the store, so they outlast the process. Exact-measurement binding; firmware version not mixed in. `detect()` falls back to memory-only keys where none can be derived. One ioctl through `libc`, not the `sev` crate (5.5, 6.5) |
+| 85 | Approvals' terms | Approvers sign an expiry (Unix seconds), a number of uses and a random id with each use (statement and note version 2; version 1 no longer read). Each member reads the expiry on its own clock and counts uses in its own store, stored before the share leaves; exact for one use when *t* > *n* / 2, at most ⌊*n* × uses / *t*⌋ otherwise. A member may require an expiry within a limit and a limit on uses. Replaces "no expiry or count" in 83 (7.14) |
 
 ## 15. Open questions
 
