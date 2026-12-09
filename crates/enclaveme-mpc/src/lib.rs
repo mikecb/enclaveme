@@ -21,7 +21,8 @@
 //! - [`purpose`] is what a share is asked for, so that a member can approve
 //!   each use of a key and keep to its role.
 //! - [`approval`] is a ready-made check for that: signatures by enough
-//!   of a list of named people over each use.
+//!   of a list of named people over each use, until a time and for a
+//!   number of uses they set.
 //! - [`combiner`] puts those keys behind the ordinary key API: a
 //!   [`combiner::VirtualEnclave`] signs, decapsulates and seals by
 //!   collecting enough shares for each use. It also deals the keys again:

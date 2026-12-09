@@ -363,10 +363,19 @@ impl Member {
     /// calls [`Approvers::approve`] from its own check instead.
     ///
     /// Each approval is for this member's group, the key's context, the
-    /// operation and its subject. The combiner's application sends the
-    /// approvals in the note ([`approval::note`](crate::approval::note)).
+    /// operation and its subject, on the terms the approvers signed. The
+    /// combiner's application sends the terms and the approvals in the
+    /// note ([`approval::note`](crate::approval::note)). Uses of approvals
+    /// with a limit are counted in this member's store, unless the
+    /// approvers were given another
+    /// ([`Approvers::counting_in`]).
     pub fn approved_by(self, approvers: Approvers) -> Self {
         let group = self.group_id;
+        let approvers = if approvers.counts() {
+            approvers
+        } else {
+            approvers.counting_in(self.store.clone())
+        };
         self.approve(move |asking| approvers.approve(&group, asking))
     }
 
@@ -1481,7 +1490,7 @@ mod tests {
 
     #[test]
     fn a_member_approved_by_people_needs_their_signatures() {
-        use crate::approval::{self, Approval, Approver, Approvers};
+        use crate::approval::{self, Approval, Approver, Approvers, Terms};
         use sha2::Digest;
 
         let setup = setup();
@@ -1500,12 +1509,15 @@ mod tests {
         );
         let (dealing, _) = setup.give(&member, b"key");
         let group = setup.group.id();
-        let sign = |who: usize, group: &[u8; ID_LEN], message: &[u8]| {
+        let terms = Terms::new().unwrap();
+        let sign_on = |terms: &Terms, who: usize, group: &[u8; ID_LEN], message: &[u8]| {
             let digest: [u8; 64] = sha2::Sha512::digest(message).into();
-            let statement = approval::statement(group, dealing.context(), Operation::Sign, &digest);
+            let statement =
+                approval::statement(group, dealing.context(), Operation::Sign, &digest, terms);
             let signature = soft::sign(SigAlgorithm::MlDsa87, &seeds[who], &statement).unwrap();
             Approval::new(&approvers[who], &signature).unwrap()
         };
+        let sign = |who, group, message| sign_on(&terms, who, group, message);
         let asker = Asker::new();
         let ask = |purpose: Purpose<'_>| {
             let mut caller = Caller::new(setup.combiner(), [0; BINDING_LEN]);
@@ -1518,16 +1530,33 @@ mod tests {
             ask(Purpose::of(Use::Sign(message)).unwrap().with_note(&note))
         };
 
-        let two = approval::note(&[sign(0, &group, b"m"), sign(2, &group, b"m")]).unwrap();
+        let two = approval::note(&terms, &[sign(0, &group, b"m"), sign(2, &group, b"m")]).unwrap();
         assert_eq!(signing(b"m", two.clone()), Ok(()));
         assert_eq!(signing(b"n", two), Err(5));
-        let one = approval::note(&[sign(1, &group, b"m")]).unwrap();
+        let one = approval::note(&terms, &[sign(1, &group, b"m")]).unwrap();
         assert_eq!(signing(b"m", one), Err(5));
         // Approvals for another group's member do not count here.
         let elsewhere = [9; ID_LEN];
-        let theirs =
-            approval::note(&[sign(0, &elsewhere, b"m"), sign(1, &elsewhere, b"m")]).unwrap();
+        let theirs = approval::note(
+            &terms,
+            &[sign(0, &elsewhere, b"m"), sign(1, &elsewhere, b"m")],
+        )
+        .unwrap();
         assert_eq!(signing(b"m", theirs), Err(5));
+        // An approval for one use is counted in the member's own store.
+        let once = Terms::new().unwrap().uses(1).unwrap();
+        let note = approval::note(
+            &once,
+            &[
+                sign_on(&once, 0, &group, b"m"),
+                sign_on(&once, 1, &group, b"m"),
+            ],
+        )
+        .unwrap();
+        let before = setup.machines[0].store.list().unwrap().len();
+        assert_eq!(signing(b"m", note.clone()), Ok(()));
+        assert_eq!(signing(b"m", note), Err(5));
+        assert_eq!(setup.machines[0].store.list().unwrap().len(), before + 1);
         // A refresh needs nobody's.
         assert_eq!(ask(Purpose::dealing_to(&group)), Ok(()));
     }
