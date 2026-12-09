@@ -23,13 +23,17 @@ use enclaveme_core::seeded::Use;
 use enclaveme_core::{Error, Result};
 use sha2::{Digest, Sha512};
 
+use crate::release::MAX_PAYLOAD_LEN;
 use crate::sharing::ID_LEN;
 
 const VERSION: u8 = 1;
 /// The length of a purpose's subject.
 pub const SUBJECT_LEN: usize = 64;
-/// The most bytes a note can have.
-pub const MAX_NOTE_LEN: usize = 16384;
+/// The length of a purpose before its note: version, operation, subject.
+const HEADER_LEN: usize = 2 + SUBJECT_LEN;
+/// The most bytes a note can have: whatever a request's payload holds
+/// after the rest of the purpose, 65,469.
+pub const MAX_NOTE_LEN: usize = MAX_PAYLOAD_LEN - HEADER_LEN;
 
 /// What a combiner means to do with the key whose share it asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

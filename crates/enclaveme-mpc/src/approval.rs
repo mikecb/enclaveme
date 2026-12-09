@@ -58,7 +58,9 @@
 //!   combiner needs *t* shares a use, so a group of *n* gives at most
 //!   ⌊*n* × uses / *t*⌋ uses; with *t* more than half of *n*, an approval
 //!   for one use is used once.
-//! - A note holds at most three ML-DSA-87 approvals, or four ML-DSA-65.
+//! - A note holds at most fourteen ML-DSA-87 approvals, or nineteen
+//!   ML-DSA-65. The list of approvers can be longer; only the number
+//!   needed has to fit.
 //! - Approvals are signatures of people, and say nothing of the combiner.
 //!   With *t* shares the combiner has the key, approved or not (`SPEC.md`,
 //!   9.7).
@@ -802,6 +804,33 @@ mod tests {
     }
 
     #[test]
+    fn a_full_note_goes_through_a_purpose() {
+        // Fourteen ML-DSA-87 approvals, all needed, in the longest note a
+        // purpose carries.
+        let people: Vec<_> = (20..34).map(|b| person(SigAlgorithm::MlDsa87, b)).collect();
+        let approvers =
+            Approvers::new(14, people.iter().map(|person| person.approver.clone())).unwrap();
+        let signing = Purpose::of(Use::Sign(b"release 1.2.3")).unwrap();
+        let approvals: Vec<_> = people
+            .iter()
+            .map(|person| person.approve(&GROUP, CONTEXT, &signing))
+            .collect();
+        let mut full = note(&open(), &approvals).unwrap();
+        full.resize(MAX_NOTE_LEN, 0);
+        let bytes = signing.clone().with_note(&full).to_bytes().unwrap();
+        let read = Purpose::from_bytes(&bytes).unwrap();
+        assert!(approvers.approves(&GROUP, CONTEXT, &read));
+        // Thirteen are not enough.
+        let short = note(&open(), &approvals[..13]).unwrap();
+        assert!(!approvers.approves(&GROUP, CONTEXT, &signing.with_note(&short)));
+        // Fifteen do not fit.
+        let extra = person(SigAlgorithm::MlDsa87, 40);
+        let mut too_many = approvals.clone();
+        too_many.push(extra.approve(&GROUP, CONTEXT, &Purpose::of(Use::Seal).unwrap()));
+        assert!(note(&open(), &too_many).is_err());
+    }
+
+    #[test]
     fn an_approval_is_for_that_use_of_that_key_in_that_group() {
         let people = people();
         let approvers = two_of(&people);
@@ -1055,16 +1084,20 @@ mod tests {
         assert!(Approvers::new(4, doubled).is_err());
         assert!(Approvers::new(3, keys()).is_ok());
 
-        // Four ML-DSA-87 signatures do not fit in a note; four ML-DSA-65 do.
-        let big: Vec<_> = (10..14)
+        // Fourteen ML-DSA-87 signatures fit in a note and fifteen do not;
+        // nineteen ML-DSA-65 fit and twenty do not.
+        for (algorithm, most) in [(SigAlgorithm::MlDsa87, 14), (SigAlgorithm::MlDsa65, 19)] {
+            let many: Vec<_> = (0..=most)
+                .map(|b| person(algorithm, 10 + b as u8).approver)
+                .collect();
+            assert!(Approvers::new(most, many.clone()).is_ok(), "{most}");
+            assert!(Approvers::new(most + 1, many).is_err(), "{most}");
+        }
+        // A list longer than fits is fine; only the number needed counts.
+        let long: Vec<_> = (10..40)
             .map(|b| person(SigAlgorithm::MlDsa87, b).approver)
             .collect();
-        assert!(Approvers::new(3, big.clone()).is_ok());
-        assert!(Approvers::new(4, big).is_err());
-        let small: Vec<_> = (10..14)
-            .map(|b| person(SigAlgorithm::MlDsa65, b).approver)
-            .collect();
-        assert!(Approvers::new(4, small).is_ok());
+        assert!(Approvers::new(2, long).is_ok());
 
         // Keys of the wrong length or algorithm.
         assert!(Approver::new(SigAlgorithm::MlDsa87, &[0; 1952]).is_err());
