@@ -391,7 +391,7 @@ pub fn connect(local: &Enclave, group: impl AsRef<Path>) -> Result<Enclave> {
 /// will be told about it: the [operation](Purpose::operation) and the
 /// [digest](Purpose::subject) of what it is done on. What it returns is
 /// sent to every member asked. It is not secret from them, and is at
-/// most 16,384 bytes; a longer one fails the use.
+/// most 65,469 bytes; a longer one fails the use.
 ///
 /// ```no_run
 /// # fn main() -> enclaveme::Result<()> {

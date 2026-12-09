@@ -1595,7 +1595,7 @@ A party does three things with it:
 | version, `01` | 1 |
 | `operation` | 1 |
 | `subject` | 64 |
-| `note` | the rest, 0 to 16384 |
+| `note` | the rest, 0 to 65469 |
 
 | `operation` | Meaning | `subject` |
 |---|---|---|
@@ -2437,9 +2437,10 @@ empty context string, as any EnclaveMe signing key does.
 | the application's own | the rest |
 
 An approver's id is the first 32 bytes of SHA-512(`"enclaveme/v1/approver"`
-‖ algorithm ‖ public key). With a note of at most 16,384 bytes (9.2), a
-note holds at most three ML-DSA-87 approvals, or four ML-DSA-65. Anything
-after the approvals is the application's, and this check does not read it.
+‖ algorithm ‖ public key). With a note of at most 65,469 bytes (9.2), a
+note holds at most fourteen ML-DSA-87 approvals, or nineteen ML-DSA-65.
+Anything after the approvals is the application's, and this check does
+not read it.
 
 ### 13.4 What a party does
 
@@ -2513,7 +2514,8 @@ under that key. A key listed twice is one approver.
 - **No revocation.** A key taken off a party's list stops counting there
   at once; approvals it made are still good on parties that have not
   been told.
-- **Three or four approvers per use at most**, by the note's length.
+- **Fourteen or nineteen approvals per use at most**, by the note's
+  length. The list may be longer; only *k* of them must fit.
 
 ### 13.8 Encodings
 

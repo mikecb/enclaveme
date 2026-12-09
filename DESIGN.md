@@ -1819,7 +1819,7 @@ purpose with the caller and the key.
 - **The digest, not the message.** A member is not sent what is signed or
   decrypted, which may be large or private. An application whose members
   must see more puts it in the note.
-- **The note is the application's.** It is up to 16 KiB the library does
+- **The note is the application's.** It is up to 64 KiB the library does
   not read: a ticket, a warrant, signatures of the people who approved.
   The application on the combiner supplies it through a function it gives
   when it connects (`connect_with`), which is shown the purpose and
@@ -2193,10 +2193,13 @@ to misread.
   in whatever enclave the approver has; the library verifies ML-DSA-87
   and ML-DSA-65 in software. P-256 passkeys would be convenient and are
   not post-quantum; they are left out until something needs them.
-- **The note's length limits the count.** At 16 KiB a note holds three
-  ML-DSA-87 signatures or four ML-DSA-65. A list that needs more than fits
-  is refused when it is given, not at the first use. Raising the limit
-  would change the purpose's encoding (9.2) and is not worth it yet.
+- **The note's length limits the count.** A note may fill what a
+  request's payload has left after the rest of the purpose, 65,469 bytes,
+  which holds fourteen ML-DSA-87 signatures or nineteen ML-DSA-65. Only
+  the *k* needed must fit; the list itself can be as long as wanted. More
+  than that would need a longer payload length in the request (2.3), a
+  change to every exchange, for a case nobody has yet. A list that needs
+  more than fits is refused when it is given, not at the first use.
 - **Dealing again is usually exempt.** `not_for(Operation::DealAgain)`
   lets refresh, reshare and backup go ahead with nobody signing; where a
   key may go is still the member's to decide (7.11). Without it each needs
@@ -2212,7 +2215,8 @@ it does not give":
 - **No expiry, count or revocation.** An approval is good for its subject
   for as long as it exists; a key taken off one member's list still counts
   on members not yet told.
-- **At most three or four approvers per use**, by the note's length.
+- **At most fourteen or nineteen approvals per use**, by the note's
+  length.
 - **It is about people, not the combiner.** With *t* shares the combiner
   has the key, approved or not; approvals decide what honest combiner code
   does.
@@ -2642,7 +2646,7 @@ PQ Threshold mode.
 | 80 | Rebuilding and state | Rebuilding restores keys, including the one that seals, and never a `State`: a lost state stays lost and an older copy stays refused (7.12, 7.13) |
 | 81 | Rebuilding backups | With the backup groups given, a key has a backup in a group where *t* of its members hold a dealing of it. A backup the record does not name is made again from the holding group, never adopted from the members' answers, and what they held is forgotten; none is made where none is held. Making a backup retires whatever the backup's members hold that the record does not name (7.13) |
 | 82 | Members' evidence | A combiner may require a policy of each group's members; on every channel it asks with `0a`, after vouching for itself, and checks a statement of the member's identity key on the channel's binding before anything else. A member answers only its combiner. One that fails counts as unreachable. `[members]` in `group.toml` (7.5) |
-| 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most three ML-DSA-87 or four ML-DSA-65 approvals fit in one note (7.14) |
+| 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. No expiry or count; dealing again may be exempted. At most fourteen ML-DSA-87 or nineteen ML-DSA-65 approvals fit in one note, the note being whatever a request's payload holds after the purpose (7.14) |
 | 84 | Keys in an SEV-SNP VM | Derived at each use from the secure processor's key for the VM (VCEK, measurement, policy, VMPL) and a stored nonce, with a check value; records in the store, so they outlast the process. Exact-measurement binding; firmware version not mixed in. `detect()` falls back to memory-only keys where none can be derived. One ioctl through `libc`, not the `sev` crate (5.5, 6.5) |
 
 ## 15. Open questions
