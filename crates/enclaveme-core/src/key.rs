@@ -23,7 +23,8 @@ pub enum Provider {
     ComputeTee,
     /// The key agent running in a separate compute enclave.
     KeyAgent,
-    /// The MPC virtual enclave.
+    /// Reserved: keys held by a group of machines. Nothing makes such
+    /// keys at present.
     VirtualEnclave,
 }
 

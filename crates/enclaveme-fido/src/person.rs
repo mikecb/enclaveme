@@ -3,7 +3,7 @@
 //!
 //! A [`Signer`] is made once, on a security key: a credential, its
 //! attestation, and an ML-DSA key derived from the credential's
-//! `hmac-secret` (the MPC specification, 13.9), which the security key
+//! `hmac-secret` (`SPEC.md`, 2.1), which the security key
 //! then vouches for. Each [`PersonSignature`] has two signatures over the
 //! same statement of the message:
 //!

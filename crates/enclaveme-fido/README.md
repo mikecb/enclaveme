@@ -4,16 +4,11 @@
 
 FIDO2 security keys over USB for [EnclaveMe](https://github.com/mikecb/enclaveme):
 a YubiKey, or any FIDO2 key with `hmac-secret`, used from the command line
-with no browser, for two things.
-
-- **Signing as a person** ([SPEC.md](SPEC.md)). A signature that is
-  post-quantum (ML-DSA) and carries the security key's own signature saying
-  it asked for the PIN and a touch and got them: evidence that a person
-  signed, not a program that has the key. For code commits, releases,
-  approvals, anything with a context string to say which.
-- **Approving uses of a group's keys** (section 13 of the
-  [MPC specification](../enclaveme-mpc/SPEC.md)). The approver's ML-DSA key
-  is the same derived key; the approvals are ordinary ML-DSA ones.
+with no browser, for **signing as a person** ([SPEC.md](SPEC.md)). A
+signature that is post-quantum (ML-DSA) and carries the security key's own
+signature saying it asked for the PIN and a touch and got them: evidence
+that a person signed, not a program that has the key. For code commits,
+releases, approvals, anything with a context string to say which.
 
 The ML-DSA key is derived from the security key's `hmac-secret` (the secret
 behind WebAuthn's `prf` extension), asked with the PIN, so nothing is stored:
@@ -31,7 +26,7 @@ Once, to become a signer:
 enclaveme-passkey register --rp sign.example.org --out alice.signer
 # PIN, three touches. Writes alice.signer (not secret: give it to whoever
 # checks your signatures) and alice.signer.pub, the bare ML-DSA-87 public
-# key, for groups' lists of approvers.
+# key.
 ```
 
 Signing and checking:
@@ -48,19 +43,6 @@ certificates, from the makers (Yubico publishes theirs); they are what make
 the "user verified" flag mean something. `--model AAGUID` narrows it to one
 model. `--unattested yes` skips the attestation, and the flag is then only
 the key's own word.
-
-Approving one use of a group's key:
-
-```sh
-enclaveme-passkey approve --signer alice.signer \
-    --group group.toml --key release --message release-1.2.3.tar.gz \
-    --id 7f3a9c0e5b2d4f6a8c1e3b5d7f9a2c4e --until 1797000000 --uses 1 \
-    --out alice.approval
-```
-
-The terms, `--id`, `--until` and `--uses`, come from whoever asks for the
-approvals and are the same for every approver of that use. The approval file
-is `Approval::to_bytes`, for `Approval::from_bytes` and `approval::note`.
 
 ## The library
 
