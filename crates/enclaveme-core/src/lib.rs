@@ -26,6 +26,8 @@ mod hybrid;
 mod key;
 mod level;
 mod name;
+#[cfg(feature = "soft")]
+pub mod passkey;
 mod protection;
 pub mod record;
 #[cfg(feature = "soft")]

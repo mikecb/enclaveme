@@ -2629,6 +2629,10 @@ same passkey.
 5. The key pair is the one EnclaveMe's software keys make from that
    seed, as for any other signing key of that algorithm.
 
+The derivation is `enclaveme_core::passkey`, so that uses of the same key
+outside a group, such as `enclaveme-fido`'s signatures by a person, make the
+same key.
+
 What it does not give:
 
 - **The key is in memory while it signs.** The authenticator holds the

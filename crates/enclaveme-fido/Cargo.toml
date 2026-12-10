@@ -9,7 +9,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-exclude = ["reference"]
+exclude = ["reference", "src/testdata"]
 
 [features]
 default = []
@@ -23,17 +23,20 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+enclaveme-core = { workspace = true, features = ["soft"] }
 aes = "0.9.4"
 cbc = "0.2.1"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
-p256 = { version = "0.14.0", default-features = false, features = ["ecdh"] }
-sha2 = { version = "0.11.3", default-features = false }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["oid"] }
+x509-cert = { version = "0.3.1", default-features = false, features = ["pem"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 enclaveme = { path = "../enclaveme", version = "=0.1.0-dev", features = ["mpc"], optional = true }
 rpassword = { version = "7", optional = true }
 
 [dev-dependencies]
-enclaveme-core = { workspace = true }
 enclaveme-mpc = { workspace = true }

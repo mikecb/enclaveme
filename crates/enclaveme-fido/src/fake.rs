@@ -7,6 +7,7 @@ use std::io;
 
 use hmac::{Hmac, KeyInit, Mac};
 use p256::SecretKey;
+use p256::ecdsa::signature::Signer as _;
 use sha2::{Digest, Sha256};
 
 use crate::cbor::Value;
@@ -17,6 +18,7 @@ use crate::{Error, Result};
 
 pub(crate) struct Credential {
     pub(crate) id: Vec<u8>,
+    pub(crate) key: p256::ecdsa::SigningKey,
     rp_hash: [u8; 32],
     pub(crate) with_uv: [u8; 32],
     pub(crate) without_uv: [u8; 32],
@@ -30,10 +32,40 @@ pub(crate) struct Fake {
     pub(crate) hmac_secret: bool,
     /// Leaves the UV flag out of assertions, as a broken key might.
     pub(crate) forget_uv: bool,
-    key: SecretKey,
-    token: Option<(Vec<u8>, i128)>,
+    /// Makes packed attestations with the test certificates; otherwise
+    /// `none`.
+    pub(crate) attest: bool,
+    pub(crate) counter: u32,
+    pub(crate) key: SecretKey,
+    pub(crate) token: Option<(Vec<u8>, i128)>,
     pub(crate) credentials: Vec<Credential>,
     pub(crate) touches: usize,
+}
+
+/// The fake's AAGUID, which the test attestation certificate names.
+pub(crate) const AAGUID: [u8; 16] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+];
+
+pub(crate) fn testdata(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/src/testdata/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// An ES256 public key as a COSE_Key.
+pub(crate) fn es256_cose(key: &p256::ecdsa::VerifyingKey) -> Value {
+    let point = key.to_sec1_point(false);
+    let bytes = point.as_bytes();
+    Value::map([
+        (Value::Int(1), Value::Int(2)),
+        (Value::Int(3), Value::Int(-7)),
+        (Value::Int(-1), Value::Int(1)),
+        (Value::Int(-2), Value::bytes(&bytes[1..33])),
+        (Value::Int(-3), Value::bytes(&bytes[33..65])),
+    ])
 }
 
 fn protocol(number: Option<i128>) -> Result<Protocol> {
@@ -58,6 +90,8 @@ impl Fake {
             pin: Some("123456".to_owned()),
             hmac_secret: true,
             forget_uv: false,
+            attest: true,
+            counter: 0,
             key: SecretKey::from_slice(&[0x22; 32]).unwrap(),
             token: None,
             credentials: Vec::new(),
@@ -129,6 +163,7 @@ impl Fake {
         self.touches += 1;
         let credential = Credential {
             id: pin::random::<16>()?.to_vec(),
+            key: p256::ecdsa::SigningKey::from_slice(&pin::random::<32>()?).unwrap(),
             rp_hash: Sha256::digest(rp_id.as_bytes()).into(),
             with_uv: pin::random()?,
             without_uv: pin::random()?,
@@ -141,19 +176,45 @@ impl Fake {
         let mut data = credential.rp_hash.to_vec();
         data.push(0x01 | 0x04 | 0x40 | if asked { 0x80 } else { 0 });
         data.extend_from_slice(&[0, 0, 0, 1]);
-        data.extend_from_slice(&[0xaa; 16]);
+        data.extend_from_slice(&AAGUID);
         data.extend_from_slice(&u16::try_from(credential.id.len()).unwrap().to_be_bytes());
         data.extend_from_slice(&credential.id);
-        data.extend_from_slice(&pin::cose_key(&self.key.public_key()).encode());
+        data.extend_from_slice(&es256_cose(credential.key.verifying_key()).encode());
         if asked {
             let enabled = Value::map([(Value::text("hmac-secret"), Value::Bool(self.hmac_secret))]);
             data.extend_from_slice(&enabled.encode());
         }
         self.credentials.push(credential);
+        let client_data_hash = request
+            .at(1)
+            .and_then(Value::as_bytes)
+            .ok_or(Error::Ctap(0x14))?;
+        let (format, statement) = if self.attest {
+            let leaf_key = p256::ecdsa::SigningKey::from_slice(&testdata("leaf-key.bin")).unwrap();
+            let signature: p256::ecdsa::Signature =
+                leaf_key.sign(&[data.as_slice(), client_data_hash].concat());
+            let statement = Value::map([
+                (Value::text("alg"), Value::Int(-7)),
+                (
+                    Value::text("sig"),
+                    Value::bytes(signature.to_der().as_bytes()),
+                ),
+                (
+                    Value::text("x5c"),
+                    Value::Array(vec![
+                        Value::Bytes(testdata("leaf.der")),
+                        Value::Bytes(testdata("intermediate.der")),
+                    ]),
+                ),
+            ]);
+            ("packed", statement)
+        } else {
+            ("none", Value::map([]))
+        };
         Ok(Value::map([
-            (Value::Int(1), Value::text("none")),
+            (Value::Int(1), Value::text(format)),
             (Value::Int(2), Value::Bytes(data)),
-            (Value::Int(3), Value::map([])),
+            (Value::Int(3), statement),
         ]))
     }
 
@@ -216,26 +277,35 @@ impl Fake {
                 Value::Bytes(protocol.encrypt(&secret, &output)?),
             ));
         }
+        let credential_id = credential.id.clone();
+        let signing_key = credential.key.clone();
         waiting(Waiting::Touch);
         self.touches += 1;
+        self.counter += 1;
         let mut data = rp_hash.to_vec();
         let uv_flag = if uv && !self.forget_uv { 0x04 } else { 0 };
         let ed_flag = if extensions.is_empty() { 0 } else { 0x80 };
         data.push(0x01 | uv_flag | ed_flag);
-        data.extend_from_slice(&[0, 0, 0, 2]);
+        data.extend_from_slice(&self.counter.to_be_bytes());
         if !extensions.is_empty() {
             data.extend_from_slice(&Value::map(extensions).encode());
         }
+        let client_data_hash = request
+            .at(2)
+            .and_then(Value::as_bytes)
+            .ok_or(Error::Ctap(0x14))?;
+        let signature: p256::ecdsa::Signature =
+            signing_key.sign(&[data.as_slice(), client_data_hash].concat());
         Ok(Value::map([
             (
                 Value::Int(1),
                 Value::map([
-                    (Value::text("id"), Value::bytes(&credential.id)),
+                    (Value::text("id"), Value::bytes(&credential_id)),
                     (Value::text("type"), Value::text("public-key")),
                 ]),
             ),
             (Value::Int(2), Value::Bytes(data)),
-            (Value::Int(3), Value::bytes(&[0x30; 70])),
+            (Value::Int(3), Value::bytes(signature.to_der().as_bytes())),
         ]))
     }
 }
@@ -281,6 +351,30 @@ impl Ctap for Fake {
         };
         Ok(Some(answer))
     }
+}
+
+/// A fake a test can still look into once a key has it.
+#[derive(Clone)]
+pub(crate) struct Shared(pub(crate) std::sync::Arc<std::sync::Mutex<Fake>>);
+
+impl Ctap for Shared {
+    fn call(
+        &mut self,
+        command: u8,
+        parameters: Option<&Value>,
+        waiting: &mut dyn FnMut(Waiting),
+    ) -> Result<Option<Value>> {
+        self.0.lock().unwrap().call(command, parameters, waiting)
+    }
+}
+
+/// A security key over `fake`, and a way into the fake.
+pub(crate) fn shared(fake: Fake) -> (crate::SecurityKey, Shared) {
+    let shared = Shared(std::sync::Arc::new(std::sync::Mutex::new(fake)));
+    (
+        crate::SecurityKey::with(Box::new(shared.clone())).unwrap(),
+        shared,
+    )
 }
 
 /// The fake behind CTAPHID reports, as a USB key would be.
@@ -383,24 +477,8 @@ mod tests {
     const RP: &str = "enclaveme.example";
     const PIN: &str = "123456";
 
-    /// A fake the test can still look into once a key has it.
-    #[derive(Clone)]
-    struct Shared(Arc<Mutex<Fake>>);
-
-    impl Ctap for Shared {
-        fn call(
-            &mut self,
-            command: u8,
-            parameters: Option<&Value>,
-            waiting: &mut dyn FnMut(Waiting),
-        ) -> Result<Option<Value>> {
-            self.0.lock().unwrap().call(command, parameters, waiting)
-        }
-    }
-
     fn key(fake: Fake) -> (SecurityKey, Shared) {
-        let shared = Shared(Arc::new(Mutex::new(fake)));
-        (SecurityKey::with(Box::new(shared.clone())).unwrap(), shared)
+        shared(fake)
     }
 
     #[test]
