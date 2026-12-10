@@ -355,7 +355,7 @@ enclaveme-win/
 enclaveme-nvidia/   GPU as an attached device (4.2)
 enclaveme-android/
 enclaveme-mpc/      virtual enclave (section 7)
-enclaveme-fido/     FIDO2 security keys over USB: signing as a person (5.10), approvers (7.14)
+enclaveme-fido/     FIDO2 security keys over USB: signing as a person (5.10) or agent (5.11), approvers (7.14)
 enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
@@ -1027,6 +1027,34 @@ are uses of it, told apart by a context string.
 - **Not yet:** browsers' assertions (their client data is JSON, which would
   have to be carried and checked), a counter kept by the checker,
   revocation, and carrying this format in an MPC approval note.
+
+### 5.11 Signing as an agent
+
+An AI agent that commits code or approves a change should sign as itself,
+not with a person's key, and say what produced the action. Decision: **an
+agent signs with its own ML-DSA key under a person's mandate**
+(`enclaveme-fido`'s `agent` module, [specification](crates/enclaveme-fido/SPEC.md)
+sections 8 to 13; `enclaveme-passkey agent-key`, `mandate`, `agent-sign`,
+`agent-verify`). Like 5.10, it is not tied to MPC.
+
+- **What backs the key: a person, not hardware, in version 1.** The person
+  signs the mandate as in 5.10, with UV, so every agent action traces to a
+  person who was there when it was allowed. The mandate names the agent's
+  key and limits its models, prompts, contexts and time. It works today,
+  for commits and approvals, with no enclave. An enclave-made agent key,
+  whose attestation binds it to the measured agent, can be added to the
+  mandate later as stronger evidence.
+- **Model and prompt: by name and by SHA-512.** Each signature claims a
+  model name (as its maker names it) and the prompt's SHA-512, signed with
+  the message. They are the agent's word, limited by the mandate; nothing
+  measures them, and the checker is told so. No model provider signs such
+  claims today.
+- **Agent or person: never confused.** The statements have different labels
+  and the signatures different layouts (an agent's carries `"agent"` at key
+  0); a person's signature over a mandate is in a reserved context; and a
+  mandate may not name the person's own key.
+- **Not yet:** revocation, a time the checker can trust (the agent says
+  when it signed), and measured model and prompt.
 
 ## 6. Cryptography
 
@@ -2788,6 +2816,7 @@ PQ Threshold mode.
 | 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
 | 87 | Security keys over USB | Our own CTAP2 client (`enclaveme-fido`): CTAPHID over Linux hidraw, canonical CBOR, PIN/UV auth protocols one and two, makeCredential and getAssertion with `hmac-secret`, always with a PIN token and the UV flag required. Non-resident credentials, kept in a non-secret file by the `enclaveme-passkey` program. No MPL or C dependencies (7.14) |
 | 88 | Signing as a person | A signature is ML-DSA by the passkey-derived key plus the security key's ES256 assertion with UP and UV over the same statement; the security key vouches for the ML-DSA key at registration; a checker trusts a signer only through its `packed` attestation chaining to roots it gives, or by explicitly taking unattested keys. Not tied to MPC; a context string says what is signed. The person's part is classical (5.10) |
+| 89 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message; these are claims, not measurements. Agent and person signatures have distinct labels and layouts. Enclave-backed agent keys are a later addition to the mandate (5.11) |
 
 ## 15. Open questions
 

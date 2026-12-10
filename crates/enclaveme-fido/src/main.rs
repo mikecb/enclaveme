@@ -7,6 +7,12 @@
 //! enclaveme-passkey verify --signer FILE --context TEXT --message FILE
 //!     --signature FILE (--roots PEM | --unattested)
 //! enclaveme-passkey approve --signer FILE --group group.toml --key NAME ...
+//! enclaveme-passkey agent-key --out FILE
+//! enclaveme-passkey mandate --signer FILE --agent FILE.pub --name TEXT --until SECONDS --out FILE
+//! enclaveme-passkey agent-sign --agent FILE --mandate FILE --context TEXT --message FILE
+//!     --model TEXT --prompt FILE --out FILE
+//! enclaveme-passkey agent-verify --signer FILE --mandate FILE --context TEXT --message FILE
+//!     --signature FILE (--roots PEM | --unattested)
 //! ```
 //!
 //! Run with no arguments for the full usage.
@@ -19,6 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use enclaveme::mpc::{self, Approval, Operation, PasskeyApprover, Terms, approval};
 use enclaveme::{Algorithm, KemAlgorithm, SigAlgorithm};
+use enclaveme_fido::agent::{
+    self, Agent, AgentKey, AgentSignature, Claim, Mandate, Terms as AgentTerms,
+};
 use enclaveme_fido::person::{PersonSignature, Policy, Signer};
 use enclaveme_fido::{SecurityKey, Waiting};
 use sha2::{Digest, Sha512};
@@ -65,6 +74,31 @@ Commands:
       terms, which every approver of this use must give alike. One PIN and
       one touch.
 
+Signing as an agent: an AI agent signs with its own key, under a person's
+mandate, and says which model and prompt it ran with.
+
+  agent-key --out FILE [--algorithm ml-dsa-87|ml-dsa-65]
+      Makes an agent's key. FILE is secret: the agent's alone. FILE.pub is
+      its public key, for the person who mandates it.
+
+  mandate --signer FILE --agent FILE.pub --name TEXT --until SECONDS --out FILE
+          [--from SECONDS]
+          [--models A,B] [--prompts FILE,FILE] [--contexts A,B]
+      Signs, as a person, a mandate for the agent whose public key is in
+      FILE.pub: its name, when it holds (Unix seconds; from now by
+      default), and which models, prompts (files, by SHA-512) and contexts
+      it may sign with; any, where not given. One PIN, one touch.
+
+  agent-sign --agent FILE --mandate FILE --context TEXT --message FILE
+             --model TEXT --prompt FILE --out FILE
+      Signs FILE's contents as the agent, claiming the model and the prompt
+      (by SHA-512 of the prompt file). Needs no security key.
+
+  agent-verify --signer FILE --mandate FILE --context TEXT --message FILE
+               --signature FILE (--roots PEM | --unattested) [--model AAGUID]
+      Checks an agent's signature: the person who signed the mandate (as
+      verify does), the mandate, and the agent's signature and claims.
+
 The commands that use a security key take --device PATH to choose one.
 ";
 
@@ -94,6 +128,10 @@ fn run(arguments: &[String]) -> Outcome<()> {
         "sign" => sign(&options),
         "verify" => verify(&options),
         "approve" => approve(&options),
+        "agent-key" => agent_key(&options),
+        "mandate" => mandate(&options),
+        "agent-sign" => agent_sign(&options),
+        "agent-verify" => agent_verify(&options),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             Ok(())
@@ -340,21 +378,7 @@ fn verify(options: &Options) -> Outcome<()> {
     let message = read(Path::new(options.need("message")?))?;
     let signature = PersonSignature::from_bytes(&read(Path::new(options.need("signature")?))?)
         .map_err(|error| error.to_string())?;
-    let mut policy = match (options.get("roots"), options.get("unattested")) {
-        (Some(roots), None) => {
-            Policy::trusting_pem(&read(Path::new(roots))?).map_err(|error| error.to_string())?
-        }
-        (None, Some("yes")) => Policy::unattested(),
-        (None, Some(_)) => return Err("--unattested takes yes".to_owned()),
-        (Some(_), Some(_)) => return Err("give --roots or --unattested, not both".to_owned()),
-        (None, None) => return Err("--roots PEM is needed, or --unattested yes".to_owned()),
-    };
-    if let Some(model) = options.get("model") {
-        policy = policy.only_models([unhex_exact::<16>(&model.replace('-', ""), "--model")?]);
-    }
-    let trusted = signer
-        .check(&policy, SystemTime::now())
-        .map_err(|error| format!("the signer is not trusted: {error}"))?;
+    let trusted = trust(options, &signer)?;
     let verified = trusted
         .verify(context.as_bytes(), &message, &signature)
         .map_err(|error| format!("bad signature: {error}"))?;
@@ -368,6 +392,214 @@ fn verify(options: &Options) -> Outcome<()> {
         None => println!("  model:   not attested; the user-verified flag is the key's own word"),
     }
     println!("  counter: {}", verified.counter);
+    Ok(())
+}
+
+/// The signer, checked against `--roots` or `--unattested yes`.
+fn trust(options: &Options, signer: &Signer) -> Outcome<enclaveme_fido::person::Trusted> {
+    let mut policy = match (options.get("roots"), options.get("unattested")) {
+        (Some(roots), None) => {
+            Policy::trusting_pem(&read(Path::new(roots))?).map_err(|error| error.to_string())?
+        }
+        (None, Some("yes")) => Policy::unattested(),
+        (None, Some(_)) => return Err("--unattested takes yes".to_owned()),
+        (Some(_), Some(_)) => return Err("give --roots or --unattested, not both".to_owned()),
+        (None, None) => return Err("--roots PEM is needed, or --unattested yes".to_owned()),
+    };
+    if let Some(model) = options.get("model") {
+        policy = policy.only_models([unhex_exact::<16>(&model.replace('-', ""), "--model")?]);
+    }
+    signer
+        .check(&policy, SystemTime::now())
+        .map_err(|error| format!("the signer is not trusted: {error}"))
+}
+
+fn ml_dsa_public_key_len(algorithm: SigAlgorithm) -> usize {
+    match algorithm {
+        SigAlgorithm::MlDsa65 => 1952,
+        _ => 2592,
+    }
+}
+
+/// A comma-separated list; empty where not given.
+fn list<'a>(options: &'a Options, name: &str) -> Vec<&'a str> {
+    options
+        .get(name)
+        .map(|value| value.split(',').filter(|item| !item.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn unix(text: &str, what: &str) -> Outcome<SystemTime> {
+    text.parse::<u64>()
+        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+        .map_err(|_| format!("{what} is Unix seconds, not {text}"))
+}
+
+/// The terms `mandate` is asked to sign, worked out before the key is
+/// touched.
+fn mandate_terms(options: &Options, now: SystemTime) -> Outcome<AgentTerms> {
+    let public_key = read(Path::new(options.need("agent")?))?;
+    let algorithm = SIGNATURES
+        .into_iter()
+        .find(|algorithm| ml_dsa_public_key_len(*algorithm) == public_key.len())
+        .ok_or("the agent's public key is neither ML-DSA-87 nor ML-DSA-65")?;
+    let from = match options.get("from") {
+        Some(from) => unix(from, "--from")?,
+        None => now,
+    };
+    let until = unix(options.need("until")?, "--until")?;
+    let mut prompts = Vec::new();
+    for path in list(options, "prompts") {
+        prompts.push(agent::prompt_digest(&read(Path::new(path))?));
+    }
+    AgentTerms::for_public_key(algorithm, &public_key, options.need("name")?, from, until)
+        .and_then(|terms| terms.models(list(options, "models")))
+        .and_then(|terms| terms.contexts(list(options, "contexts").into_iter().map(str::as_bytes)))
+        .map(|terms| terms.prompts(prompts))
+        .map_err(|error| error.to_string())
+}
+
+fn agent_key(options: &Options) -> Outcome<()> {
+    let algorithm = sig_algorithm(options.get("algorithm").unwrap_or("ml-dsa-87"))?;
+    let out = PathBuf::from(options.need("out")?);
+    let public = with_extension(&out, "pub");
+    for path in [&out, &public] {
+        if path.exists() {
+            return Err(format!("{} exists already", path.display()));
+        }
+    }
+    let key = AgentKey::generate(algorithm).map_err(|error| error.to_string())?;
+    write_secret(&out, key.seed())?;
+    write(&public, key.public_key())?;
+    println!("Agent key (secret): {}", out.display());
+    println!("Public key:         {}", public.display());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_secret(path: &Path, bytes: &[u8]) -> Outcome<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_secret(path: &Path, bytes: &[u8]) -> Outcome<()> {
+    write(path, bytes)
+}
+
+fn mandate(options: &Options) -> Outcome<()> {
+    let signer = load(options)?;
+    let out = PathBuf::from(options.need("out")?);
+    let terms = mandate_terms(options, SystemTime::now())?;
+    let seconds = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    };
+    let any = |items: Vec<String>| {
+        if items.is_empty() {
+            "any".to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
+    eprintln!("Mandating the agent {}", terms.name());
+    eprintln!(
+        "  key:      SHA-512 {}",
+        hex(&Sha512::digest(terms.public_key())[..16])
+    );
+    eprintln!("  from:     Unix time {}", seconds(terms.not_before()));
+    eprintln!("  until:    Unix time {}", seconds(terms.not_after()));
+    eprintln!("  models:   {}", any(terms.allowed_models().to_vec()));
+    eprintln!(
+        "  prompts:  {}",
+        any(terms
+            .allowed_prompts()
+            .iter()
+            .map(|p| hex(&p[..16]))
+            .collect())
+    );
+    eprintln!(
+        "  contexts: {}",
+        any(terms
+            .allowed_contexts()
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect())
+    );
+    let mut key = security_key(options)?;
+    let pin = ask_pin()?;
+    let mandate =
+        Mandate::issue(&signer, &mut key, &terms, &pin).map_err(|error| error.to_string())?;
+    write(&out, &mandate.to_bytes())?;
+    println!("Mandate:    {}", out.display());
+    println!("Mandate id: {}", hex(&mandate.id()));
+    Ok(())
+}
+
+fn load_mandate(options: &Options) -> Outcome<Mandate> {
+    let path = Path::new(options.need("mandate")?);
+    Mandate::from_bytes(&read(path)?).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn agent_sign(options: &Options) -> Outcome<()> {
+    let mandate = load_mandate(options)?;
+    let seed: [u8; 32] = read(Path::new(options.need("agent")?))?
+        .try_into()
+        .map_err(|_| "the agent key file is not 32 bytes".to_owned())?;
+    let key = AgentKey::from_seed(mandate.terms().algorithm(), &seed)
+        .map_err(|error| error.to_string())?;
+    let agent = Agent::new(key, mandate).map_err(|error| error.to_string())?;
+    let context = options.need("context")?;
+    let message = read(Path::new(options.need("message")?))?;
+    let prompt = agent::prompt_digest(&read(Path::new(options.need("prompt")?))?);
+    let claim = Claim::new(options.need("model")?, prompt).map_err(|error| error.to_string())?;
+    let out = PathBuf::from(options.need("out")?);
+    let signature = agent
+        .sign(context.as_bytes(), &message, &claim, SystemTime::now())
+        .map_err(|error| error.to_string())?;
+    write(&out, &signature.to_bytes())?;
+    println!("Signature: {}", out.display());
+    Ok(())
+}
+
+fn agent_verify(options: &Options) -> Outcome<()> {
+    let signer = load(options)?;
+    let mandate = load_mandate(options)?;
+    let context = options.need("context")?;
+    let message = read(Path::new(options.need("message")?))?;
+    let signature = AgentSignature::from_bytes(&read(Path::new(options.need("signature")?))?)
+        .map_err(|error| error.to_string())?;
+    let trusted = trust(options, &signer)?;
+    let checked = mandate
+        .check(&trusted)
+        .map_err(|error| format!("the mandate is not the person's: {error}"))?;
+    let verified = checked
+        .verify(context.as_bytes(), &message, &signature)
+        .map_err(|error| format!("bad signature: {error}"))?;
+    println!("Good signature by an agent, under a person's mandate.");
+    println!("  agent:   {}", verified.agent);
+    println!("  model:   {} (the agent's claim)", verified.model);
+    println!(
+        "  prompt:  SHA-512 {} (the agent's claim)",
+        hex(&verified.prompt)
+    );
+    println!(
+        "  time:    Unix time {} (the agent's claim)",
+        verified
+            .time
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    );
+    println!("  person:  {}", hex(&verified.sponsor));
     Ok(())
 }
 
@@ -488,6 +720,62 @@ mod tests {
             Algorithm::Kem(KemAlgorithm::HybridP384MlKem1024)
         );
         assert!(key_algorithm("rsa").unwrap_err().contains("ml-dsa-65"));
+    }
+
+    #[test]
+    fn a_mandate_is_worked_out_before_the_key_is_touched() {
+        let dir = std::env::temp_dir().join(format!("enclaveme-mandate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = AgentKey::generate(SigAlgorithm::MlDsa65).unwrap();
+        let public = dir.join("agent.pub");
+        let prompt = dir.join("prompt.txt");
+        fs::write(&public, key.public_key()).unwrap();
+        fs::write(&prompt, b"Sign release commits.").unwrap();
+        let (public, prompt) = (public.to_str().unwrap(), prompt.to_str().unwrap());
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        let terms = mandate_terms(
+            &options(&[
+                "--agent",
+                public,
+                "--name",
+                "bot",
+                "--until",
+                "1800003600",
+                "--models",
+                "claude-opus-5-5,claude-sonnet-5-5",
+                "--prompts",
+                prompt,
+                "--contexts",
+                "git-commit",
+            ]),
+            now,
+        )
+        .unwrap();
+        assert_eq!(terms.algorithm(), SigAlgorithm::MlDsa65);
+        assert_eq!(terms.not_before(), now);
+        assert_eq!(terms.allowed_models().len(), 2);
+        assert_eq!(
+            terms.allowed_prompts(),
+            [agent::prompt_digest(b"Sign release commits.")]
+        );
+        assert_eq!(terms.allowed_contexts(), [b"git-commit".to_vec()]);
+
+        let open = mandate_terms(
+            &options(&["--agent", public, "--name", "bot", "--until", "1800003600"]),
+            now,
+        )
+        .unwrap();
+        assert!(open.allowed_models().is_empty() && open.allowed_contexts().is_empty());
+        for bad in [
+            vec!["--agent", public, "--name", "bot"], // no end
+            vec!["--agent", public, "--name", "bot", "--until", "1700000000"], // ends before now
+            vec!["--agent", prompt, "--name", "bot", "--until", "1800003600"], // not a key
+            vec!["--agent", public, "--until", "1800003600"], // no name
+        ] {
+            assert!(mandate_terms(&options(&bad), now).is_err(), "{bad:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

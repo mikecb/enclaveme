@@ -4,13 +4,18 @@
 
 FIDO2 security keys over USB for [EnclaveMe](https://github.com/mikecb/enclaveme):
 a YubiKey, or any FIDO2 key with `hmac-secret`, used from the command line
-with no browser, for two things.
+with no browser, for three things.
 
 - **Signing as a person** ([SPEC.md](SPEC.md)). A signature that is
   post-quantum (ML-DSA) and carries the security key's own signature saying
   it asked for the PIN and a touch and got them: evidence that a person
   signed, not a program that has the key. For code commits, releases,
   approvals, anything with a context string to say which.
+- **Signing as an agent** ([SPEC.md](SPEC.md), sections 8 to 13). An AI
+  agent signs with its own key under a person's mandate, signed as above,
+  and each signature says which model and prompt (by SHA-512) the agent ran
+  with. The mandate limits the models, prompts, contexts and time; a
+  checker can tell an agent's signature from a person's.
 - **Approving uses of a group's keys** (section 13 of the
   [MPC specification](../enclaveme-mpc/SPEC.md)). The approver's ML-DSA key
   is the same derived key; the approvals are ordinary ML-DSA ones.
@@ -48,6 +53,24 @@ certificates, from the makers (Yubico publishes theirs); they are what make
 the "user verified" flag mean something. `--model AAGUID` narrows it to one
 model. `--unattested yes` skips the attestation, and the flag is then only
 the key's own word.
+
+Signing as an agent: the agent makes a key, a person mandates it, and the
+agent signs with no person there.
+
+```sh
+enclaveme-passkey agent-key --out bot.key        # bot.key is secret; bot.key.pub is not
+enclaveme-passkey mandate --signer alice.signer --agent bot.key.pub \
+    --name release-bot --until 1800000000 --models claude-opus-5-5 \
+    --prompts system-prompt.txt --contexts git-commit --out bot.mandate   # PIN, one touch
+enclaveme-passkey agent-sign --agent bot.key --mandate bot.mandate \
+    --context git-commit --message commit.txt \
+    --model claude-opus-5-5 --prompt system-prompt.txt --out commit.sig
+enclaveme-passkey agent-verify --signer alice.signer --mandate bot.mandate \
+    --context git-commit --message commit.txt --signature commit.sig --roots yubico-roots.pem
+```
+
+The model and prompt are the agent's claims, signed with the message and
+limited by the mandate; nothing measures them (SPEC.md, 13).
 
 Approving one use of a group's key:
 
