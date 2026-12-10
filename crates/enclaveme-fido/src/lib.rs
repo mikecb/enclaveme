@@ -86,6 +86,8 @@ pub enum Error {
     Protocol(&'static str),
     /// A signature, a registration or an attestation does not check out.
     Rejected(&'static str),
+    /// An agent's enclave evidence did not meet the checker's policy.
+    Enclave(enclaveme_verify::Rejection),
 }
 
 impl fmt::Display for Error {
@@ -122,6 +124,7 @@ impl fmt::Display for Error {
                 write!(f, "the USB channel failed, with CTAPHID error {code:#04x}")
             }
             Error::Protocol(what) | Error::Rejected(what) => f.write_str(what),
+            Error::Enclave(rejection) => write!(f, "the agent's enclave: {rejection}"),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Signed by an agent: an AI agent signs as itself, saying which model it
 //! runs and which prompt it works under, with a person's mandate behind it
+//! and, where it runs in an enclave, the hardware's word for its code
 //! (`SPEC.md` in this crate, sections 8 to 13).
 //!
 //! The [`person`] profile shows that a person acted. This
@@ -13,9 +14,14 @@
 //! - Each [`AgentSignature`] is an ML-DSA signature by the agent's key over
 //!   the message, the context, the mandate, the model, the prompt's
 //!   SHA-512 and the time. Every claim is signed with the message.
+//! - Optionally, the agent's key is made inside an enclave (SEV-SNP, TDX or
+//!   Nitro), and the terms carry the enclave's attestation of it
+//!   ([`Terms::attested`]): the hardware's word that the key is held by the
+//!   measured code, which is then what makes the claims.
 //!
 //! A checker first checks the person ([`person::Signer::check`]), then the
-//! mandate ([`Mandate::check`]), then each signature
+//! mandate ([`Mandate::check`]), optionally requires the enclave
+//! ([`Checked::require_enclave`]), then checks each signature
 //! ([`Checked::verify`]).
 //!
 //! ```no_run
@@ -51,21 +57,25 @@
 //!
 //! # What it does not give
 //!
-//! - **The model and the prompt are claims.** The agent's key says them,
-//!   and the mandate limits which it may say; nothing measures them. An
-//!   agent run by someone who has its key can claim any model and prompt
-//!   the mandate allows. What is shown is that the agent's key signed, under
-//!   a person's mandate, and what it claimed. Measured claims need the key
-//!   to be made in an enclave that runs the agent, a later version.
+//! - **Without an enclave, the model and the prompt are claims.** The
+//!   agent's key says them, and the mandate limits which it may say;
+//!   nothing measures them. Whoever has the key can claim any model and
+//!   prompt the mandate allows.
+//! - **With an enclave, they are the measured code's claims.** The key
+//!   never left code whose measurement the checker accepted, so the claims
+//!   are as true as that code makes them. The enclave cannot see inside a
+//!   model provider: that the provider ran the model named is still the
+//!   provider's word.
 //! - **The time is the agent's word.** Whoever has the agent's key can sign
 //!   with a time inside the mandate's window after the window has passed.
 //!   A checker that sees signatures as they are made can refuse old times.
 //! - **No revocation.** A mandate holds until it ends; keep them short.
-//! - **The agent's key is in software,** wherever the agent keeps it.
+//! - **Without an enclave, the agent's key is in software,** wherever the
+//!   agent keeps it.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use enclaveme_core::{SigAlgorithm, passkey, soft};
+use enclaveme_core::{Attestation, SigAlgorithm, passkey, soft};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
@@ -194,6 +204,7 @@ pub struct Terms {
     contexts: Vec<Vec<u8>>,
     not_before: u64,
     not_after: u64,
+    attestation: Option<Attestation>,
 }
 
 impl Terms {
@@ -228,7 +239,26 @@ impl Terms {
             contexts: Vec::new(),
             not_before,
             not_after,
+            attestation: None,
         })
+    }
+
+    /// Adds the attestation of the agent's key from the enclave it was made
+    /// in: `Attestation::of_signing_key` for this key, with the hardware's
+    /// evidence, as `Place::signing_key` in the `enclaveme` crate makes it.
+    /// Refused if it is about another key. Its evidence is checked by
+    /// [`Checked::require_enclave`].
+    pub fn attested(mut self, attestation: Attestation) -> Result<Self> {
+        if !attestation.matches_signing_key(self.algorithm, &self.public_key) {
+            return Err(Error::Rejected("the attestation is not of the agent's key"));
+        }
+        self.attestation = Some(attestation);
+        Ok(self)
+    }
+
+    /// The attestation of the agent's key, if the terms carry one.
+    pub fn attestation(&self) -> Option<&Attestation> {
+        self.attestation.as_ref()
     }
 
     /// Allows only these models, named as their makers name them, such as
@@ -318,29 +348,37 @@ impl Terms {
 
     /// The terms as bytes: what the person signs.
     pub fn to_bytes(&self) -> Vec<u8> {
-        Value::map([
-            (Value::Int(1), Value::Int(VERSION)),
-            (
-                Value::Int(2),
-                Value::Int(i128::from(passkey::code(self.algorithm).expect("checked"))),
+        Value::map(
+            [
+                (Value::Int(1), Value::Int(VERSION)),
+                (
+                    Value::Int(2),
+                    Value::Int(i128::from(passkey::code(self.algorithm).expect("checked"))),
+                ),
+                (Value::Int(3), Value::bytes(&self.public_key)),
+                (Value::Int(4), Value::text(&self.name)),
+                (
+                    Value::Int(5),
+                    Value::Array(self.models.iter().map(|m| Value::text(m)).collect()),
+                ),
+                (
+                    Value::Int(6),
+                    Value::Array(self.prompts.iter().map(|p| Value::bytes(p)).collect()),
+                ),
+                (
+                    Value::Int(7),
+                    Value::Array(self.contexts.iter().map(|c| Value::bytes(c)).collect()),
+                ),
+                (Value::Int(8), Value::Int(i128::from(self.not_before))),
+                (Value::Int(9), Value::Int(i128::from(self.not_after))),
+            ]
+            .into_iter()
+            .chain(
+                self.attestation
+                    .iter()
+                    .map(|a| (Value::Int(10), Value::bytes(&a.to_bytes()))),
             ),
-            (Value::Int(3), Value::bytes(&self.public_key)),
-            (Value::Int(4), Value::text(&self.name)),
-            (
-                Value::Int(5),
-                Value::Array(self.models.iter().map(|m| Value::text(m)).collect()),
-            ),
-            (
-                Value::Int(6),
-                Value::Array(self.prompts.iter().map(|p| Value::bytes(p)).collect()),
-            ),
-            (
-                Value::Int(7),
-                Value::Array(self.contexts.iter().map(|c| Value::bytes(c)).collect()),
-            ),
-            (Value::Int(8), Value::Int(i128::from(self.not_before))),
-            (Value::Int(9), Value::Int(i128::from(self.not_after))),
-        ])
+        )
         .encode()
     }
 
@@ -385,9 +423,20 @@ impl Terms {
             contexts: Vec::new(),
             not_before: time(8)?,
             not_after: time(9)?,
+            attestation: None,
         }
         .models(models)?
         .contexts(contexts)?;
+        let terms = match value.at(10) {
+            None => terms,
+            Some(attestation) => {
+                let attestation = attestation
+                    .as_bytes()
+                    .and_then(|a| Attestation::from_bytes(a).ok())
+                    .ok_or_else(bad)?;
+                terms.attested(attestation)?
+            }
+        };
         // One encoding only, so that a mandate's id names one set of terms.
         if terms.to_bytes() != bytes || terms.not_after < terms.not_before {
             return Err(bad());
@@ -487,6 +536,7 @@ impl Mandate {
         Ok(Checked {
             mandate: self.clone(),
             id: self.id(),
+            enclave: None,
         })
     }
 
@@ -526,6 +576,7 @@ impl Mandate {
 pub struct Checked {
     mandate: Mandate,
     id: [u8; ID_LEN],
+    enclave: Option<enclaveme_verify::Verified>,
 }
 
 /// What a good agent signature showed.
@@ -542,12 +593,44 @@ pub struct Verified {
     pub time: SystemTime,
     /// The person whose mandate it signed under.
     pub sponsor: [u8; person::ID_LEN],
+    /// The measurement of the enclave code that holds the agent's key,
+    /// where [`Checked::require_enclave`] checked it.
+    pub enclave: Option<Vec<u8>>,
 }
 
 impl Checked {
     /// The mandate.
     pub fn mandate(&self) -> &Mandate {
         &self.mandate
+    }
+
+    /// Requires the agent's key to be held in an enclave that meets
+    /// `policy`: the terms' attestation is of the agent's key, and its
+    /// evidence meets `policy`, which must ask for some (a level above
+    /// none, or a measurement). Name the agent's code with
+    /// [`enclaveme_verify::Policy::measurement`].
+    pub fn require_enclave(mut self, policy: &enclaveme_verify::Policy) -> Result<Self> {
+        if !policy.requires_evidence() {
+            return Err(Error::Rejected(
+                "a policy that asks for no evidence shows no enclave",
+            ));
+        }
+        let terms = &self.mandate.terms;
+        let attestation = terms.attestation.as_ref().ok_or(Error::Rejected(
+            "the mandate has no attestation of the agent's key",
+        ))?;
+        let verified = enclaveme_verify::verify(attestation, policy).map_err(Error::Enclave)?;
+        verified
+            .signing_key(terms.algorithm, &terms.public_key)
+            .map_err(Error::Enclave)?;
+        self.enclave = Some(verified);
+        Ok(self)
+    }
+
+    /// What the enclave's evidence showed, after
+    /// [`require_enclave`](Self::require_enclave).
+    pub fn enclave(&self) -> Option<&enclaveme_verify::Verified> {
+        self.enclave.as_ref()
     }
 
     /// Checks `signature` over `message` in `context`: that it names this
@@ -578,6 +661,10 @@ impl Checked {
             prompt: signature.claim.prompt,
             time: UNIX_EPOCH + Duration::from_secs(signature.time),
             sponsor: *self.mandate.sponsor(),
+            enclave: self
+                .enclave
+                .as_ref()
+                .map(|enclave| enclave.measurement().to_vec()),
         })
     }
 }
@@ -927,6 +1014,66 @@ mod tests {
         assert_eq!(Kind::of(b"neither"), None);
         assert!(PersonSignature::from_bytes(&as_agent.to_bytes()).is_err());
         assert!(AgentSignature::from_bytes(&as_person.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn an_enclave_attestation_travels_in_the_terms_and_is_checked() {
+        use enclaveme_core::Level;
+        use enclaveme_verify::{Policy as Enclave, Rejection};
+
+        let (mut key, person) = person();
+        let agent_key = AgentKey::generate(SigAlgorithm::MlDsa87).unwrap();
+        let of_key =
+            Attestation::of_signing_key(SigAlgorithm::MlDsa87, agent_key.public_key(), b"n");
+        let terms = Terms::new(&agent_key, "enclaved", at(0), at(u64::from(u32::MAX)))
+            .unwrap()
+            .attested(of_key.clone())
+            .unwrap();
+        // An attestation of another key is refused.
+        let other = AgentKey::generate(SigAlgorithm::MlDsa87).unwrap();
+        assert!(
+            Terms::new(&other, "x", at(0), at(1))
+                .unwrap()
+                .attested(of_key.clone())
+                .is_err()
+        );
+
+        let mandate = Mandate::issue(&person, &mut key, &terms, PIN).unwrap();
+        let mandate = Mandate::from_bytes(&mandate.to_bytes()).unwrap();
+        assert_eq!(mandate.terms().attestation(), Some(&of_key));
+        let checked = mandate.check(&trusted(&person)).unwrap();
+
+        // The attestation is under the person's signature: it cannot be
+        // taken out or swapped.
+        let mut stripped = mandate.clone();
+        stripped.terms.attestation = None;
+        assert!(stripped.check(&trusted(&person)).is_err());
+
+        // This one has no hardware evidence, so no policy that asks for an
+        // enclave accepts it, and a policy that asks for nothing is refused.
+        assert!(matches!(
+            checked
+                .clone()
+                .require_enclave(&Enclave::at_least(Level::Hardware).any_measurement()),
+            Err(Error::Enclave(Rejection::Level { .. }))
+        ));
+        assert!(checked.clone().require_enclave(&Enclave::new()).is_err());
+
+        // Without enclave requirements, it signs and verifies as any agent.
+        let agent = Agent::new(agent_key, mandate).unwrap();
+        let signature = agent.sign(b"c", b"m", &claim(), now()).unwrap();
+        let verified = checked.verify(b"c", b"m", &signature).unwrap();
+        assert_eq!(verified.enclave, None);
+
+        // A mandate without an attestation cannot meet an enclave policy.
+        let (person, plain) = mandated();
+        let plain = plain.mandate().check(&trusted(&person)).unwrap();
+        assert!(matches!(
+            plain.require_enclave(&Enclave::at_least(Level::Operator).any_measurement()),
+            Err(Error::Rejected(
+                "the mandate has no attestation of the agent's key"
+            ))
+        ));
     }
 
     #[test]

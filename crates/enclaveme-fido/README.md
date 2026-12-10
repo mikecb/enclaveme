@@ -14,8 +14,9 @@ with no browser, for three things.
 - **Signing as an agent** ([SPEC.md](SPEC.md), sections 8 to 13). An AI
   agent signs with its own key under a person's mandate, signed as above,
   and each signature says which model and prompt (by SHA-512) the agent ran
-  with. The mandate limits the models, prompts, contexts and time; a
-  checker can tell an agent's signature from a person's.
+  with. The mandate limits the models, prompts, contexts and time, and can
+  carry an enclave's attestation that the agent's key is held by measured
+  code; a checker can tell an agent's signature from a person's.
 - **Approving uses of a group's keys** (section 13 of the
   [MPC specification](../enclaveme-mpc/SPEC.md)). The approver's ML-DSA key
   is the same derived key; the approvals are ordinary ML-DSA ones.
@@ -70,7 +71,11 @@ enclaveme-passkey agent-verify --signer alice.signer --mandate bot.mandate \
 ```
 
 The model and prompt are the agent's claims, signed with the message and
-limited by the mandate; nothing measures them (SPEC.md, 13).
+limited by the mandate (SPEC.md, 13). Where the agent makes its key in an
+enclave, `mandate --attestation FILE` carries the enclave's attestation of
+it, and `agent-verify --enclave-measurement HEX` requires the key to be held
+by that code, so the claims are the measured code's, not just the key
+holder's.
 
 Approving one use of a group's key:
 

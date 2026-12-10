@@ -24,12 +24,12 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use enclaveme::mpc::{self, Approval, Operation, PasskeyApprover, Terms, approval};
-use enclaveme::{Algorithm, KemAlgorithm, SigAlgorithm};
+use enclaveme_core::{Algorithm, Attestation, KemAlgorithm, Level, SigAlgorithm};
 use enclaveme_fido::agent::{
     self, Agent, AgentKey, AgentSignature, Claim, Mandate, Terms as AgentTerms,
 };
 use enclaveme_fido::person::{PersonSignature, Policy, Signer};
-use enclaveme_fido::{SecurityKey, Waiting};
+use enclaveme_fido::{Error, SecurityKey, Waiting};
 use sha2::{Digest, Sha512};
 
 const USAGE: &str = "\
@@ -84,10 +84,13 @@ mandate, and says which model and prompt it ran with.
   mandate --signer FILE --agent FILE.pub --name TEXT --until SECONDS --out FILE
           [--from SECONDS]
           [--models A,B] [--prompts FILE,FILE] [--contexts A,B]
+          [--attestation FILE]
       Signs, as a person, a mandate for the agent whose public key is in
       FILE.pub: its name, when it holds (Unix seconds; from now by
       default), and which models, prompts (files, by SHA-512) and contexts
-      it may sign with; any, where not given. One PIN, one touch.
+      it may sign with; any, where not given. --attestation is the
+      enclave's attestation of the agent's key, where the agent made it in
+      an enclave, carried in the mandate. One PIN, one touch.
 
   agent-sign --agent FILE --mandate FILE --context TEXT --message FILE
              --model TEXT --prompt FILE --out FILE
@@ -98,6 +101,10 @@ mandate, and says which model and prompt it ran with.
                --signature FILE (--roots PEM | --unattested) [--model AAGUID]
       Checks an agent's signature: the person who signed the mandate (as
       verify does), the mandate, and the agent's signature and claims.
+      --enclave-measurement HEX also requires the agent's key to be held in
+      an enclave running that code, shown by the mandate's attestation, at
+      --enclave-level hardware (SEV-SNP, TDX; the default) or operator
+      (also Nitro).
 
 The commands that use a security key take --device PATH to choose one.
 ";
@@ -456,6 +463,15 @@ fn mandate_terms(options: &Options, now: SystemTime) -> Outcome<AgentTerms> {
         .and_then(|terms| terms.models(list(options, "models")))
         .and_then(|terms| terms.contexts(list(options, "contexts").into_iter().map(str::as_bytes)))
         .map(|terms| terms.prompts(prompts))
+        .and_then(|terms| match options.get("attestation") {
+            None => Ok(terms),
+            Some(path) => {
+                let bytes = read(Path::new(path)).map_err(|_| Error::Rejected("unreadable"))?;
+                let attestation = Attestation::from_bytes(&bytes)
+                    .map_err(|_| Error::Rejected("the attestation file is not an attestation"))?;
+                terms.attested(attestation)
+            }
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -511,6 +527,14 @@ fn mandate(options: &Options) -> Outcome<()> {
         }
     };
     eprintln!("Mandating the agent {}", terms.name());
+    eprintln!(
+        "  enclave:  {}",
+        if terms.attestation().is_some() {
+            "attestation of the key carried"
+        } else {
+            "none"
+        }
+    );
     eprintln!(
         "  key:      SHA-512 {}",
         hex(&Sha512::digest(terms.public_key())[..16])
@@ -578,9 +602,24 @@ fn agent_verify(options: &Options) -> Outcome<()> {
     let signature = AgentSignature::from_bytes(&read(Path::new(options.need("signature")?))?)
         .map_err(|error| error.to_string())?;
     let trusted = trust(options, &signer)?;
-    let checked = mandate
+    let mut checked = mandate
         .check(&trusted)
         .map_err(|error| format!("the mandate is not the person's: {error}"))?;
+    if let Some(measurement) = options.get("enclave-measurement") {
+        let level = match options.get("enclave-level").unwrap_or("hardware") {
+            "hardware" => Level::Hardware,
+            "operator" => Level::Operator,
+            other => {
+                return Err(format!(
+                    "--enclave-level is hardware or operator, not {other}"
+                ));
+            }
+        };
+        let policy = enclaveme_verify::Policy::at_least(level).measurement(&unhex(measurement)?);
+        checked = checked
+            .require_enclave(&policy)
+            .map_err(|error| format!("the agent's key is not in the enclave asked for: {error}"))?;
+    }
     let verified = checked
         .verify(context.as_bytes(), &message, &signature)
         .map_err(|error| format!("bad signature: {error}"))?;
@@ -600,6 +639,13 @@ fn agent_verify(options: &Options) -> Outcome<()> {
             .as_secs()
     );
     println!("  person:  {}", hex(&verified.sponsor));
+    match &verified.enclave {
+        Some(measurement) => println!(
+            "  enclave: the key is held by the code measured {} (the hardware's word)",
+            hex(measurement)
+        ),
+        None => println!("  enclave: not checked; model and prompt are the key holder's word"),
+    }
     Ok(())
 }
 
@@ -767,6 +813,27 @@ mod tests {
         )
         .unwrap();
         assert!(open.allowed_models().is_empty() && open.allowed_contexts().is_empty());
+        assert!(open.attestation().is_none());
+
+        let attestation = dir.join("agent.attestation");
+        let of_key = Attestation::of_signing_key(SigAlgorithm::MlDsa65, key.public_key(), b"n");
+        fs::write(&attestation, of_key.to_bytes()).unwrap();
+        let attestation = attestation.to_str().unwrap();
+        let attested = mandate_terms(
+            &options(&[
+                "--agent",
+                public,
+                "--name",
+                "bot",
+                "--until",
+                "1800003600",
+                "--attestation",
+                attestation,
+            ]),
+            now,
+        )
+        .unwrap();
+        assert_eq!(attested.attestation(), Some(&of_key));
         for bad in [
             vec!["--agent", public, "--name", "bot"], // no end
             vec!["--agent", public, "--name", "bot", "--until", "1700000000"], // ends before now

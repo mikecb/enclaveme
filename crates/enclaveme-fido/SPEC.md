@@ -6,7 +6,8 @@ A signature that is post-quantum and also shows that a person was there: a
 security key asked for its PIN and a touch, and got them. Used by the
 `person` module of `enclaveme-fido` and the `enclaveme-passkey` program.
 Sections 8 to 13 add a signature by an AI agent, under a person's mandate,
-that says which model and prompt it ran with (the `agent` module).
+that says which model and prompt it ran with, optionally from a key held in
+an attested enclave (the `agent` module).
 
 ## 1. Idea
 
@@ -163,7 +164,11 @@ against the mandate's limits.
   (labels `enclaveme/v1/person-signature` and
   `enclaveme/v1/agent-signature`) and different layouts (9 and 11).
 - Model and prompt are **claims**, signed with the message so they cannot be
-  changed afterwards, and limited by the mandate; nothing measures them
+  changed afterwards, and limited by the mandate.
+- Optionally the agent's key is made inside an enclave (SEV-SNP, TDX or
+  Nitro), and the terms carry the enclave's **attestation** of the key. A
+  checker that requires it knows the key is held by code whose measurement
+  it accepted, so the claims are that code's, not merely the key holder's
   (section 13).
 
 ## 9. The terms
@@ -182,6 +187,11 @@ id names one set of terms):
 | 7 | contexts allowed (array of bytes, each 0 to 255); empty allows any |
 | 8 | not before (Unix seconds) |
 | 9 | not after (Unix seconds, the last second it holds), at least key 8 |
+| 10 | optional: the enclave's attestation of the agent's key (bytes: `enclaveme-core`'s `Attestation`, label `enclaveme/v1/signing-key`, input digest SHA-512 of the algorithm's 2-byte id, output digest SHA-512 of key 3, with the hardware's evidence) |
+
+Key 10 is present only where the agent's key was made in an enclave, and is
+then under the person's signature with the rest: it cannot be removed or
+swapped without breaking the mandate.
 
 A prompt is named by SHA-512 of its bytes, so whoever holds or publishes the
 prompt can show what a digest stands for.
@@ -232,26 +242,37 @@ reader of either refuses the other.
 1. **The mandate**, against a person checked as in section 4: key 3 is a
    good signature (section 5) by that person over key 2 in the context
    `enclaveme/agent-mandate`, and the terms' key is not the person's.
-2. **Each signature**, against a checked mandate: key 2 is the mandate's
+2. **The enclave**, where the checker requires one. Its policy must ask for
+   evidence (a level above none, or a measurement), and should name the
+   agent's code by measurement. Key 10 is present, is about the terms' key
+   (label, algorithm and key as in section 9), and its evidence meets the
+   policy as `enclaveme-verify` checks it: the hardware maker's chain, the
+   report data binding the attestation, the measurement and the level.
+3. **Each signature**, against a checked mandate: key 2 is the mandate's
    id; T is within keys 8 and 9; C is allowed by key 7, D by key 5 and P by
    key 6 (where those lists are not empty); and key 6 verifies under the
    agent's key over the statement. All must hold.
 
-The checker is given the agent's name, D, P, T and the person's signer id.
+The checker is given the agent's name, D, P, T, the person's signer id and,
+after step 2, the enclave code's measurement.
 
 ## 13. What the agent profile does not give
 
-- **Model and prompt are the agent's word.** The signature binds them to
-  the message, and the mandate limits them, but nothing measures them:
+- **Without an enclave, model and prompt are the key holder's word.** The
+  signature binds them to the message, and the mandate limits them, but
   whoever has the agent's key can claim any model and prompt the mandate
   allows. Narrow mandates (one model, one prompt digest) say the most.
-  Measured claims need the agent's key to be made inside an attested
-  enclave that runs the agent and records what it sent to the model, or
-  model providers' own signed statements; neither is in version 1.
+- **With an enclave, they are the measured code's word.** The code is
+  trusted to send the prompt it names and to name the model it asked for;
+  that the model provider ran that model is still the provider's word,
+  which no provider signs today. The enclave's evidence is as strong as the
+  hardware (the `enclaveme-verify` crate's limits apply: no firmware-version
+  policy or revocation checks); a Nitro enclave is its operator's word.
 - **T is the agent's word.** After a mandate ends, whoever still has the
   agent's key can sign with an earlier T. A checker that sees signatures as
   they are made can require T to be recent.
 - **No revocation.** A mandate holds until key 9; keep mandates short.
-- **The agent's key is in software**, wherever the agent keeps it.
+- **Without an enclave, the agent's key is in software**, wherever the
+  agent keeps it.
 - **The person's part is as in section 7**: classical, and the hardware's
   word for UV.

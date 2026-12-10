@@ -411,6 +411,7 @@ dependencies = [
  "enclaveme",
  "enclaveme-core",
  "enclaveme-mpc",
+ "enclaveme-verify",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",

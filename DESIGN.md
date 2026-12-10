@@ -1037,24 +1037,27 @@ agent signs with its own ML-DSA key under a person's mandate**
 sections 8 to 13; `enclaveme-passkey agent-key`, `mandate`, `agent-sign`,
 `agent-verify`). Like 5.10, it is not tied to MPC.
 
-- **What backs the key: a person, not hardware, in version 1.** The person
-  signs the mandate as in 5.10, with UV, so every agent action traces to a
-  person who was there when it was allowed. The mandate names the agent's
-  key and limits its models, prompts, contexts and time. It works today,
-  for commits and approvals, with no enclave. An enclave-made agent key,
-  whose attestation binds it to the measured agent, can be added to the
-  mandate later as stronger evidence.
+- **What backs the key: always a person, and optionally an enclave.** The
+  person signs the mandate as in 5.10, with UV, so every agent action
+  traces to a person who was there when it was allowed. The mandate names
+  the agent's key and limits its models, prompts, contexts and time; this
+  works today, for commits and approvals, with no enclave. Where the agent
+  runs in an enclave, it makes its key there and the mandate carries the
+  enclave's attestation of the key (`Attestation::of_signing_key`), so
+  a checker can require that the key is held by measured code, checked by
+  `enclaveme-verify`.
 - **Model and prompt: by name and by SHA-512.** Each signature claims a
   model name (as its maker names it) and the prompt's SHA-512, signed with
-  the message. They are the agent's word, limited by the mandate; nothing
-  measures them, and the checker is told so. No model provider signs such
-  claims today.
+  the message, limited by the mandate. Without an enclave they are the key
+  holder's word; with one they are the measured code's word; the checker is
+  told which. That the provider ran the model named is the provider's word
+  either way: no model provider signs such claims today.
 - **Agent or person: never confused.** The statements have different labels
   and the signatures different layouts (an agent's carries `"agent"` at key
   0); a person's signature over a mandate is in a reserved context; and a
   mandate may not name the person's own key.
 - **Not yet:** revocation, a time the checker can trust (the agent says
-  when it signed), and measured model and prompt.
+  when it signed), and model providers' own statements of what ran.
 
 ## 6. Cryptography
 
@@ -2816,7 +2819,7 @@ PQ Threshold mode.
 | 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
 | 87 | Security keys over USB | Our own CTAP2 client (`enclaveme-fido`): CTAPHID over Linux hidraw, canonical CBOR, PIN/UV auth protocols one and two, makeCredential and getAssertion with `hmac-secret`, always with a PIN token and the UV flag required. Non-resident credentials, kept in a non-secret file by the `enclaveme-passkey` program. No MPL or C dependencies (7.14) |
 | 88 | Signing as a person | A signature is ML-DSA by the passkey-derived key plus the security key's ES256 assertion with UP and UV over the same statement; the security key vouches for the ML-DSA key at registration; a checker trusts a signer only through its `packed` attestation chaining to roots it gives, or by explicitly taking unattested keys. Not tied to MPC; a context string says what is signed. The person's part is classical (5.10) |
-| 89 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message; these are claims, not measurements. Agent and person signatures have distinct labels and layouts. Enclave-backed agent keys are a later addition to the mandate (5.11) |
+| 89 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message. Optionally the key is made in an enclave and the mandate carries its attestation, which a checker may require with an `enclaveme-verify` policy; the claims are then the measured code's, otherwise the key holder's. Agent and person signatures have distinct labels and layouts (5.11) |
 
 ## 15. Open questions
 
