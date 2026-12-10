@@ -20,13 +20,26 @@ on another machine. **What it does not.** Another process on the same machine:
 the TPM-held key is the same for every process that may use the TPM, and the
 stored nonce is not a secret, so a process with TPM access that obtains
 another application's key record can have the TPM recompute that key. Between
-local processes, the only protection is the file permissions on the key store.
+local processes, the only protection is the file permissions on the key store,
+unless the application has a secret of its own to mix in.
+
+**An application secret.** An application that holds a high-entropy secret
+(at least 32 bytes, such as a systemd credential its service manager hands it)
+can pass it to `TpmSeeds::with_app_secret`, or `Config::app_secret` in the
+`enclaveme` crate. Keys it creates then need the secret as well as the record
+and the TPM. It is not a PIN: nothing limits guesses at it.
+
+**When the owner hierarchy has a password**, as on machines that Windows
+(BitLocker) has provisioned, keys are made under the storage root key the
+operating system has set up at `0x81000001`: each key gets its own TPM-made
+HMAC key, kept in its record wrapped by the storage root key. Opening fails
+with `AuthRequired` only if there is no storage root key either.
 
 Limits of this version:
 
 - Linux only (`/dev/tpmrm0`; the user usually has to be in the `tss` group).
-- The owner hierarchy must have no password. A machine that Windows has
-  provisioned usually has one, and keys then fail with `AuthRequired`.
+- Keys made under the storage root key are lost if it is replaced, for
+  example when the TPM is cleared or re-provisioned.
 - Commands are not encrypted on their way to the TPM, so someone who can read
   the bus of a discrete TPM while a key is used sees its seed.
 - Keys are not bound to the boot state (PCRs).
