@@ -305,7 +305,7 @@ enclaveme-win/
 enclaveme-nvidia/   GPU as an attached device (4.2)
 enclaveme-android/
 enclaveme-quorum/   quorum keys (section 7; designed, not built)
-enclaveme-fido/     FIDO2 security keys over USB: signing as a person (5.10)
+enclaveme-fido/     FIDO2 security keys over USB: signing as a person (5.10) or agent (5.11)
 enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
@@ -969,6 +969,37 @@ are uses of it, told apart by a context string.
 - **Not yet:** browsers' assertions (their client data is JSON, which would
   have to be carried and checked), a counter kept by the checker,
   and revocation.
+
+### 5.11 Signing as an agent
+
+An AI agent that commits code or approves a change should sign as itself,
+not with a person's key, and say what produced the action. Decision: **an
+agent signs with its own ML-DSA key under a person's mandate**
+(`enclaveme-fido`'s `agent` module, [specification](crates/enclaveme-fido/SPEC.md)
+sections 8 to 13; `enclaveme-passkey agent-key`, `mandate`, `agent-sign`,
+`agent-verify`). Like 5.10, it is not tied to MPC.
+
+- **What backs the key: always a person, and optionally an enclave.** The
+  person signs the mandate as in 5.10, with UV, so every agent action
+  traces to a person who was there when it was allowed. The mandate names
+  the agent's key and limits its models, prompts, contexts and time; this
+  works today, for commits and approvals, with no enclave. Where the agent
+  runs in an enclave, it makes its key there and the mandate carries the
+  enclave's attestation of the key (`Attestation::of_signing_key`), so
+  a checker can require that the key is held by measured code, checked by
+  `enclaveme-verify`.
+- **Model and prompt: by name and by SHA-512.** Each signature claims a
+  model name (as its maker names it) and the prompt's SHA-512, signed with
+  the message, limited by the mandate. Without an enclave they are the key
+  holder's word; with one they are the measured code's word; the checker is
+  told which. That the provider ran the model named is the provider's word
+  either way: no model provider signs such claims today.
+- **Agent or person: never confused.** The statements have different labels
+  and the signatures different layouts (an agent's carries `"agent"` at key
+  0); a person's signature over a mandate is in a reserved context; and a
+  mandate may not name the person's own key.
+- **Not yet:** revocation, a time the checker can trust (the agent says
+  when it signed), and model providers' own statements of what ran.
 
 ## 6. Cryptography
 
@@ -1803,6 +1834,7 @@ enclave SDK.
 | 89 | TPM application secret and owner password | A high-entropy (32+ byte) application secret keys the TPM's input, with a check value in the record; with an owner password, keys are wrapped under the storage root key at `0x81000001` and kept in their records (8.1) |
 | 90 | The virtual enclave is withdrawn | `enclaveme-mpc` and decisions 17 to 19, 26 to 28, 44, 45, 53 to 61, 63, 64, 66 to 83 and 85 are withdrawn and removed from this table: a combiner that reassembled every key carried all of their trust. Quorum keys replace them: independent keys combined by the verifier (signatures) or the sender (encryption), with no dealer, no combiner and no protocol of our own between parties (section 7) |
 | 91 | What a quorum produces | A bundle of *t* independent signatures, and an envelope format of our own. One standard signature is not a requirement; the gate that gives one is built last (7.2, 7.6) |
+| 92 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message. Optionally the key is made in an enclave and the mandate carries its attestation, which a checker may require with an `enclaveme-verify` policy; the claims are then the measured code's, otherwise the key holder's. Agent and person signatures have distinct labels and layouts (5.11) |
 
 ## 15. Open questions
 

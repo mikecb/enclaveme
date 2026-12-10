@@ -357,6 +357,7 @@ dependencies = [
  "aes",
  "cbc",
  "enclaveme-core",
+ "enclaveme-verify",
  "getrandom",
  "hkdf",
  "hmac",

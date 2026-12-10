@@ -23,9 +23,10 @@
 //! The credential's id is not secret: it is useless without the key.
 //!
 //! On top of this, [`person`] signs as a person: an ML-DSA signature with
-//! the security key's own evidence that it verified the user. The
-//! `enclaveme-passkey` program (feature `cli`) registers, signs and checks
-//! with it.
+//! the security key's own evidence that it verified the user. [`agent`]
+//! signs as an AI agent, under a person's mandate, saying which model and
+//! prompt it ran with. The `enclaveme-passkey` program (feature `cli`)
+//! registers, signs and checks with both.
 //!
 //! # What it does and does not do
 //!
@@ -43,6 +44,7 @@
 //!   from anything else that speaks CTAP2 on USB.
 //! - Pure Rust: the HID device is read and written as a file.
 
+pub mod agent;
 mod attestation;
 mod cbor;
 mod ctap;
@@ -83,6 +85,8 @@ pub enum Error {
     Protocol(&'static str),
     /// A signature, a registration or an attestation does not check out.
     Rejected(&'static str),
+    /// An agent's enclave evidence did not meet the checker's policy.
+    Enclave(enclaveme_verify::Rejection),
 }
 
 impl fmt::Display for Error {
@@ -119,6 +123,7 @@ impl fmt::Display for Error {
                 write!(f, "the USB channel failed, with CTAPHID error {code:#04x}")
             }
             Error::Protocol(what) | Error::Rejected(what) => f.write_str(what),
+            Error::Enclave(rejection) => write!(f, "the agent's enclave: {rejection}"),
         }
     }
 }
