@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 39** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 38** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
