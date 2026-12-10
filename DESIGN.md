@@ -355,6 +355,7 @@ enclaveme-win/
 enclaveme-nvidia/   GPU as an attached device (4.2)
 enclaveme-android/
 enclaveme-mpc/      virtual enclave (section 7)
+enclaveme-fido/     FIDO2 security keys over USB, for approvers (7.14)
 enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
@@ -1152,6 +1153,9 @@ the primary document was not read, that is said.
   to build**, an accepted exception to pure Rust (decision 54). All of it
   is permissively licensed. `frost-ed448` for the classical threshold
   half, only if Composite mode is built (7.2, 7.6).
+- Security keys: our own CTAP2 client on `p256` (ECDH), `aes` and
+  `cbc`, `hmac` and `hkdf`; the HID device is a file. `rpassword`
+  (Apache-2.0) reads the PIN in the `enclaveme-passkey` program.
 - Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
   own files must be shared, our code is unaffected), accepted as the one
   exception to the permissive-only rule.
@@ -2172,12 +2176,37 @@ key made, the statement signed and the key wiped.
   passkey is as safe as its sync. Native ML-DSA passkeys would remove
   both; their COSE algorithm ids are an IETF draft and YubiKey's ML-DSA
   is a beta (December 2026), so they wait.
-- **Not here yet.** Talking to a security key without a browser (CTAP2
-  over USB) is the caller's for now. A crate for it would also let a
-  member keep its keys on one (a `SeedSource` over `hmac-secret`, as the
-  TPM's is over its HMAC key, 8.1). A WebAuthn assertion as an extra
-  factor beside the ML-DSA signature, which would show user verification
-  and the authenticator's model, needs a new note version.
+- **Not here yet.** A member keeping its keys on a security key (a
+  `SeedSource` over `hmac-secret`, as the TPM's is over its HMAC key,
+  8.1). A WebAuthn assertion as an extra factor beside the ML-DSA
+  signature, which would show user verification and the authenticator's
+  model, needs a new note version.
+
+Decision: **our own CTAP2 client, over USB, Linux first**
+(`enclaveme-fido`, the `enclaveme-passkey` program). An approver with a
+security key and no browser runs one command per approval: it shows what
+is being approved, asks for the PIN and a touch, and writes the approval
+(`Approval::to_bytes`, the entry of a note) for whoever collects them.
+
+- **Why not a crate.** `webauthn-rs` and Mozilla's `authenticator` are
+  MPL-2.0 (6.5). `ctap-hid-fido2` is MIT but links the C `hidapi`. What
+  is needed is small: CTAPHID framing, a little canonical CBOR, the two
+  PIN/UV auth protocols, makeCredential and getAssertion with
+  `hmac-secret`. It is written here on RustCrypto, and the HID device is
+  a file, as the TPM's is.
+- **Always with the PIN.** Every evaluation asks for a PIN/UV auth token
+  and fails unless the key reports the user verified, so the output is
+  always from the secret for verified use (13.9, step 3).
+- **Not discoverable.** The credential is made non-resident: the key
+  stores nothing, and the approver keeps a small file with the relying
+  party, the credential's id and the key's name. The file is not secret.
+- **Checked against another implementation.** The key agreement,
+  encryption, MACs and the getAssertion request are compared with values
+  worked out with Yubico's python-fido2; the whole exchange runs against
+  a pretend authenticator written from CTAP 2.1. It has not met a real
+  key yet.
+- **Linux only so far.** macOS (IOKit) and Windows (`hid.dll`) need HID
+  calls of their own; `SecurityKey::over` takes any transport meanwhile.
 
 What this step leaves open, each written into the specification's "what
 it does not give":
@@ -2720,6 +2749,7 @@ PQ Threshold mode.
 | 84 | Keys in an SEV-SNP VM | Derived at each use from the secure processor's key for the VM (VCEK, measurement, policy, VMPL) and a stored nonce, with a check value; records in the store, so they outlast the process. Exact-measurement binding; firmware version not mixed in. `detect()` falls back to memory-only keys where none can be derived. One ioctl through `libc`, not the `sev` crate (5.5, 6.5) |
 | 85 | Approvals' terms | Approvers sign an expiry (Unix seconds), a number of uses and a random id with each use (statement and note version 2; version 1 no longer read). Each member reads the expiry on its own clock and counts uses in its own store, stored before the share leaves; exact for one use when *t* > *n* / 2, at most ⌊*n* × uses / *t*⌋ otherwise. A member may require an expiry within a limit and a limit on uses. Replaces "no expiry or count" in 83 (7.14) |
 | 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
+| 87 | Security keys over USB | Our own CTAP2 client (`enclaveme-fido`): CTAPHID over Linux hidraw, canonical CBOR, PIN/UV auth protocols one and two, makeCredential and getAssertion with `hmac-secret`, always with a PIN token and the UV flag required. Non-resident credentials, kept in a non-secret file by the `enclaveme-passkey` program. No MPL or C dependencies (7.14) |
 
 ## 15. Open questions
 

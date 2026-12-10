@@ -328,6 +328,38 @@ impl Approval {
     pub fn approver(&self) -> &[u8; APPROVER_ID_LEN] {
         &self.approver
     }
+
+    /// The approval as a note holds it (13.3): the approver's id, the
+    /// algorithm's code and the signature. For carrying one approval from
+    /// an approver to whoever makes the note.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let (code, ..) = algorithm(self.algorithm).expect("checked when made");
+        let mut bytes = Vec::with_capacity(APPROVER_ID_LEN + 1 + self.signature.len());
+        bytes.extend_from_slice(&self.approver);
+        bytes.push(code);
+        bytes.extend_from_slice(&self.signature);
+        bytes
+    }
+
+    /// Reads what [`to_bytes`](Self::to_bytes) wrote. The signature is
+    /// checked only when a member reads the note.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let bad = Error::InvalidInput("not an approval");
+        let (approver, rest) = bytes.split_first_chunk::<APPROVER_ID_LEN>().ok_or(bad)?;
+        let (code, signature) = rest
+            .split_first()
+            .ok_or(Error::InvalidInput("not an approval"))?;
+        let (algorithm, signature_len) =
+            by_code(*code).ok_or(Error::InvalidInput("not an approval"))?;
+        if signature.len() != signature_len {
+            return Err(Error::InvalidInput("not an approval"));
+        }
+        Ok(Self {
+            approver: *approver,
+            algorithm,
+            signature: signature.to_vec(),
+        })
+    }
 }
 
 /// The longest name a passkey approver's key may have (13.9).
@@ -937,6 +969,26 @@ mod tests {
         assert!(PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0; 31]).is_err());
         assert!(PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &[0; 33]).is_err());
         assert!(PasskeyApprover::from_prf(SigAlgorithm::LegacyP256HardwareOnly, &output).is_err());
+    }
+
+    #[test]
+    fn an_approval_travels_as_its_bytes_in_the_note() {
+        let people = people();
+        let signing = Purpose::of(Use::Sign(b"release 1.2.3")).unwrap();
+        for person in &people {
+            let approval = person.approve(&GROUP, CONTEXT, &signing);
+            let bytes = approval.to_bytes();
+            assert_eq!(Approval::from_bytes(&bytes).unwrap(), approval);
+            // The same bytes as in a note, after its version, terms and count.
+            let note = note(&open(), &[approval]).unwrap();
+            assert_eq!(&note[2 + TERMS_LEN..], &bytes[..]);
+            assert!(Approval::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+            assert!(Approval::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_err());
+        }
+        let mut unknown = people[0].approve(&GROUP, CONTEXT, &signing).to_bytes();
+        unknown[APPROVER_ID_LEN] = 9;
+        assert!(Approval::from_bytes(&unknown).is_err());
+        assert!(Approval::from_bytes(&[]).is_err());
     }
 
     #[test]

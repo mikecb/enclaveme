@@ -239,6 +239,10 @@ let approval = me.approve(&group, &context, Operation::Sign, &digest, &terms)?;
 drop(me);                                    // the key is wiped
 ```
 
+With a security key over USB and no browser, `enclaveme-passkey` (crate
+`enclaveme-fido`) does all of this in one command, and writes the approval
+as `Approval::to_bytes` for whoever collects them (`Approval::from_bytes`).
+
 Each member reads the expiry on its own clock and counts uses in its own
 store, before its share leaves. With *t* over half of *n*, an approval for
 one use is used once; otherwise up to ⌊*n* × uses / *t*⌋ times.

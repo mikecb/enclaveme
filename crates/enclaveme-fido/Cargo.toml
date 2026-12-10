@@ -1,0 +1,39 @@
+[package]
+name = "enclaveme-fido"
+description = "FIDO2 security keys over USB for EnclaveMe: hmac-secret for passkey approvers (experimental)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+exclude = ["reference"]
+
+[features]
+default = []
+# The `enclaveme-passkey` program, for approvers. Brings in the MPC crates,
+# whose TLS library needs a C compiler to build.
+cli = ["dep:enclaveme", "dep:rpassword"]
+
+[[bin]]
+name = "enclaveme-passkey"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+aes = "0.9.4"
+cbc = "0.2.1"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh"] }
+sha2 = { version = "0.11.3", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+enclaveme = { path = "../enclaveme", version = "=0.1.0-dev", features = ["mpc"], optional = true }
+rpassword = { version = "7", optional = true }
+
+[dev-dependencies]
+enclaveme-core = { workspace = true }
+enclaveme-mpc = { workspace = true }
