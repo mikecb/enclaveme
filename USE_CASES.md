@@ -5,7 +5,7 @@
 These are the applications EnclaveMe is meant to make possible. They are
 written from the application's point of view and are kept here as given; how
 the design covers them, and where it does not yet, is in
-[DESIGN.md](DESIGN.md#21-target-use-cases).
+[DESIGN.md](DESIGN.md), sections 2.1 and 7.10.
 
 Combining hardware-enforced isolation (Trusted Execution Environments / Enclaves) with Multi-Party Computation (MPC) separates execution integrity from key custody. The enclave enforces deterministic policies and provides verifiable remote attestation of the running code, while MPC ensures that no single host, cloud provider, or silicon vendor—even a compromised enclave—ever holds a complete cryptographic key.
 

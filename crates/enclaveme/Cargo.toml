@@ -15,15 +15,9 @@ default = []
 # Keys held by ordinary software, with no hardware protection. Never selected
 # by `detect()`; the caller has to ask for it by name.
 software = []
-# Keys held as shares by a group of machines, set up from a `group.toml`
-# (`enclaveme::mpc`). Its TLS library needs a C compiler to build.
-mpc = ["dep:enclaveme-mpc", "dep:enclaveme-verify", "dep:toml"]
 
 [dependencies]
 enclaveme-core = { workspace = true, features = ["soft"] }
-enclaveme-mpc = { workspace = true, optional = true }
-enclaveme-verify = { workspace = true, optional = true }
-toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"], optional = true }
 sha2 = { version = "0.11.3", default-features = false }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
@@ -33,7 +27,6 @@ enclaveme-cvm = { workspace = true }
 enclaveme-tpm = { workspace = true }
 
 [dev-dependencies]
-enclaveme-mpc = { workspace = true }
 enclaveme-verify = { workspace = true }
 tempfile = "3"
 

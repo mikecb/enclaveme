@@ -30,19 +30,11 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Asking for a security level and getting an attestation back | working |
 | Verifying an attestation (`enclaveme-verify`) | SEV-SNP, TDX and Nitro working, each checked against genuine evidence; reports which machine, who launched it, firmware version and later measurements where the hardware says; a policy can name the machine; no firmware-version policy or revocation checks yet |
 | Encrypting to an attested enclave's key | working |
-| Splitting a secret among parties, with shares each party can check (`enclaveme-mpc`) | working; [specified](crates/enclaveme-mpc/SPEC.md) and compared with the paper it follows |
-| A party releasing its share only to an attested enclave | working; tested without hardware evidence only |
-| Post-quantum channel between machines (TLS 1.3); delivering shares to parties and collecting their signed acceptances | working; [specified](crates/enclaveme-mpc/SPEC.md); the TLS library needs a C compiler to build |
-| Virtual enclave: signing, KEM and sealing keys held as shares by a group of machines and used through the ordinary key types | working; [specified](crates/enclaveme-mpc/SPEC.md); the key is reassembled in one process while in use; each member is told what every use is for and can refuse it; shares can be refreshed, the group changed, and the keys backed up to a second group and brought back from it; the combiner's records are made again from what the members hold after its disk is lost or put back |
-| Setting a group up from one file, `group.toml` (`enclaveme::mpc`, cargo feature `mpc`) | working; tested without hardware evidence only |
-| People approving each use of a group's key: ML-DSA signatures the members check, with an expiry and a limit on uses; an approver's key can come from a passkey such as a YubiKey, and `enclaveme-passkey` (`enclaveme-fido`) does an approver's part with a security key over USB | working; [specified](crates/enclaveme-mpc/SPEC.md); the USB client is Linux only and tested against a pretend security key only |
 | Signing as a person: a post-quantum signature with the security key's own evidence that it asked for the PIN and a touch, checked against the maker's attestation roots (`enclaveme-fido`, `enclaveme-passkey sign` / `verify`) | working; [specified](crates/enclaveme-fido/SPEC.md); the evidence of a person is ECDSA P-256; Linux only; tested against a pretend security key and python-fido2, not a real key |
-| State that cannot be put back: a value whose latest version the group's members remember, so an older copy of its file is refused (`enclaveme::mpc::State`), and a budget of attempts or spending kept that way (`enclaveme::mpc::Budget`) | working; [specified](crates/enclaveme-mpc/SPEC.md); notices and does not repair; fails if more than half of the members' own files are put back too |
-| A combiner in an enclave proving its identity key to the group with hardware evidence | written; tested without hardware evidence only |
-| Members in enclaves proving their identity keys to the combiner with hardware evidence, before any share is sent or asked for | written; tested without hardware evidence only; `detect()` keeps a member's keys across restarts in an SEV-SNP VM, not in a TDX one |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys: keys in an SEV-SNP VM kept across restarts, bound to the chip and the VM's measurement | written, not yet run on real hardware |
 | Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
+| Quorum keys: signatures that need several independent keys, and encryption that several independent parties must open ([DESIGN.md](DESIGN.md), section 7) | designed, not started. It replaces the "virtual enclave" (`enclaveme-mpc`), which was removed |
 | Everything after v0.1 | not started |
 
 On Linux, `detect()` finds a confidential VM (SEV-SNP or TDX) or a TPM 2.0. It
