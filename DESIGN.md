@@ -2153,6 +2153,32 @@ this wherever a record, even an old one, survives. The combiner's disk
 remains untrusted for integrity: deleting it or rolling it back now costs
 a rebuild and loses nothing, and a rolled-back `State` is still refused.
 
+Decision: **a passkey gives an approver's key through its PRF, not its
+signatures** (specification, 13.9; `approval::PasskeyApprover`). A
+YubiKey, or any authenticator with WebAuthn's `prf` extension (CTAP2's
+`hmac-secret`), returns 32 bytes for an input only after a touch and a
+PIN or biometric. The approver's ML-DSA seed is derived from them, the
+key made, the statement signed and the key wiped.
+
+- **Nothing changes at the members.** The approval is ML-DSA, so the
+  format, the check and the post-quantum argument are those above. A
+  member cannot tell, and need not.
+- **Nothing is stored.** The passkey is the key: the same passkey, asked
+  the same way, gives the same key, in a browser or from a program
+  talking to the security key. The specification fixes the input and the
+  `hmac-secret` salt so that both agree.
+- **What it costs.** The key is in the approver's process for each
+  signature (`HardwareSealed`, 6.3, not `HardwareNative`), and a synced
+  passkey is as safe as its sync. Native ML-DSA passkeys would remove
+  both; their COSE algorithm ids are an IETF draft and YubiKey's ML-DSA
+  is a beta (December 2026), so they wait.
+- **Not here yet.** Talking to a security key without a browser (CTAP2
+  over USB) is the caller's for now. A crate for it would also let a
+  member keep its keys on one (a `SeedSource` over `hmac-secret`, as the
+  TPM's is over its HMAC key, 8.1). A WebAuthn assertion as an extra
+  factor beside the ML-DSA signature, which would show user verification
+  and the authenticator's model, needs a new note version.
+
 What this step leaves open, each written into the specification's "what
 it does not give":
 
@@ -2192,8 +2218,9 @@ to misread.
   signature, so the combiner cannot stretch them.
 - **Why ML-DSA, and only it.** Approvers' keys are EnclaveMe signing keys,
   in whatever enclave the approver has; the library verifies ML-DSA-87
-  and ML-DSA-65 in software. P-256 passkeys would be convenient and are
-  not post-quantum; they are left out until something needs them.
+  and ML-DSA-65 in software. A passkey's own signatures (P-256 or
+  Ed25519) would be convenient and are not post-quantum, so a passkey is
+  used another way (decision 86, below).
 - **The note's length limits the count.** A note may fill what a
   request's payload has left after the rest of the purpose, 65,469 bytes,
   which holds fourteen ML-DSA-87 signatures or nineteen ML-DSA-65. Only
@@ -2692,6 +2719,7 @@ PQ Threshold mode.
 | 83 | Signed approvals | A ready-made check: *k* of a member's listed approvers (ML-DSA-87 or ML-DSA-65 keys) sign the group's id, the operation, the subject and the key's context, and the signatures travel in the note. Expiry and counts: see 85; dealing again may be exempted. At most fourteen ML-DSA-87 or nineteen ML-DSA-65 approvals fit in one note, the note being whatever a request's payload holds after the purpose (7.14) |
 | 84 | Keys in an SEV-SNP VM | Derived at each use from the secure processor's key for the VM (VCEK, measurement, policy, VMPL) and a stored nonce, with a check value; records in the store, so they outlast the process. Exact-measurement binding; firmware version not mixed in. `detect()` falls back to memory-only keys where none can be derived. One ioctl through `libc`, not the `sev` crate (5.5, 6.5) |
 | 85 | Approvals' terms | Approvers sign an expiry (Unix seconds), a number of uses and a random id with each use (statement and note version 2; version 1 no longer read). Each member reads the expiry on its own clock and counts uses in its own store, stored before the share leaves; exact for one use when *t* > *n* / 2, at most ⌊*n* × uses / *t*⌋ otherwise. A member may require an expiry within a limit and a limit on uses. Replaces "no expiry or count" in 83 (7.14) |
+| 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
 
 ## 15. Open questions
 

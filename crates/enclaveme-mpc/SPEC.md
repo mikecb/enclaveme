@@ -2597,3 +2597,48 @@ in common, and that party refuses the second time.
 
 This section adds no message and no status. The statement, the terms and
 the note are those of 13.2 and 13.3.
+
+### 13.9 Approver keys from a passkey
+
+An approver's key may be derived from a passkey's pseudo-random function
+(WebAuthn's `prf` extension; CTAP2's `hmac-secret`). This changes nothing
+that a party does: the result is an ML-DSA key like any other, and a
+party cannot tell. It fixes the derivation so that every implementation,
+in a browser or talking to a security key, gets the same key from the
+same passkey.
+
+1. The PRF input, WebAuthn's `eval.first`, for a name N of 0 to 64 bytes
+   (any fixed name; it tells apart several keys from one passkey):
+
+   | Field | Bytes |
+   |---|---|
+   | `"enclaveme/v1/approver-passkey"` | 29 |
+   | `00` | 1 |
+   | N | 0 to 64 |
+
+2. Talking to an authenticator with CTAP2 directly, the `hmac-secret`
+   salt is SHA-256(`"WebAuthn PRF"` ‖ `00` ‖ input), which is what a
+   browser sends for that input, so both get the same 32-byte output.
+3. The PRF is always evaluated with user verification. An authenticator
+   keeps one secret per credential for evaluations with it and one for
+   those without, so the two give different outputs.
+4. The seed is 32 bytes of HKDF-SHA-512 (RFC 5869) with the salt
+   `"enclaveme/v1/approver-passkey-key"`, the PRF's 32-byte output as
+   input key material, and as info one byte: the algorithm's code in the
+   note (13.3), `01` for ML-DSA-87 and `02` for ML-DSA-65.
+5. The key pair is the one EnclaveMe's software keys make from that
+   seed, as for any other signing key of that algorithm.
+
+What it does not give:
+
+- **The key is in memory while it signs.** The authenticator holds the
+  secret it comes from; the ML-DSA key is made in the approver's process
+  for each approval and wiped after. Someone controlling that process at
+  that moment has the key.
+- **A synced passkey is as safe as its sync.** Passkeys kept by a
+  password manager or a platform's keychain may give the same PRF output
+  on every device signed in to the account. Nothing in an approval says
+  which kind made it; an approver who needs it to be one security key
+  uses one.
+- **Losing the passkey loses the key.** A replacement is a new approver,
+  put on the parties' lists in place of the old.

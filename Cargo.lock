@@ -390,6 +390,7 @@ version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
  "enclaveme-verify",
+ "hkdf",
  "p384",
  "rustls",
  "sha2",

@@ -182,6 +182,29 @@
 //! # }
 //! ```
 //!
+//! An approver's key can come from a passkey, such as a YubiKey
+//! ([`PasskeyApprover`]): the passkey's PRF, asked with user verification
+//! for [`approval::passkey_prf_input`], gives 32 bytes, and the ML-DSA key
+//! is derived from them each time. Nothing is stored, and members check
+//! the approvals as any others.
+//!
+//! ```no_run
+//! # fn main() -> enclaveme::Result<()> {
+//! # let (prf_output, terms, digest): ([u8; 32], enclaveme::mpc::Terms, [u8; 64]) = todo!();
+//! use enclaveme::mpc::{self, Approval, Operation, PasskeyApprover};
+//! use enclaveme::{Algorithm, SigAlgorithm};
+//!
+//! // `prf_output`: from WebAuthn's `prf` extension, or CTAP2 `hmac-secret`.
+//! let me = PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &prf_output)?;
+//! let public_key = me.approver().public_key();   // once, for members' lists
+//! let algorithm = Algorithm::Sig(SigAlgorithm::MlDsa87);
+//! let statement =
+//!     mpc::statement("group.toml", "release", algorithm, Operation::Sign, &digest, &terms)?;
+//! let approval = Approval::new(me.approver(), &me.sign(&statement)?)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! What the member is told is what the combiner says it will do. That is
 //! the truth if the combiner's code tells it, which is why the file names
 //! that code. Once the combiner has `threshold` shares it has the key.
@@ -332,7 +355,7 @@ use toml::{Table, Value};
 use zeroize::Zeroizing;
 
 pub use enclaveme_core::seeded::Rebuilt;
-pub use enclaveme_mpc::approval::{self, Approval, Approver, Approvers, Terms};
+pub use enclaveme_mpc::approval::{self, Approval, Approver, Approvers, PasskeyApprover, Terms};
 pub use enclaveme_mpc::channel::Caller;
 pub use enclaveme_mpc::purpose::{Operation, Purpose};
 pub use enclaveme_mpc::release::Asking;
