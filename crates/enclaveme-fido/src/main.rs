@@ -1,12 +1,10 @@
-//! `enclaveme-passkey`: signing as a person, and approving, with a
-//! security key over USB.
+//! `enclaveme-passkey`: signing as a person with a security key over USB.
 //!
 //! ```text
 //! enclaveme-passkey register --rp ID --out FILE
 //! enclaveme-passkey sign --signer FILE --context TEXT --message FILE --out FILE
 //! enclaveme-passkey verify --signer FILE --context TEXT --message FILE
 //!     --signature FILE (--roots PEM | --unattested)
-//! enclaveme-passkey approve --signer FILE --group group.toml --key NAME ...
 //! enclaveme-passkey agent-key --out FILE
 //! enclaveme-passkey mandate --signer FILE --agent FILE.pub --name TEXT --until SECONDS --out FILE
 //! enclaveme-passkey agent-sign --agent FILE --mandate FILE --context TEXT --message FILE
@@ -23,8 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use enclaveme::mpc::{self, Approval, Operation, PasskeyApprover, Terms, approval};
-use enclaveme_core::{Algorithm, Attestation, KemAlgorithm, Level, SigAlgorithm};
+use enclaveme_core::{Attestation, Level, SigAlgorithm, passkey};
 use enclaveme_fido::agent::{
     self, Agent, AgentKey, AgentSignature, Claim, Mandate, Terms as AgentTerms,
 };
@@ -33,7 +30,7 @@ use enclaveme_fido::{Error, SecurityKey, Waiting};
 use sha2::{Digest, Sha512};
 
 const USAGE: &str = "\
-enclaveme-passkey: sign as a person, and approve, with a security key
+enclaveme-passkey: sign as a person with a security key
 
 Commands:
   devices
@@ -44,8 +41,7 @@ Commands:
       name you choose). Writes FILE, which holds the credential, its
       attestation and your ML-DSA public key, for you and for whoever checks
       your signatures; it is not secret. Also writes FILE.pub, the bare
-      ML-DSA public key, for groups' lists of approvers. Asks for the PIN
-      and three touches.
+      ML-DSA public key. Asks for the PIN and three touches.
 
   public-key --signer FILE --out FILE
       Writes the bare ML-DSA public key again.
@@ -62,17 +58,6 @@ Commands:
       that the signer's security key chains to one of the roots in PEM (the
       maker's attestation roots). --unattested skips that, and then the
       user-verified flag is only the key's own word. Needs no security key.
-
-  approve --signer FILE --group group.toml --key NAME --id HEX --out FILE
-          (--message FILE | --subject HEX)
-          [--operation sign|decapsulate|seal|unseal|deal-again]
-          [--key-algorithm ml-dsa-87|...] [--until SECONDS] [--uses N]
-      Signs your approval of one use of a group's key NAME and writes it to
-      FILE for whoever collects the approvals. --message is hashed with
-      SHA-512; --subject is the digest, or the receiving group's id for
-      deal-again. --id (16 bytes), --until (Unix seconds) and --uses are the
-      terms, which every approver of this use must give alike. One PIN and
-      one touch.
 
 Signing as an agent: an AI agent signs with its own key, under a person's
 mandate, and says which model and prompt it ran with.
@@ -134,7 +119,6 @@ fn run(arguments: &[String]) -> Outcome<()> {
         "public-key" => public_key(&options),
         "sign" => sign(&options),
         "verify" => verify(&options),
-        "approve" => approve(&options),
         "agent-key" => agent_key(&options),
         "mandate" => mandate(&options),
         "agent-sign" => agent_sign(&options),
@@ -206,14 +190,6 @@ fn unhex_exact<const N: usize>(text: &str, what: &str) -> Outcome<[u8; N]> {
 }
 
 const SIGNATURES: [SigAlgorithm; 2] = [SigAlgorithm::MlDsa87, SigAlgorithm::MlDsa65];
-const KEMS: [KemAlgorithm; 5] = [
-    KemAlgorithm::MlKem1024,
-    KemAlgorithm::MlKem768,
-    KemAlgorithm::HybridP384MlKem1024,
-    KemAlgorithm::HybridP256MlKem768,
-    KemAlgorithm::HybridX25519MlKem768,
-];
-
 /// An algorithm's name as typed: lower case, no spaces.
 fn typed(name: &str) -> String {
     name.to_lowercase().replace(' ', "")
@@ -227,34 +203,7 @@ fn sig_algorithm(name: &str) -> Outcome<SigAlgorithm> {
     SIGNATURES
         .into_iter()
         .find(|algorithm| sig_name(*algorithm) == typed(name))
-        .ok_or_else(|| format!("approver keys are ml-dsa-87 or ml-dsa-65, not {name}"))
-}
-
-fn key_algorithm(name: &str) -> Outcome<Algorithm> {
-    let all = SIGNATURES
-        .into_iter()
-        .map(Algorithm::Sig)
-        .chain(KEMS.into_iter().map(Algorithm::Kem));
-    let mut names = Vec::new();
-    for algorithm in all {
-        let typed_name = typed(algorithm.name());
-        if typed_name == typed(name) {
-            return Ok(algorithm);
-        }
-        names.push(typed_name);
-    }
-    Err(format!("no algorithm {name}; one of {}", names.join(", ")))
-}
-
-fn operation(name: &str) -> Outcome<Operation> {
-    Ok(match name {
-        "sign" => Operation::Sign,
-        "decapsulate" => Operation::Decapsulate,
-        "seal" => Operation::Seal,
-        "unseal" => Operation::Unseal,
-        "deal-again" => Operation::DealAgain,
-        _ => return Err(format!("no operation {name}")),
-    })
+        .ok_or_else(|| format!("signing keys are ml-dsa-87 or ml-dsa-65, not {name}"))
 }
 
 fn security_key(options: &Options) -> Outcome<SecurityKey> {
@@ -275,21 +224,6 @@ fn ask_pin() -> Outcome<zeroize::Zeroizing<String>> {
     rpassword::prompt_password("Security key PIN: ")
         .map(zeroize::Zeroizing::new)
         .map_err(|error| format!("could not read the PIN: {error}"))
-}
-
-/// The approver key on the security key.
-fn derive(key: &mut SecurityKey, signer: &Signer, pin: &str) -> Outcome<PasskeyApprover> {
-    let salt =
-        approval::passkey_hmac_secret_salt(signer.name().as_bytes()).map_err(|e| e.to_string())?;
-    let output = key
-        .hmac_secret(signer.rp_id(), signer.credential_id(), &salt, pin)
-        .map_err(|error| error.to_string())?;
-    let approver = PasskeyApprover::from_prf(signer.algorithm(), &output[..])
-        .map_err(|error| error.to_string())?;
-    if approver.approver().public_key() != signer.public_key() {
-        return Err("this security key gives another key than the signer file's".to_owned());
-    }
-    Ok(approver)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Outcome<()> {
@@ -316,7 +250,7 @@ fn register(options: &Options) -> Outcome<()> {
     let out = PathBuf::from(options.need("out")?);
     let algorithm = sig_algorithm(options.get("algorithm").unwrap_or("ml-dsa-87"))?;
     let name = options.get("name").unwrap_or("approvals");
-    approval::passkey_prf_input(name.as_bytes()).map_err(|error| error.to_string())?;
+    passkey::prf_input(name.as_bytes()).map_err(|error| error.to_string())?;
     let public = with_extension(&out, "pub");
     for path in [&out, &public] {
         if path.exists() {
@@ -334,7 +268,7 @@ fn register(options: &Options) -> Outcome<()> {
     write(&out, &signer.to_bytes())?;
     write(&public, signer.public_key())?;
     println!("Signer:       {}", out.display());
-    println!("Approver key: {}", public.display());
+    println!("Public key:   {}", public.display());
     println!("Signer id:    {}", hex(&signer.id()));
     Ok(())
 }
@@ -350,7 +284,7 @@ fn public_key(options: &Options) -> Outcome<()> {
     let signer = load(options)?;
     let out = Path::new(options.need("out")?);
     write(out, signer.public_key())?;
-    println!("Approver key: {}", out.display());
+    println!("Public key: {}", out.display());
     Ok(())
 }
 
@@ -649,106 +583,6 @@ fn agent_verify(options: &Options) -> Outcome<()> {
     Ok(())
 }
 
-/// What `approve` is asked to sign, worked out before the key is touched.
-struct Asked {
-    operation: Operation,
-    subject: [u8; 64],
-    terms: Terms,
-}
-
-fn asked(options: &Options) -> Outcome<Asked> {
-    let operation = operation(options.get("operation").unwrap_or("sign"))?;
-    let subject = match (operation, options.get("message"), options.get("subject")) {
-        (Operation::Seal, None, None) => [0; 64],
-        (Operation::Seal, ..) => {
-            return Err("seal has no subject; give neither --message nor --subject".to_owned());
-        }
-        (Operation::DealAgain, Some(_), _) => {
-            return Err("deal-again takes --subject, the receiving group's id".to_owned());
-        }
-        (_, Some(path), None) => Sha512::digest(read(Path::new(path))?).into(),
-        (_, None, Some(subject)) => unhex_exact::<64>(subject, "--subject")?,
-        (_, Some(_), Some(_)) => return Err("give --message or --subject, not both".to_owned()),
-        (_, None, None) => return Err("--message or --subject is needed".to_owned()),
-    };
-    let id = unhex_exact::<16>(options.need("id")?, "--id")?;
-    let mut terms = Terms::with_id(id);
-    if let Some(until) = options.get("until") {
-        let seconds: u64 = until
-            .parse()
-            .map_err(|_| format!("--until is Unix seconds, not {until}"))?;
-        terms = terms
-            .until(UNIX_EPOCH + Duration::from_secs(seconds))
-            .map_err(|error| error.to_string())?;
-    }
-    if let Some(uses) = options.get("uses") {
-        let uses: u32 = uses
-            .parse()
-            .map_err(|_| format!("--uses is a count, not {uses}"))?;
-        terms = terms.uses(uses).map_err(|error| error.to_string())?;
-    }
-    Ok(Asked {
-        operation,
-        subject,
-        terms,
-    })
-}
-
-fn approve(options: &Options) -> Outcome<()> {
-    let signer = load(options)?;
-    let group = options.need("group")?;
-    let name = options.need("key")?;
-    let algorithm = key_algorithm(options.get("key-algorithm").unwrap_or("ml-dsa-87"))?;
-    let out = PathBuf::from(options.need("out")?);
-    let asked = asked(options)?;
-    let statement = mpc::statement(
-        group,
-        name,
-        algorithm,
-        asked.operation,
-        &asked.subject,
-        &asked.terms,
-    )
-    .map_err(|error| error.to_string())?;
-
-    eprintln!(
-        "Approving {:?} with the key {name} ({}) of {group}",
-        asked.operation,
-        algorithm.name()
-    );
-    eprintln!("  subject: {}", hex(&asked.subject));
-    match asked.terms.expires() {
-        Some(time) => {
-            let left = time.duration_since(SystemTime::now()).unwrap_or_default();
-            eprintln!(
-                "  until:   Unix time {} (in {} minutes)",
-                time.duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                left.as_secs() / 60
-            );
-        }
-        None => eprintln!("  until:   no expiry"),
-    }
-    match asked.terms.limit() {
-        Some(uses) => eprintln!("  uses:    {uses}"),
-        None => eprintln!("  uses:    no limit"),
-    }
-
-    let mut key = security_key(options)?;
-    let pin = ask_pin()?;
-    let approver = derive(&mut key, &signer, &pin)?;
-    let signature = approver
-        .sign(&statement)
-        .map_err(|error| error.to_string())?;
-    let approval =
-        Approval::new(approver.approver(), &signature).map_err(|error| error.to_string())?;
-    drop(approver);
-    write(&out, &approval.to_bytes())?;
-    println!("Approval: {}", out.display());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,11 +595,6 @@ mod tests {
     fn algorithms_are_named_as_the_library_names_them() {
         assert_eq!(sig_algorithm("ML-DSA-87").unwrap(), SigAlgorithm::MlDsa87);
         assert!(sig_algorithm("ml-kem-768").is_err());
-        assert_eq!(
-            key_algorithm("p-384+ml-kem-1024").unwrap(),
-            Algorithm::Kem(KemAlgorithm::HybridP384MlKem1024)
-        );
-        assert!(key_algorithm("rsa").unwrap_err().contains("ml-dsa-65"));
     }
 
     #[test]
@@ -851,42 +680,5 @@ mod tests {
         assert!(Options::parse(&["rp".to_owned(), "x".to_owned()]).is_err());
         assert!(Options::parse(&["--a", "1", "--a", "2"].map(String::from)).is_err());
         assert_eq!(options(&["--rp", "x"]).get("rp"), Some("x"));
-    }
-
-    #[test]
-    fn what_is_asked_is_checked_before_the_key_is_touched() {
-        let id = "00112233445566778899aabbccddeeff";
-        let subject = "ab".repeat(64);
-        let asked = asked(&options(&[
-            "--id",
-            id,
-            "--subject",
-            &subject,
-            "--until",
-            "1800000000",
-            "--uses",
-            "1",
-        ]))
-        .unwrap();
-        assert_eq!(asked.operation, Operation::Sign);
-        assert_eq!(asked.subject, [0xab; 64]);
-        assert_eq!(asked.terms.limit(), Some(1));
-        assert_eq!(asked.terms.id(), &unhex_exact::<16>(id, "").unwrap());
-
-        let seal = super::asked(&options(&["--id", id, "--operation", "seal"])).unwrap();
-        assert_eq!(seal.subject, [0; 64]);
-        for bad in [
-            vec!["--subject", &subject],                 // no id
-            vec!["--id", "0011", "--subject", &subject], // short id
-            vec!["--id", id],                            // no subject
-            vec!["--id", id, "--subject", "abcd"],       // short subject
-            vec!["--id", id, "--operation", "seal", "--subject", &subject],
-            vec!["--id", id, "--operation", "deal-again", "--message", "m"],
-            vec!["--id", id, "--subject", &subject, "--uses", "0"],
-            vec!["--id", id, "--subject", &subject, "--until", "soon"],
-            vec!["--id", id, "--subject", &subject, "--operation", "burn"],
-        ] {
-            assert!(super::asked(&options(&bad)).is_err(), "{bad:?}");
-        }
     }
 }

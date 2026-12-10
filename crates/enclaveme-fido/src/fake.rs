@@ -583,41 +583,4 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(*told.lock().unwrap(), vec![Waiting::Touch; 3]);
     }
-
-    #[test]
-    fn the_key_gives_the_approver_key_each_time() {
-        use enclaveme_core::{SigAlgorithm, soft};
-        use enclaveme_mpc::approval::{self, PasskeyApprover, Terms};
-        use enclaveme_mpc::purpose::Operation;
-
-        let (mut security_key, _) = key(Fake::new());
-        let credential = security_key.make_credential(RP, PIN).unwrap();
-        let salt = approval::passkey_hmac_secret_salt(b"approvals").unwrap();
-        let mut approver = || {
-            let output = security_key
-                .hmac_secret(RP, &credential, &salt, PIN)
-                .unwrap();
-            PasskeyApprover::from_prf(SigAlgorithm::MlDsa87, &output[..]).unwrap()
-        };
-        // Registered once; the members list this.
-        let listed = approver().approver().clone();
-        // Later, approving one use: the members check it against that key.
-        let statement = approval::statement(
-            &[4; 64],
-            b"key/release",
-            Operation::Sign,
-            &[5; 64],
-            &Terms::with_id([6; 16]),
-        );
-        let later = approver();
-        assert_eq!(later.approver(), &listed);
-        let signature = later.sign(&statement).unwrap();
-        soft::verify(
-            SigAlgorithm::MlDsa87,
-            listed.public_key(),
-            &statement,
-            &signature,
-        )
-        .unwrap();
-    }
 }

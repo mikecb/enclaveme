@@ -3,9 +3,9 @@
 //!
 //! A FIDO2 security key such as a YubiKey can keep, for each credential, a
 //! secret that never leaves it, and give HMAC-SHA-256 of a salt under it
-//! to whoever knows the PIN and touches it. That is what an approver's
-//! key is derived from (`enclaveme_mpc::approval::PasskeyApprover`; the
-//! MPC specification, 13.9). This crate talks to the key:
+//! to whoever knows the PIN and touches it. That is what a person's
+//! signing key is derived from (`SPEC.md`, 2.1). This crate talks to the
+//! key:
 //!
 //! ```no_run
 //! # fn main() -> Result<(), enclaveme_fido::Error> {
@@ -25,9 +25,8 @@
 //! On top of this, [`person`] signs as a person: an ML-DSA signature with
 //! the security key's own evidence that it verified the user. [`agent`]
 //! signs as an AI agent, under a person's mandate, saying which model and
-//! prompt it ran with. The
-//! `enclaveme-passkey` program (feature `cli`) registers, signs, checks and
-//! approves with it.
+//! prompt it ran with. The `enclaveme-passkey` program (feature `cli`)
+//! registers, signs and checks with both.
 //!
 //! # What it does and does not do
 //!

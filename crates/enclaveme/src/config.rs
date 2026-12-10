@@ -98,11 +98,7 @@ impl Config {
                     crate::TeeMemorySeeds,
                     Arc::new(crate::MemoryStore::new()),
                 );
-                // The VM's keys are not stored, but what an application
-                // keeps beside them still has somewhere to go.
-                return Ok(
-                    Enclave::from_parts(Arc::new(keys), Some(vm)).with_store(self.key_store().ok())
-                );
+                return Ok(Enclave::from_parts(Arc::new(keys), Some(vm)));
             }
             let mut seeds = enclaveme_tpm::TpmSeeds::open()?;
             if let Some(secret) = &self.app_secret {
@@ -110,7 +106,7 @@ impl Config {
             }
             let store = self.key_store()?;
             let keys = enclaveme_tpm::TpmEnclave::new(seeds, store.clone());
-            Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
+            Ok(Enclave::from_parts(Arc::new(keys), None))
         }
         #[cfg(not(target_os = "linux"))]
         Err(Error::NoEnclave)
@@ -133,7 +129,7 @@ impl Config {
         let store = self.key_store()?;
         let keys =
             crate::TeeDerivedEnclave::new(crate::TeeDerivedSeeds::new(tee.clone()), store.clone());
-        Ok(Enclave::from_parts(Arc::new(keys), Some(tee)).with_store(Some(store)))
+        Ok(Enclave::from_parts(Arc::new(keys), Some(tee)))
     }
 
     /// An enclave in name only: keys held by ordinary software, stored
@@ -144,7 +140,7 @@ impl Config {
         self.no_app_secret()?;
         let store = self.key_store()?;
         let keys = crate::SoftwareEnclave::new(crate::SoftwareSeeds, store.clone());
-        Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
+        Ok(Enclave::from_parts(Arc::new(keys), None))
     }
 
     /// For backends that cannot mix in an application secret.

@@ -1,5 +1,5 @@
 //! Signing keys from a passkey's PRF: WebAuthn's `prf` extension, CTAP2's
-//! `hmac-secret` (the MPC specification, 13.9).
+//! `hmac-secret` (the `enclaveme-fido` specification, 2.1).
 //!
 //! A passkey, such as a security key, gives 32 bytes for an input only to
 //! someone who has it and passes its check. An ML-DSA key is derived from
@@ -80,4 +80,40 @@ pub fn seed(algorithm: SigAlgorithm, prf_output: &[u8]) -> Result<Seed> {
         .expand(&[code], seed.as_mut_slice())
         .expect("32 bytes is a valid length");
     Ok(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> alloc::string::String {
+        bytes.iter().map(|b| alloc::format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn the_input_and_the_salt_are_as_specified() {
+        // Worked out apart from this code (the `enclaveme-fido`
+        // specification, 2.1).
+        assert_eq!(
+            hex(&prf_input(b"approvals").unwrap()),
+            "656e636c6176656d652f76312f617070726f7665722d706173736b657900617070726f76616c73"
+        );
+        assert_eq!(
+            hex(&hmac_secret_salt(b"approvals").unwrap()),
+            "95ac089abb8b710e77362c12763e4069c24c13e4ef834c763d982ae0a39b0be1"
+        );
+        assert!(prf_input(&[b'a'; MAX_NAME_LEN]).is_ok());
+        assert!(prf_input(&[b'a'; MAX_NAME_LEN + 1]).is_err());
+        assert!(hmac_secret_salt(&[b'a'; MAX_NAME_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn one_output_gives_one_seed_for_each_algorithm() {
+        let output = [0x42; PRF_OUTPUT_LEN];
+        let seed87 = seed(SigAlgorithm::MlDsa87, &output).unwrap();
+        assert_eq!(seed87, seed(SigAlgorithm::MlDsa87, &output).unwrap());
+        assert_ne!(seed87, seed(SigAlgorithm::MlDsa65, &output).unwrap());
+        assert!(seed(SigAlgorithm::MlDsa87, &output[..31]).is_err());
+        assert!(seed(SigAlgorithm::LegacyP256HardwareOnly, &output).is_err());
+    }
 }

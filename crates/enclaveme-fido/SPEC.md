@@ -18,7 +18,7 @@ it signs *authenticator data*, whose flags say whether the user was present
 data hash* the caller chooses.
 
 - The **ML-DSA key** is derived from the credential's `hmac-secret` output
-  with user verification, as the MPC specification's 13.9 fixes: the same
+  with user verification, as section 2.1 fixes: the same
   credential always gives the same key, and nothing is stored.
 - At **registration** the security key signs the ML-DSA public key, and its
   attestation (a certificate chain from its maker) says the credential is in
@@ -54,8 +54,8 @@ Making it, with one PIN and three touches:
 1. makeCredential for the relying party, with `hmac-secret`, ES256, a
    PIN/UV auth token, over a random client data hash (key 9).
 2. getAssertion with the PIN/UV auth token and `hmac-secret` for the salt of
-   the name (MPC specification 13.9, steps 1 and 2); the ML-DSA key is
-   derived from the output (step 4).
+   the name (2.1, steps 1 and 2); the ML-DSA key is derived from the
+   output (2.1, step 4).
 3. getAssertion with the PIN/UV auth token, over the **binding** client data
    hash: SHA-256(`"enclaveme/v1/person-key"` ‖ `00` ‖ algorithm ‖ ML-DSA
    public key).
@@ -63,6 +63,48 @@ Making it, with one PIN and three touches:
 The **signer id** is the first 32 bytes of SHA-512(`"enclaveme/v1/person"` ‖
 `00` ‖ algorithm ‖ length of the ML-DSA public key, 4 bytes big-endian ‖
 ML-DSA public key ‖ key 6).
+
+### 2.1 The key from the passkey
+
+The derivation is fixed so that every implementation, in a browser
+(WebAuthn's `prf` extension) or talking to a security key (CTAP2's
+`hmac-secret`), gets the same key from the same passkey. It is
+`enclaveme_core::passkey`.
+
+1. The PRF input, WebAuthn's `eval.first`, for a name N of 0 to 64 bytes
+   (any fixed name; it tells apart several keys from one passkey):
+
+   | Field | Bytes |
+   |---|---|
+   | `"enclaveme/v1/approver-passkey"` | 29 |
+   | `00` | 1 |
+   | N | 0 to 64 |
+
+2. Talking to an authenticator with CTAP2 directly, the `hmac-secret`
+   salt is SHA-256(`"WebAuthn PRF"` ‖ `00` ‖ input), which is what a
+   browser sends for that input, so both get the same 32-byte output.
+3. The PRF is always evaluated with user verification. An authenticator
+   keeps one secret per credential for evaluations with it and one for
+   those without, so the two give different outputs.
+4. The seed is 32 bytes of HKDF-SHA-512 (RFC 5869) with the salt
+   `"enclaveme/v1/approver-passkey-key"`, the PRF's 32-byte output as
+   input key material, and as info one byte: the algorithm's code (key 2
+   of the signer).
+5. The key pair is the one EnclaveMe's software keys make from that
+   seed, as for any other signing key of that algorithm.
+
+The labels say "approver" because the derivation was first written for
+approvals of a group's keys, a feature since removed. They are kept so
+that keys already derived stay the same.
+
+Test values: for the name `approvals`, the input is
+`656e636c6176656d652f76312f617070726f7665722d706173736b657900617070726f76616c73`
+and the `hmac-secret` salt is
+`95ac089abb8b710e77362c12763e4069c24c13e4ef834c763d982ae0a39b0be1`.
+
+A passkey kept by a password manager or a platform's keychain may give
+the same PRF output on every device signed in to the account. Losing the
+passkey loses the key.
 
 ## 3. The signature
 
@@ -147,9 +189,6 @@ the checker, which may require it to go up.
 - **No revocation, no counter kept, no browser.** A browser's assertion
   signs a hash of its JSON client data, not of the statement; reading those
   would need the JSON to be carried and checked, which version 1 does not.
-- **Approvals of an MPC group's keys** still carry ML-DSA signatures only
-  (MPC specification, section 13). Carrying this format in a note is a later
-  version of the note.
 
 ## 8. Signed by an agent: idea
 

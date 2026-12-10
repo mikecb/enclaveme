@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use enclaveme_core::{
     Algorithm, ComputeEnclave, Error, KemAlgorithm, KeyCapabilities, KeyEnclave, KeyInfo, KeyName,
-    KeyPolicy, KeyStore, Protection, Result, SigAlgorithm,
+    KeyPolicy, Protection, Result, SigAlgorithm,
 };
 use zeroize::Zeroizing;
 
@@ -21,47 +21,13 @@ const DEFAULT_KEM: &[KemAlgorithm] = &[KemAlgorithm::HybridP384MlKem1024, KemAlg
 pub struct Enclave {
     keys: Arc<dyn KeyEnclave>,
     compute: Option<Arc<dyn ComputeEnclave>>,
-    /// Where this application keeps records on this machine, if the
-    /// enclave was made with somewhere to keep them.
-    #[cfg_attr(not(feature = "mpc"), allow(dead_code))]
-    store: Option<Arc<dyn KeyStore>>,
 }
 
 impl Enclave {
     /// Wraps a key backend and, optionally, the TEE the process runs in.
     /// [`detect`](crate::detect) does this for you.
     pub fn from_parts(keys: Arc<dyn KeyEnclave>, compute: Option<Arc<dyn ComputeEnclave>>) -> Self {
-        Enclave {
-            keys,
-            compute,
-            store: None,
-        }
-    }
-
-    /// Says where this application's records are kept on this machine.
-    // Used by the backends that keep records, where there is one.
-    #[cfg_attr(not(any(feature = "software", target_os = "linux")), allow(dead_code))]
-    pub(crate) fn with_store(mut self, store: Option<Arc<dyn KeyStore>>) -> Self {
-        self.store = store;
-        self
-    }
-
-    /// What holds this enclave's keys.
-    #[cfg(feature = "mpc")]
-    pub(crate) fn keys(&self) -> &Arc<dyn KeyEnclave> {
-        &self.keys
-    }
-
-    /// The TEE this process runs in, if any, to share.
-    #[cfg(feature = "mpc")]
-    pub(crate) fn tee(&self) -> Option<&Arc<dyn ComputeEnclave>> {
-        self.compute.as_ref()
-    }
-
-    /// Where this application's records are kept on this machine.
-    #[cfg(feature = "mpc")]
-    pub(crate) fn store(&self) -> Option<&Arc<dyn KeyStore>> {
-        self.store.as_ref()
+        Enclave { keys, compute }
     }
 
     /// The signing key called `name`, created if it does not exist yet. New

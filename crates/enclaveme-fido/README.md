@@ -4,7 +4,7 @@
 
 FIDO2 security keys over USB for [EnclaveMe](https://github.com/mikecb/enclaveme):
 a YubiKey, or any FIDO2 key with `hmac-secret`, used from the command line
-with no browser, for three things.
+with no browser, for two things.
 
 - **Signing as a person** ([SPEC.md](SPEC.md)). A signature that is
   post-quantum (ML-DSA) and carries the security key's own signature saying
@@ -17,9 +17,6 @@ with no browser, for three things.
   with. The mandate limits the models, prompts, contexts and time, and can
   carry an enclave's attestation that the agent's key is held by measured
   code; a checker can tell an agent's signature from a person's.
-- **Approving uses of a group's keys** (section 13 of the
-  [MPC specification](../enclaveme-mpc/SPEC.md)). The approver's ML-DSA key
-  is the same derived key; the approvals are ordinary ML-DSA ones.
 
 The ML-DSA key is derived from the security key's `hmac-secret` (the secret
 behind WebAuthn's `prf` extension), asked with the PIN, so nothing is stored:
@@ -37,7 +34,7 @@ Once, to become a signer:
 enclaveme-passkey register --rp sign.example.org --out alice.signer
 # PIN, three touches. Writes alice.signer (not secret: give it to whoever
 # checks your signatures) and alice.signer.pub, the bare ML-DSA-87 public
-# key, for groups' lists of approvers.
+# key.
 ```
 
 Signing and checking:
@@ -76,19 +73,6 @@ enclave, `mandate --attestation FILE` carries the enclave's attestation of
 it, and `agent-verify --enclave-measurement HEX` requires the key to be held
 by that code, so the claims are the measured code's, not just the key
 holder's.
-
-Approving one use of a group's key:
-
-```sh
-enclaveme-passkey approve --signer alice.signer \
-    --group group.toml --key release --message release-1.2.3.tar.gz \
-    --id 7f3a9c0e5b2d4f6a8c1e3b5d7f9a2c4e --until 1797000000 --uses 1 \
-    --out alice.approval
-```
-
-The terms, `--id`, `--until` and `--uses`, come from whoever asks for the
-approvals and are the same for every approver of that use. The approval file
-is `Approval::to_bytes`, for `Approval::from_bytes` and `approval::note`.
 
 ## The library
 
