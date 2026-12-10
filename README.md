@@ -35,7 +35,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys: keys in an SEV-SNP VM kept across restarts, bound to the chip and the VM's measurement | written, not yet run on real hardware |
 | Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
-| Quorum keys: signatures that need several independent keys, and encryption that several independent parties must open ([DESIGN.md](DESIGN.md), section 7) | designed, not started. It replaces the "virtual enclave" (`enclaveme-mpc`), which was removed |
+| Quorum keys: signatures that need several independent keys, and encryption that several independent parties must open ([DESIGN.md](DESIGN.md), section 7) | designed only; left for the far future. It replaces the "virtual enclave" (`enclaveme-mpc`), which was removed |
 | Everything after v0.1 | not started |
 
 On Linux, `detect()` finds a confidential VM (SEV-SNP or TDX) or a TPM 2.0. It

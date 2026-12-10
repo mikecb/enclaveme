@@ -1,6 +1,6 @@
 # EnclaveMe Design
 
-Status: **draft 37** — derived from the "EnclaveMe Architecture & Post-Quantum
+Status: **draft 38** — derived from the "EnclaveMe Architecture & Post-Quantum
 Design Plan" doc, with the decisions made so far recorded in
 [Decisions](#14-decisions). Sections marked **OPEN** are undecided; see
 [Open questions](#15-open-questions).
@@ -130,7 +130,7 @@ stage-0 firmware, a minimal restricted kernel, and a containers stack.
 - Oak Session runs attestation first, then a Noise handshake, and each
   attesting party signs a token derived from the handshake transcript hash
   with a key that appears in its evidence. → Same binding pattern for the
-  attested channel (milestone 9), with a hybrid PQ key exchange in place
+  attested channel (milestone 8), with a hybrid PQ key exchange in place
   of plain Noise. The pages read did not mention post-quantum crypto.
 - Transparent release: signed in-toto endorsements logged in Rekor. → Not in
   scope now; `cargo enclaveme` should emit image measurements in a form that
@@ -165,7 +165,7 @@ is withdrawn (7.1): this project implements no threshold protocols.
 | `enclaveme-nvidia` | NVIDIA GPUs in confidential-computing mode, attached to an SNP/TDX VM | Attached device | v0.2 |
 | `enclaveme-win` | Windows CNG Platform Crypto Provider; VBS enclaves | Key, then host | v0.2 key side |
 | `enclaveme-android` | Android Keystore (TrustZone TEE or StrongBox) | Key | v0.3 |
-| `enclaveme-quorum` | No hardware of its own; combines parties that use any of the above (section 7) | Quorum | After the hardware tests |
+| `enclaveme-quorum` | No hardware of its own; combines parties that use any of the above (section 7) | Quorum | Far future |
 | `enclaveme-sgx` | Intel SGX via Gramine LibOS | Compute (guest + host) | SDK milestone |
 | — | ARM CCA, IBM Secure Execution, TrustZone/OP-TEE as a compute target | — | Not planned |
 
@@ -1169,8 +1169,9 @@ the primary document was not read, that is said.
 
 This section replaces the "MPC virtual enclave" of drafts 1 to 36, and the
 `enclaveme-mpc` crate that built it, which has been deleted. It is a design
-only: none of it is built. It is written from scratch and takes nothing
-from the old formats.
+only: none of it is built, and building it is left for the far future
+(section 13). It is written from scratch and takes nothing from the old
+formats.
 
 ### 7.1 What went, and why
 
@@ -1455,6 +1456,9 @@ Rules that also require an approval by a quorum of keys keep their force.
 | 2, 3, 7 (identity protocols, wallets, custody) | Not served, as before |
 
 ### 7.11 Build plan
+
+Not scheduled: quorum keys are the last milestone (section 13). When they
+are built:
 
 One crate, `enclaveme-quorum`, depending on `enclaveme-core` and
 `enclaveme-verify` only. No network code, no async, no C. A budget of
@@ -1752,29 +1756,30 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
    to an attested enclave's key (2.1).
    *Done:* the policy and level derivation; SEV-SNP, TDX and Nitro, each
    checked against genuine evidence; encrypting to an attested enclave's
-   key. Firmware-version and revocation checks are part of milestone 9.
+   key. Firmware-version and revocation checks are part of milestone 8.
 3. **Hardware tests** — everything built so far, run on a real TPM, in real
    SEV-SNP VMs and with real security keys (issues 37 to 41). Nothing new
    is built on attestation until these pass.
-4. **Quorum keys** (section 7) — quorum signatures, then quorum
-   encryption, in `enclaveme-quorum`; the gate last. Replaces the "virtual
-   enclave" of earlier drafts, whose crate was deleted in draft 37 (7.1).
-5. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
+4. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
-6. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
+5. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin
    bindings.
-7. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
+6. **SDK milestone** — `cargo enclaveme` and `EnclaveHost`: Nitro parent,
    then VBS, then SGX via Gramine. Includes the key agent (5.8) as the first
    application: Nitro (per-boot keys), then SGX (sealed keys); and release
    of the agent's root key by a quorum (7.5).
-8. **Cloud key release** — persistent agent keys through attestation-gated
+7. **Cloud key release** — persistent agent keys through attestation-gated
    release from cloud key services: AWS KMS for Nitro first, then the Azure
    and Google Cloud equivalents (which also cover TDX VMs).
-9. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
+8. **Verification** — the rest of `enclaveme-verify` (SGX, Azure, GPU
    evidence, stale-firmware and revocation policy, measurements taken
    after launch) and attested channels.
+9. **Quorum keys** (section 7), far future — quorum signatures, then quorum
+   encryption, in `enclaveme-quorum`; the gate last. Replaces the "virtual
+   enclave" of earlier drafts, whose crate was deleted in draft 37 (7.1). Left for
+   the far future (decision 93); nothing waits for it.
 
-Milestones 1 to 4 need no phone, no Windows or Apple hardware and no
+Milestones 1 to 3 need no phone, no Windows or Apple hardware and no
 enclave SDK.
 
 ## 14. Decisions
@@ -1835,6 +1840,7 @@ enclave SDK.
 | 90 | The virtual enclave is withdrawn | `enclaveme-mpc` and decisions 17 to 19, 26 to 28, 44, 45, 53 to 61, 63, 64, 66 to 83 and 85 are withdrawn and removed from this table: a combiner that reassembled every key carried all of their trust. Quorum keys replace them: independent keys combined by the verifier (signatures) or the sender (encryption), with no dealer, no combiner and no protocol of our own between parties (section 7) |
 | 91 | What a quorum produces | A bundle of *t* independent signatures, and an envelope format of our own. One standard signature is not a requirement; the gate that gives one is built last (7.2, 7.6) |
 | 92 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message. Optionally the key is made in an enclave and the mandate carries its attestation, which a checker may require with an `enclaveme-verify` policy; the claims are then the measured code's, otherwise the key holder's. Agent and person signatures have distinct labels and layouts (5.11) |
+| 93 | When quorum keys are built | Far future. They are the last milestone, and nothing else waits for them (section 13) |
 
 ## 15. Open questions
 
