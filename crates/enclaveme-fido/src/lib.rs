@@ -20,9 +20,12 @@
 //! # Ok(()) }
 //! ```
 //!
-//! The credential's id is not secret: it is useless without the key. The
-//! `enclaveme-passkey` program (feature `cli`) does all of an approver's
-//! part with this.
+//! The credential's id is not secret: it is useless without the key.
+//!
+//! On top of this, [`person`] signs as a person: an ML-DSA signature with
+//! the security key's own evidence that it verified the user. The
+//! `enclaveme-passkey` program (feature `cli`) registers, signs, checks and
+//! approves with it.
 //!
 //! # What it does and does not do
 //!
@@ -35,13 +38,16 @@
 //!   udev rule for FIDO keys (most distributions ship it). macOS and
 //!   Windows need their own HID calls, not written yet.
 //! - **USB only.** No NFC or Bluetooth.
-//! - **Attestation is not checked.** Nothing here tells a genuine YubiKey
+//! - **Attestation is checked only by [`person`]**, against roots the
+//!   checker gives. [`SecurityKey`] itself does not tell a genuine YubiKey
 //!   from anything else that speaks CTAP2 on USB.
 //! - Pure Rust: the HID device is read and written as a file.
 
+mod attestation;
 mod cbor;
 mod ctap;
 mod hid;
+pub mod person;
 mod pin;
 
 #[cfg(test)]
@@ -75,6 +81,8 @@ pub enum Error {
     Transport(u8),
     /// The device sent something that does not follow the protocol.
     Protocol(&'static str),
+    /// A signature, a registration or an attestation does not check out.
+    Rejected(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -110,7 +118,7 @@ impl fmt::Display for Error {
             Error::Transport(code) => {
                 write!(f, "the USB channel failed, with CTAPHID error {code:#04x}")
             }
-            Error::Protocol(what) => f.write_str(what),
+            Error::Protocol(what) | Error::Rejected(what) => f.write_str(what),
         }
     }
 }
@@ -230,13 +238,33 @@ impl SecurityKey {
     /// It is not discoverable: the key keeps nothing for it, and the id is
     /// needed to use it.
     pub fn make_credential(&mut self, rp_id: &str, pin: &str) -> Result<Vec<u8>> {
-        ctap::make_credential(
+        // Nothing checks the attestation here, so what it signs is random.
+        let client_data_hash = pin::random::<32>()?;
+        Ok(self.register(rp_id, &client_data_hash, pin)?.id)
+    }
+
+    /// Makes a credential as [`make_credential`](Self::make_credential)
+    /// does, with its attestation over `client_data_hash`.
+    pub fn register(
+        &mut self,
+        rp_id: &str,
+        client_data_hash: &[u8; 32],
+        pin: &str,
+    ) -> Result<Registered> {
+        let made = ctap::make_credential(
             self.ctap.as_mut(),
             &self.info,
             rp_id,
+            client_data_hash,
             pin,
             &mut self.waiting,
-        )
+        )?;
+        Ok(Registered {
+            id: made.id,
+            auth_data: made.auth_data,
+            format: made.format,
+            statement: made.statement.encode(),
+        })
     }
 
     /// The `hmac-secret` output of `credential` for `salt`, with the user
@@ -249,14 +277,63 @@ impl SecurityKey {
         salt: &[u8; 32],
         pin: &str,
     ) -> Result<Zeroizing<[u8; 32]>> {
-        ctap::hmac_secret(
+        // Nothing checks the signature here, so what it signs is random.
+        let client_data_hash = pin::random::<32>()?;
+        let asserted = self.assert(rp_id, credential, &client_data_hash, Some(salt), pin)?;
+        Ok(asserted.prf.expect("asked for"))
+    }
+
+    /// An assertion by `credential` over `client_data_hash`, with the user
+    /// verified by the PIN, after a touch; with the `hmac-secret` output
+    /// for `salt` if one is given. An answer that does not say the user
+    /// was verified is refused.
+    pub fn assert(
+        &mut self,
+        rp_id: &str,
+        credential: &[u8],
+        client_data_hash: &[u8; 32],
+        salt: Option<&[u8; 32]>,
+        pin: &str,
+    ) -> Result<Assertion> {
+        let asserted = ctap::get_assertion(
             self.ctap.as_mut(),
             &self.info,
             rp_id,
             credential,
+            client_data_hash,
             salt,
             pin,
             &mut self.waiting,
-        )
+        )?;
+        Ok(Assertion {
+            auth_data: asserted.auth_data,
+            signature: asserted.signature,
+            prf: asserted.output,
+        })
     }
+}
+
+/// A credential as it was made.
+#[derive(Clone, Debug)]
+pub struct Registered {
+    /// The credential's id.
+    pub id: Vec<u8>,
+    /// The authenticator data, with the credential's public key.
+    pub auth_data: Vec<u8>,
+    /// The attestation statement's format, such as `packed` or `none`.
+    pub format: String,
+    /// The attestation statement, in CBOR.
+    pub statement: Vec<u8>,
+}
+
+/// What a getAssertion gave.
+pub struct Assertion {
+    /// The authenticator data: the relying party's hash, the flags, the
+    /// signature counter and any extensions' outputs.
+    pub auth_data: Vec<u8>,
+    /// The credential's signature (ECDSA, DER) over the authenticator data
+    /// followed by the client data hash.
+    pub signature: Vec<u8>,
+    /// The `hmac-secret` output, if a salt was given.
+    pub prf: Option<Zeroizing<[u8; 32]>>,
 }

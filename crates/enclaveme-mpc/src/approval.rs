@@ -69,10 +69,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use enclaveme_core::{Error, KeyName, KeyStore, Result, SigAlgorithm, soft};
-use hkdf::Hkdf;
-use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroizing;
+use enclaveme_core::{Error, KeyName, KeyStore, Result, SigAlgorithm, passkey, soft};
+use sha2::{Digest, Sha512};
 
 use crate::purpose::{MAX_NOTE_LEN, Operation, Purpose, SUBJECT_LEN};
 use crate::release::Asking;
@@ -82,10 +80,6 @@ const VERSION: u8 = 2;
 const STATEMENT_LABEL: &[u8] = b"enclaveme/v1/approval";
 const APPROVER_LABEL: &[u8] = b"enclaveme/v1/approver";
 const COUNT_LABEL: &[u8] = b"enclaveme/v1/approval-count";
-/// Begins what a passkey's PRF is asked for (13.9).
-const PASSKEY_INPUT_LABEL: &[u8] = b"enclaveme/v1/approver-passkey";
-/// The salt with which a PRF output becomes an approver's seed (13.9).
-const PASSKEY_KEY_LABEL: &[u8] = b"enclaveme/v1/approver-passkey-key";
 /// Where a member keeps its count of an approval's uses.
 const COUNT_PREFIX: &str = "approval-";
 const COUNT_VERSION: u8 = 1;
@@ -363,26 +357,20 @@ impl Approval {
 }
 
 /// The longest name a passkey approver's key may have (13.9).
-pub const MAX_PASSKEY_NAME_LEN: usize = 64;
+pub const MAX_PASSKEY_NAME_LEN: usize = passkey::MAX_NAME_LEN;
 /// The length of a PRF output, from WebAuthn's `prf` extension or CTAP2's
 /// `hmac-secret`.
-pub const PRF_OUTPUT_LEN: usize = 32;
+pub const PRF_OUTPUT_LEN: usize = passkey::PRF_OUTPUT_LEN;
 
 /// What a passkey's PRF is asked for: the input WebAuthn's `prf`
 /// extension takes as `eval.first` (13.9).
 ///
 /// `name` tells apart the approver keys one passkey can give; most
 /// people need one, and any fixed name will do. At most
-/// [`MAX_PASSKEY_NAME_LEN`] bytes.
+/// [`MAX_PASSKEY_NAME_LEN`] bytes. The same as
+/// [`enclaveme_core::passkey::prf_input`].
 pub fn passkey_prf_input(name: &[u8]) -> Result<Vec<u8>> {
-    if name.len() > MAX_PASSKEY_NAME_LEN {
-        return Err(Error::InvalidInput("the passkey key's name is too long"));
-    }
-    let mut input = Vec::with_capacity(PASSKEY_INPUT_LABEL.len() + 1 + name.len());
-    input.extend_from_slice(PASSKEY_INPUT_LABEL);
-    input.push(0);
-    input.extend_from_slice(name);
-    Ok(input)
+    passkey::prf_input(name)
 }
 
 /// The salt to give CTAP2's `hmac-secret` for the same output as
@@ -391,10 +379,7 @@ pub fn passkey_prf_input(name: &[u8]) -> Result<Vec<u8>> {
 ///
 /// For talking to a security key directly, without a browser.
 pub fn passkey_hmac_secret_salt(name: &[u8]) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    hash.update(b"WebAuthn PRF\0");
-    hash.update(passkey_prf_input(name)?);
-    Ok(hash.finalize().into())
+    passkey::hmac_secret_salt(name)
 }
 
 /// An approver whose key comes from a passkey: a security key such as a
@@ -432,16 +417,12 @@ impl PasskeyApprover {
     /// (ML-DSA-87 or ML-DSA-65). One output gives a different key for
     /// each algorithm.
     pub fn from_prf(algorithm: SigAlgorithm, prf_output: &[u8]) -> Result<Self> {
-        let (code, ..) = self::algorithm(algorithm).ok_or(Error::Unsupported {
-            capability: "approvals with this algorithm",
-        })?;
-        if prf_output.len() != PRF_OUTPUT_LEN {
-            return Err(Error::InvalidInput("a PRF output is 32 bytes"));
+        if self::algorithm(algorithm).is_none() {
+            return Err(Error::Unsupported {
+                capability: "approvals with this algorithm",
+            });
         }
-        let mut seed: soft::Seed = Zeroizing::new([0; soft::SEED_LEN]);
-        Hkdf::<Sha512>::new(Some(PASSKEY_KEY_LABEL), prf_output)
-            .expand(&[code], seed.as_mut_slice())
-            .expect("32 bytes is a valid length");
+        let seed = passkey::seed(algorithm, prf_output)?;
         let public_key = soft::public_key(algorithm.into(), &seed)?;
         let approver = Approver::new(algorithm, &public_key)?;
         Ok(Self { seed, approver })

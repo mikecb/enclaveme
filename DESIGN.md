@@ -355,7 +355,7 @@ enclaveme-win/
 enclaveme-nvidia/   GPU as an attached device (4.2)
 enclaveme-android/
 enclaveme-mpc/      virtual enclave (section 7)
-enclaveme-fido/     FIDO2 security keys over USB, for approvers (7.14)
+enclaveme-fido/     FIDO2 security keys over USB: signing as a person (5.10), approvers (7.14)
 enclaveme-ffi/      Swift and Kotlin bindings (4.1)
 enclaveme-sgx/      (SDK milestone)
 enclaveme-verify/   (later; relying-party side)
@@ -993,6 +993,41 @@ a minimal `enclaveme-verify` (signature chains and level derivation for SNP,
 TDX and Nitro; no GPU, no attested channels) follows v0.1 directly instead
 of waiting for the full verification milestone (section 13).
 
+### 5.10 Signing as a person
+
+A signature says a key signed; it does not say a person did. An agent or a
+program that has the key signs just as well. A security key can say more:
+its own signature covers flags saying it asked for its PIN and a touch, and
+got them. Decision: **a signature format that carries that, and is
+post-quantum** (`enclaveme-fido`'s `person` module and
+[specification](crates/enclaveme-fido/SPEC.md); `enclaveme-passkey sign` and
+`verify`). It is not tied to the MPC group: commits, releases and approvals
+are uses of it, told apart by a context string.
+
+- **Two signatures over one statement.** ML-DSA, by the key derived from
+  the security key's `hmac-secret` (7.14, decision 86), is the signature.
+  The security key's assertion, over the same statement's hash with UP and
+  UV set, is the evidence of a person. A checker requires both.
+- **The security key vouches for the ML-DSA key once**, at registration,
+  with UV, so a signer file cannot pair someone else's ML-DSA key with a
+  genuine credential.
+- **Attestation is what makes the flags mean anything.** Anything that
+  speaks CTAP2 can set UV. The checker gives the makers' attestation roots
+  (Yubico publishes its own); the signer's `packed` attestation must chain
+  to one, and may be limited to models by AAGUID. No roots are built in:
+  which makers to trust is the checker's decision, and the project could
+  not fetch Yubico's roots when this was written. Taking unattested keys is
+  an explicit, named choice.
+- **The evidence of a person is classical**, and says so: it is ECDSA
+  P-256, and falls with P-256 (10.1). The signature stays post-quantum.
+  Native ML-DSA passkeys (7.14) would make both post-quantum.
+- **For git specifically**, OpenSSH's FIDO keys (`ed25519-sk` with
+  `verify-required`) already record UV in a commit signature. What this adds
+  is the post-quantum signature beside it.
+- **Not yet:** browsers' assertions (their client data is JSON, which would
+  have to be carried and checked), a counter kept by the checker,
+  revocation, and carrying this format in an MPC approval note.
+
 ## 6. Cryptography
 
 ### 6.1 Defaults
@@ -1153,8 +1188,10 @@ the primary document was not read, that is said.
   to build**, an accepted exception to pure Rust (decision 54). All of it
   is permissively licensed. `frost-ed448` for the classical threshold
   half, only if Composite mode is built (7.2, 7.6).
-- Security keys: our own CTAP2 client on `p256` (ECDH), `aes` and
-  `cbc`, `hmac` and `hkdf`; the HID device is a file. `rpassword`
+- Security keys: our own CTAP2 client on `p256` (ECDH, ECDSA), `aes` and
+  `cbc`, `hmac` and `hkdf`; the HID device is a file. Attestation chains
+  with `x509-cert`, `p384` and `rsa` (PKCS #1 v1.5 verification, which
+  older FIDO roots use). `rpassword`
   (Apache-2.0) reads the PIN in the `enclaveme-passkey` program.
 - Bindings: UniFFI. It is MPL-2.0 (file-level copyleft: changes to UniFFI's
   own files must be shared, our code is unaffected), accepted as the one
@@ -2750,6 +2787,7 @@ PQ Threshold mode.
 | 85 | Approvals' terms | Approvers sign an expiry (Unix seconds), a number of uses and a random id with each use (statement and note version 2; version 1 no longer read). Each member reads the expiry on its own clock and counts uses in its own store, stored before the share leaves; exact for one use when *t* > *n* / 2, at most ⌊*n* × uses / *t*⌋ otherwise. A member may require an expiry within a limit and a limit on uses. Replaces "no expiry or count" in 83 (7.14) |
 | 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
 | 87 | Security keys over USB | Our own CTAP2 client (`enclaveme-fido`): CTAPHID over Linux hidraw, canonical CBOR, PIN/UV auth protocols one and two, makeCredential and getAssertion with `hmac-secret`, always with a PIN token and the UV flag required. Non-resident credentials, kept in a non-secret file by the `enclaveme-passkey` program. No MPL or C dependencies (7.14) |
+| 88 | Signing as a person | A signature is ML-DSA by the passkey-derived key plus the security key's ES256 assertion with UP and UV over the same statement; the security key vouches for the ML-DSA key at registration; a checker trusts a signer only through its `packed` attestation chaining to roots it gives, or by explicitly taking unattested keys. Not tied to MPC; a context string says what is signed. The person's part is classical (5.10) |
 
 ## 15. Open questions
 

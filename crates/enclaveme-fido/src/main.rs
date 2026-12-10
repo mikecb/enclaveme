@@ -1,12 +1,12 @@
-//! `enclaveme-passkey`: an approver's part, with a security key over USB.
+//! `enclaveme-passkey`: signing as a person, and approving, with a
+//! security key over USB.
 //!
 //! ```text
 //! enclaveme-passkey register --rp ID --out FILE
-//! enclaveme-passkey public-key --credential FILE --out FILE
-//! enclaveme-passkey approve --credential FILE --group group.toml --key NAME
-//!     (--message FILE | --subject HEX) --id HEX [--until SECONDS] [--uses N]
-//!     --out FILE
-//! enclaveme-passkey devices
+//! enclaveme-passkey sign --signer FILE --context TEXT --message FILE --out FILE
+//! enclaveme-passkey verify --signer FILE --context TEXT --message FILE
+//!     --signature FILE (--roots PEM | --unattested)
+//! enclaveme-passkey approve --signer FILE --group group.toml --key NAME ...
 //! ```
 //!
 //! Run with no arguments for the full usage.
@@ -19,38 +19,53 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use enclaveme::mpc::{self, Approval, Operation, PasskeyApprover, Terms, approval};
 use enclaveme::{Algorithm, KemAlgorithm, SigAlgorithm};
+use enclaveme_fido::person::{PersonSignature, Policy, Signer};
 use enclaveme_fido::{SecurityKey, Waiting};
 use sha2::{Digest, Sha512};
 
 const USAGE: &str = "\
-enclaveme-passkey: approve uses of a group's keys with a security key
+enclaveme-passkey: sign as a person, and approve, with a security key
 
 Commands:
   devices
       Lists the security keys plugged in.
 
   register --rp ID --out FILE [--name NAME] [--algorithm ml-dsa-87|ml-dsa-65]
-      Makes a credential on the security key for the relying party ID (any
-      name you choose, the same for all your approvals), and writes FILE,
-      which says how to find your approver key again. FILE is not secret.
-      Also writes FILE.pub, your approver public key, for the members'
-      lists. Asks for the PIN and two touches.
+      Makes you a signer on the security key, for the relying party ID (any
+      name you choose). Writes FILE, which holds the credential, its
+      attestation and your ML-DSA public key, for you and for whoever checks
+      your signatures; it is not secret. Also writes FILE.pub, the bare
+      ML-DSA public key, for groups' lists of approvers. Asks for the PIN
+      and three touches.
 
-  public-key --credential FILE --out FILE
-      Writes your approver public key again. One PIN and one touch.
+  public-key --signer FILE --out FILE
+      Writes the bare ML-DSA public key again.
 
-  approve --credential FILE --group group.toml --key NAME --id HEX --out FILE
+  sign --signer FILE --context TEXT --message FILE --out FILE
+      Signs FILE's contents as a person: an ML-DSA signature, and the
+      security key's own signature saying it verified you with the PIN.
+      TEXT says what kind of thing it is, such as git-commit. One PIN, one
+      touch.
+
+  verify --signer FILE --context TEXT --message FILE --signature FILE
+         (--roots PEM | --unattested) [--model AAGUID]
+      Checks a signature: both signatures, that the user was verified, and
+      that the signer's security key chains to one of the roots in PEM (the
+      maker's attestation roots). --unattested skips that, and then the
+      user-verified flag is only the key's own word. Needs no security key.
+
+  approve --signer FILE --group group.toml --key NAME --id HEX --out FILE
           (--message FILE | --subject HEX)
           [--operation sign|decapsulate|seal|unseal|deal-again]
           [--key-algorithm ml-dsa-87|...] [--until SECONDS] [--uses N]
-      Signs your approval of one use of the group's key NAME, and writes it
-      to FILE for whoever collects the approvals. --message is hashed with
+      Signs your approval of one use of a group's key NAME and writes it to
+      FILE for whoever collects the approvals. --message is hashed with
       SHA-512; --subject is the digest, or the receiving group's id for
       deal-again. --id (16 bytes), --until (Unix seconds) and --uses are the
       terms, which every approver of this use must give alike. One PIN and
       one touch.
 
-Every command takes --device PATH to choose among several security keys.
+The commands that use a security key take --device PATH to choose one.
 ";
 
 fn main() -> ExitCode {
@@ -76,6 +91,8 @@ fn run(arguments: &[String]) -> Outcome<()> {
         "devices" => devices(),
         "register" => register(&options),
         "public-key" => public_key(&options),
+        "sign" => sign(&options),
+        "verify" => verify(&options),
         "approve" => approve(&options),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
@@ -115,54 +132,6 @@ impl Options {
 
     fn need(&self, name: &str) -> Outcome<&str> {
         self.get(name).ok_or_else(|| format!("--{name} is needed"))
-    }
-}
-
-/// What `register` writes: how to find the approver key again.
-#[derive(Debug, PartialEq, Eq)]
-struct Credential {
-    rp: String,
-    id: Vec<u8>,
-    name: String,
-    algorithm: SigAlgorithm,
-}
-
-impl Credential {
-    fn to_text(&self) -> String {
-        format!(
-            "# An EnclaveMe approver key on a security key. Not secret: it is\n\
-             # useless without the security key and its PIN.\n\
-             rp = {}\ncredential = {}\nname = {}\nalgorithm = {}\n",
-            self.rp,
-            hex(&self.id),
-            self.name,
-            sig_name(self.algorithm),
-        )
-    }
-
-    fn from_text(text: &str) -> Outcome<Self> {
-        let mut fields = BTreeMap::new();
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| format!("not a credential file line: {line}"))?;
-            fields.insert(key.trim(), value.trim());
-        }
-        let field = |name| {
-            fields
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("the credential file has no {name}"))
-        };
-        Ok(Self {
-            rp: field("rp")?.to_owned(),
-            id: unhex(field("credential")?)?,
-            name: field("name")?.to_owned(),
-            algorithm: sig_algorithm(field("algorithm")?)?,
-        })
     }
 }
 
@@ -264,13 +233,18 @@ fn ask_pin() -> Outcome<zeroize::Zeroizing<String>> {
 }
 
 /// The approver key on the security key.
-fn derive(key: &mut SecurityKey, credential: &Credential, pin: &str) -> Outcome<PasskeyApprover> {
-    let salt = approval::passkey_hmac_secret_salt(credential.name.as_bytes())
-        .map_err(|e| e.to_string())?;
+fn derive(key: &mut SecurityKey, signer: &Signer, pin: &str) -> Outcome<PasskeyApprover> {
+    let salt =
+        approval::passkey_hmac_secret_salt(signer.name().as_bytes()).map_err(|e| e.to_string())?;
     let output = key
-        .hmac_secret(&credential.rp, &credential.id, &salt, pin)
+        .hmac_secret(signer.rp_id(), signer.credential_id(), &salt, pin)
         .map_err(|error| error.to_string())?;
-    PasskeyApprover::from_prf(credential.algorithm, &output[..]).map_err(|error| error.to_string())
+    let approver = PasskeyApprover::from_prf(signer.algorithm(), &output[..])
+        .map_err(|error| error.to_string())?;
+    if approver.approver().public_key() != signer.public_key() {
+        return Err("this security key gives another key than the signer file's".to_owned());
+    }
+    Ok(approver)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Outcome<()> {
@@ -292,41 +266,32 @@ fn devices() -> Outcome<()> {
     Ok(())
 }
 
-fn write_public_key(approver: &PasskeyApprover, out: &Path) -> Outcome<()> {
-    write(out, approver.approver().public_key())?;
-    println!("Approver key: {}", out.display());
-    println!("Approver id:  {}", hex(&approver.approver().id()));
-    Ok(())
-}
-
 fn register(options: &Options) -> Outcome<()> {
     let rp = options.need("rp")?;
     let out = PathBuf::from(options.need("out")?);
     let algorithm = sig_algorithm(options.get("algorithm").unwrap_or("ml-dsa-87"))?;
     let name = options.get("name").unwrap_or("approvals");
     approval::passkey_prf_input(name.as_bytes()).map_err(|error| error.to_string())?;
-    if out.exists() {
-        return Err(format!("{} exists already", out.display()));
+    let public = with_extension(&out, "pub");
+    for path in [&out, &public] {
+        if path.exists() {
+            return Err(format!("{} exists already", path.display()));
+        }
     }
     let mut key = security_key(options)?;
     if !key.has_hmac_secret() {
         return Err("this security key does not support hmac-secret".to_owned());
     }
     let pin = ask_pin()?;
-    let id = key
-        .make_credential(rp, &pin)
-        .map_err(|error| error.to_string())?;
-    let credential = Credential {
-        rp: rp.to_owned(),
-        id,
-        name: name.to_owned(),
-        algorithm,
-    };
-    write(&out, credential.to_text().as_bytes())?;
-    println!("Credential:   {}", out.display());
-    eprintln!("Once more, to make your approver key.");
-    let approver = derive(&mut key, &credential, &pin)?;
-    write_public_key(&approver, &with_extension(&out, "pub"))
+    eprintln!("Three touches: the credential, your key, and the key's vouching for it.");
+    let signer =
+        Signer::register(&mut key, rp, name, algorithm, &pin).map_err(|error| error.to_string())?;
+    write(&out, &signer.to_bytes())?;
+    write(&public, signer.public_key())?;
+    println!("Signer:       {}", out.display());
+    println!("Approver key: {}", public.display());
+    println!("Signer id:    {}", hex(&signer.id()));
+    Ok(())
 }
 
 fn with_extension(path: &Path, extension: &str) -> PathBuf {
@@ -337,18 +302,73 @@ fn with_extension(path: &Path, extension: &str) -> PathBuf {
 }
 
 fn public_key(options: &Options) -> Outcome<()> {
-    let credential = load(options)?;
-    let mut key = security_key(options)?;
-    let pin = ask_pin()?;
-    let approver = derive(&mut key, &credential, &pin)?;
-    write_public_key(&approver, Path::new(options.need("out")?))
+    let signer = load(options)?;
+    let out = Path::new(options.need("out")?);
+    write(out, signer.public_key())?;
+    println!("Approver key: {}", out.display());
+    Ok(())
 }
 
-fn load(options: &Options) -> Outcome<Credential> {
-    let path = Path::new(options.need("credential")?);
-    let text =
-        String::from_utf8(read(path)?).map_err(|_| format!("{} is not text", path.display()))?;
-    Credential::from_text(&text)
+fn load(options: &Options) -> Outcome<Signer> {
+    let path = Path::new(options.need("signer")?);
+    Signer::from_bytes(&read(path)?).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn sign(options: &Options) -> Outcome<()> {
+    let signer = load(options)?;
+    let context = options.need("context")?;
+    let message = read(Path::new(options.need("message")?))?;
+    let out = PathBuf::from(options.need("out")?);
+    eprintln!(
+        "Signing as {}: {context}, SHA-512 {}",
+        hex(&signer.id()[..8]),
+        hex(&Sha512::digest(&message)[..16])
+    );
+    let mut key = security_key(options)?;
+    let pin = ask_pin()?;
+    let signature = signer
+        .sign(&mut key, context.as_bytes(), &message, &pin)
+        .map_err(|error| error.to_string())?;
+    write(&out, &signature.to_bytes())?;
+    println!("Signature: {}", out.display());
+    Ok(())
+}
+
+fn verify(options: &Options) -> Outcome<()> {
+    let signer = load(options)?;
+    let context = options.need("context")?;
+    let message = read(Path::new(options.need("message")?))?;
+    let signature = PersonSignature::from_bytes(&read(Path::new(options.need("signature")?))?)
+        .map_err(|error| error.to_string())?;
+    let mut policy = match (options.get("roots"), options.get("unattested")) {
+        (Some(roots), None) => {
+            Policy::trusting_pem(&read(Path::new(roots))?).map_err(|error| error.to_string())?
+        }
+        (None, Some("yes")) => Policy::unattested(),
+        (None, Some(_)) => return Err("--unattested takes yes".to_owned()),
+        (Some(_), Some(_)) => return Err("give --roots or --unattested, not both".to_owned()),
+        (None, None) => return Err("--roots PEM is needed, or --unattested yes".to_owned()),
+    };
+    if let Some(model) = options.get("model") {
+        policy = policy.only_models([unhex_exact::<16>(&model.replace('-', ""), "--model")?]);
+    }
+    let trusted = signer
+        .check(&policy, SystemTime::now())
+        .map_err(|error| format!("the signer is not trusted: {error}"))?;
+    let verified = trusted
+        .verify(context.as_bytes(), &message, &signature)
+        .map_err(|error| format!("bad signature: {error}"))?;
+    println!("Good signature by a person, verified by the security key.");
+    println!("  signer:  {}", hex(&signer.id()));
+    match trusted.model() {
+        Some(model) => println!(
+            "  model:   {} (vouched for by the roots given)",
+            hex(&model)
+        ),
+        None => println!("  model:   not attested; the user-verified flag is the key's own word"),
+    }
+    println!("  counter: {}", verified.counter);
+    Ok(())
 }
 
 /// What `approve` is asked to sign, worked out before the key is touched.
@@ -397,7 +417,7 @@ fn asked(options: &Options) -> Outcome<Asked> {
 }
 
 fn approve(options: &Options) -> Outcome<()> {
-    let credential = load(options)?;
+    let signer = load(options)?;
     let group = options.need("group")?;
     let name = options.need("key")?;
     let algorithm = key_algorithm(options.get("key-algorithm").unwrap_or("ml-dsa-87"))?;
@@ -439,7 +459,7 @@ fn approve(options: &Options) -> Outcome<()> {
 
     let mut key = security_key(options)?;
     let pin = ask_pin()?;
-    let approver = derive(&mut key, &credential, &pin)?;
+    let approver = derive(&mut key, &signer, &pin)?;
     let signature = approver
         .sign(&statement)
         .map_err(|error| error.to_string())?;
@@ -457,25 +477,6 @@ mod tests {
 
     fn options(arguments: &[&str]) -> Options {
         Options::parse(&arguments.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
-    }
-
-    #[test]
-    fn a_credential_file_reads_back() {
-        let credential = Credential {
-            rp: "enclaveme.example".to_owned(),
-            id: vec![1, 2, 0xfe],
-            name: "approvals".to_owned(),
-            algorithm: SigAlgorithm::MlDsa65,
-        };
-        let text = credential.to_text();
-        assert!(text.contains("credential = 0102fe\n"));
-        assert!(text.contains("algorithm = ml-dsa-65\n"));
-        assert_eq!(Credential::from_text(&text).unwrap(), credential);
-        assert!(Credential::from_text("rp = x\n").is_err());
-        assert!(
-            Credential::from_text("rp = x\ncredential = 0g\nname = a\nalgorithm = ml-dsa-87")
-                .is_err()
-        );
     }
 
     #[test]

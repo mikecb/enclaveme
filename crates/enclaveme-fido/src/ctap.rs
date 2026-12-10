@@ -186,15 +186,19 @@ fn pin_token(
     Ok(token)
 }
 
-/// Authenticator data (WebAuthn 6.1): the flags, and the extensions'
-/// outputs if any. Checks that it is for `rp_id`.
-struct AuthData {
-    flags: u8,
-    credential: Option<Vec<u8>>,
-    extensions: Option<Value>,
+/// Authenticator data (WebAuthn 6.1). Checked to be for the relying party
+/// it was parsed for.
+pub(crate) struct AuthData {
+    pub(crate) flags: u8,
+    pub(crate) counter: u32,
+    /// With attested credential data: the AAGUID, the id and the key.
+    pub(crate) aaguid: Option<[u8; 16]>,
+    pub(crate) credential: Option<Vec<u8>>,
+    pub(crate) key: Option<Value>,
+    pub(crate) extensions: Option<Value>,
 }
 
-fn auth_data(bytes: &[u8], rp_id: &str) -> Result<AuthData> {
+pub(crate) fn auth_data(bytes: &[u8], rp_id: &str) -> Result<AuthData> {
     let bad = Error::Protocol("the authenticator data is malformed");
     if bytes.len() < 37 {
         return Err(bad);
@@ -205,17 +209,23 @@ fn auth_data(bytes: &[u8], rp_id: &str) -> Result<AuthData> {
         ));
     }
     let flags = bytes[32];
+    let counter = u32::from_be_bytes(bytes[33..37].try_into().expect("4 bytes"));
     let mut rest = &bytes[37..];
-    let mut credential = None;
+    let (mut aaguid, mut credential, mut key) = (None, None, None);
     if flags & AT != 0 {
         // AAGUID, the credential id's length and the id, then its key.
-        let (length, after) = rest.get(16..18).zip(rest.get(18..)).ok_or(bad)?;
-        let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        if rest.len() < 18 {
+            return Err(bad);
+        }
+        aaguid = Some(rest[..16].try_into().expect("16 bytes"));
+        let length = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
+        let after = &rest[18..];
         let id = after
             .get(..length)
             .ok_or(Error::Protocol("the credential id is cut short"))?;
         credential = Some(id.to_vec());
-        let (_key, after) = Value::decode(&after[length..])?;
+        let (public_key, after) = Value::decode(&after[length..])?;
+        key = Some(public_key);
         rest = after;
     }
     let extensions = if flags & ED != 0 {
@@ -229,28 +239,42 @@ fn auth_data(bytes: &[u8], rp_id: &str) -> Result<AuthData> {
     };
     Ok(AuthData {
         flags,
+        counter,
+        aaguid,
         credential,
+        key,
         extensions,
     })
 }
 
+/// Whether authenticator data says the user was present and verified.
+pub(crate) fn verified(data: &AuthData) -> bool {
+    data.flags & UP != 0 && data.flags & UV != 0
+}
+
+/// A new credential, as makeCredential gives it.
+pub(crate) struct Made {
+    pub(crate) id: Vec<u8>,
+    pub(crate) auth_data: Vec<u8>,
+    pub(crate) format: String,
+    pub(crate) statement: Value,
+}
+
 /// Makes a credential for `rp_id` with `hmac-secret` enabled, verified
-/// with the PIN. Returns its id.
+/// with the PIN, over `client_data_hash`.
 pub(crate) fn make_credential(
     ctap: &mut dyn Ctap,
     info: &Info,
     rp_id: &str,
+    client_data_hash: &[u8; 32],
     pin: &str,
     waiting: &mut dyn FnMut(Waiting),
-) -> Result<Vec<u8>> {
+) -> Result<Made> {
     let protocol = ready(info)?;
     let token = pin_token(ctap, info, protocol, pin, PERMISSION_MC, rp_id)?;
-    // There is no client data to hash: nothing here is checked by a
-    // relying party.
-    let client_data_hash = pin::random::<32>()?;
     let user_id = pin::random::<16>()?;
     let request = Value::map([
-        (Value::Int(1), Value::bytes(&client_data_hash)),
+        (Value::Int(1), Value::bytes(client_data_hash)),
         (
             Value::Int(2),
             Value::map([(Value::text("id"), Value::text(rp_id))]),
@@ -275,20 +299,20 @@ pub(crate) fn make_credential(
         ),
         (
             Value::Int(8),
-            Value::Bytes(protocol.authenticate(&token, &client_data_hash)),
+            Value::Bytes(protocol.authenticate(&token, client_data_hash)),
         ),
         (Value::Int(9), Value::Int(protocol.number())),
     ]);
     let answer = ctap
         .call(MAKE_CREDENTIAL, Some(&request), waiting)?
         .ok_or(Error::Protocol("the authenticator sent no credential"))?;
-    let data = answer
+    let bytes = answer
         .at(2)
         .and_then(Value::as_bytes)
         .ok_or(Error::Protocol(
             "the authenticator sent no authenticator data",
         ))?;
-    let data = auth_data(data, rp_id)?;
+    let data = auth_data(bytes, rp_id)?;
     let enabled = data
         .extensions
         .as_ref()
@@ -297,8 +321,18 @@ pub(crate) fn make_credential(
     if enabled != Some(true) {
         return Err(Error::Unsupported("hmac-secret on this credential"));
     }
-    data.credential
-        .ok_or(Error::Protocol("the authenticator sent no credential id"))
+    Ok(Made {
+        id: data
+            .credential
+            .ok_or(Error::Protocol("the authenticator sent no credential id"))?,
+        auth_data: bytes.to_vec(),
+        format: answer
+            .at(1)
+            .and_then(Value::as_text)
+            .unwrap_or("none")
+            .to_owned(),
+        statement: answer.at(3).cloned().unwrap_or(Value::map([])),
+    })
 }
 
 /// The request for getAssertion with `hmac-secret`, apart from the
@@ -309,12 +343,10 @@ pub(crate) fn assertion_request(
     rp_id: &str,
     client_data_hash: &[u8; 32],
     credential: &[u8],
-    agreement: &Agreement,
-    salt_enc: Vec<u8>,
+    agreement: Option<(&Agreement, Vec<u8>)>,
     token: &[u8],
 ) -> Value {
-    let salt_auth = protocol.authenticate(&agreement.secret, &salt_enc);
-    Value::map([
+    let mut entries = vec![
         (Value::Int(1), Value::text(rp_id)),
         (Value::Int(2), Value::bytes(client_data_hash)),
         (
@@ -325,6 +357,14 @@ pub(crate) fn assertion_request(
             ])]),
         ),
         (
+            Value::Int(6),
+            Value::Bytes(protocol.authenticate(token, client_data_hash)),
+        ),
+        (Value::Int(7), Value::Int(protocol.number())),
+    ];
+    if let Some((agreement, salt_enc)) = agreement {
+        let salt_auth = protocol.authenticate(&agreement.secret, &salt_enc);
+        entries.push((
             Value::Int(4),
             Value::map([(
                 Value::text(HMAC_SECRET),
@@ -335,67 +375,96 @@ pub(crate) fn assertion_request(
                     (Value::Int(4), Value::Int(protocol.number())),
                 ]),
             )]),
-        ),
-        (
-            Value::Int(6),
-            Value::Bytes(protocol.authenticate(token, client_data_hash)),
-        ),
-        (Value::Int(7), Value::Int(protocol.number())),
-    ])
+        ));
+    }
+    Value::map(entries)
 }
 
-/// The `hmac-secret` output of `credential` for `salt`, with user
-/// verification by the PIN and a touch.
-pub(crate) fn hmac_secret(
+/// A getAssertion's answer: the authenticator data, the credential's
+/// signature over it and the client data hash, and the `hmac-secret`
+/// output if a salt was given.
+pub(crate) struct Asserted {
+    pub(crate) auth_data: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
+    pub(crate) output: Option<Zeroizing<[u8; 32]>>,
+}
+
+/// An assertion by `credential` over `client_data_hash`, with the user
+/// verified by the PIN and a touch, and the `hmac-secret` output for
+/// `salt` if one is given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_assertion(
     ctap: &mut dyn Ctap,
     info: &Info,
     rp_id: &str,
     credential: &[u8],
-    salt: &[u8; 32],
+    client_data_hash: &[u8; 32],
+    salt: Option<&[u8; 32]>,
     pin: &str,
     waiting: &mut dyn FnMut(Waiting),
-) -> Result<Zeroizing<[u8; 32]>> {
+) -> Result<Asserted> {
     let protocol = ready(info)?;
     let token = pin_token(ctap, info, protocol, pin, PERMISSION_GA, rp_id)?;
-    let agreement = key_agreement(ctap, protocol)?;
-    let client_data_hash = pin::random::<32>()?;
-    let salt_enc = protocol.encrypt(&agreement.secret, salt)?;
+    let agreement = match salt {
+        Some(salt) => {
+            let agreement = key_agreement(ctap, protocol)?;
+            let salt_enc = protocol.encrypt(&agreement.secret, salt)?;
+            Some((agreement, salt_enc))
+        }
+        None => None,
+    };
     let request = assertion_request(
         protocol,
         rp_id,
-        &client_data_hash,
+        client_data_hash,
         credential,
-        &agreement,
-        salt_enc,
+        agreement
+            .as_ref()
+            .map(|(agreement, salt_enc)| (agreement, salt_enc.clone())),
         &token,
     );
     let answer = ctap
         .call(GET_ASSERTION, Some(&request), waiting)?
         .ok_or(Error::Protocol("the authenticator sent no assertion"))?;
-    let data = answer
+    let bytes = answer
         .at(2)
         .and_then(Value::as_bytes)
         .ok_or(Error::Protocol(
             "the authenticator sent no authenticator data",
         ))?;
-    let data = auth_data(data, rp_id)?;
+    let data = auth_data(bytes, rp_id)?;
     // Without both, the output would be the other secret (13.9 of the
     // MPC specification), or the touch would not have been asked for.
-    if data.flags & UP == 0 || data.flags & UV == 0 {
+    if !verified(&data) {
         return Err(Error::Protocol("the authenticator did not verify the user"));
     }
-    let encrypted = data
-        .extensions
-        .as_ref()
-        .and_then(|extensions| extensions.field(HMAC_SECRET))
+    let signature = answer
+        .at(3)
         .and_then(Value::as_bytes)
-        .ok_or(Error::Unsupported("hmac-secret on this credential"))?;
-    let output = protocol.decrypt(&agreement.secret, encrypted)?;
-    let output: [u8; 32] = output
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Protocol("the hmac-secret output has the wrong length"))?;
-    Ok(Zeroizing::new(output))
+        .ok_or(Error::Protocol("the authenticator sent no signature"))?
+        .to_vec();
+    let output = match &agreement {
+        None => None,
+        Some((agreement, _)) => {
+            let encrypted = data
+                .extensions
+                .as_ref()
+                .and_then(|extensions| extensions.field(HMAC_SECRET))
+                .and_then(Value::as_bytes)
+                .ok_or(Error::Unsupported("hmac-secret on this credential"))?;
+            let output = protocol.decrypt(&agreement.secret, encrypted)?;
+            let output: [u8; 32] = output
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Protocol("the hmac-secret output has the wrong length"))?;
+            Some(Zeroizing::new(output))
+        }
+    };
+    Ok(Asserted {
+        auth_data: bytes.to_vec(),
+        signature,
+        output,
+    })
 }
 
 fn ready(info: &Info) -> Result<Protocol> {
@@ -429,8 +498,7 @@ mod tests {
             "example.org",
             &Sha256::digest(b"cdh").into(),
             &[7; 16],
-            &agreement,
-            vec![1; 48],
+            Some((&agreement, vec![1; 48])),
             &[0; 32],
         );
         // The MACs are made from the secret; reference/vectors.py gives
