@@ -1,10 +1,13 @@
-# Signed by a person: specification
+# Signed by a person, or by an agent: specification
 
 **EXPERIMENT. Not audited or reviewed.** Version 1.
 
 A signature that is post-quantum and also shows that a person was there: a
 security key asked for its PIN and a touch, and got them. Used by the
 `person` module of `enclaveme-fido` and the `enclaveme-passkey` program.
+Sections 8 to 13 add a signature by an AI agent, under a person's mandate,
+that says which model and prompt it ran with, optionally from a key held in
+an attested enclave (the `agent` module).
 
 ## 1. Idea
 
@@ -186,3 +189,129 @@ the checker, which may require it to go up.
 - **No revocation, no counter kept, no browser.** A browser's assertion
   signs a hash of its JSON client data, not of the statement; reading those
   would need the JSON to be carried and checked, which version 1 does not.
+
+## 8. Signed by an agent: idea
+
+An agent signs with its own ML-DSA key, in software. What makes its
+signature mean something is a person's **mandate**: terms naming the agent's
+key and limiting what it may do, signed by a person as in section 3, with UV.
+Each agent signature claims a **model** and a **prompt** and is checked
+against the mandate's limits.
+
+- A checker learns *an agent signed, and which person answers for it*,
+  never that a person signed: the two kinds have different statements
+  (labels `enclaveme/v1/person-signature` and
+  `enclaveme/v1/agent-signature`) and different layouts (9 and 11).
+- Model and prompt are **claims**, signed with the message so they cannot be
+  changed afterwards, and limited by the mandate.
+- Optionally the agent's key is made inside an enclave (SEV-SNP, TDX or
+  Nitro), and the terms carry the enclave's **attestation** of the key. A
+  checker that requires it knows the key is held by code whose measurement
+  it accepted, so the claims are that code's, not merely the key holder's
+  (section 13).
+
+## 9. The terms
+
+Canonical CBOR, a map, and only this encoding is read (so that a mandate's
+id names one set of terms):
+
+| Key | Value |
+|---|---|
+| 1 | version, 1 |
+| 2 | the agent's ML-DSA algorithm: 1 ML-DSA-87, 2 ML-DSA-65 |
+| 3 | the agent's ML-DSA public key (bytes) |
+| 4 | the agent's name, for people (text, 0 to 255 bytes) |
+| 5 | models allowed (array of text, each 0 to 255 bytes, such as `claude-opus-5-5`); empty allows any |
+| 6 | prompts allowed (array of 64-byte SHA-512 digests of the prompts); empty allows any |
+| 7 | contexts allowed (array of bytes, each 0 to 255); empty allows any |
+| 8 | not before (Unix seconds) |
+| 9 | not after (Unix seconds, the last second it holds), at least key 8 |
+| 10 | optional: the enclave's attestation of the agent's key (bytes: `enclaveme-core`'s `Attestation`, label `enclaveme/v1/signing-key`, input digest SHA-512 of the algorithm's 2-byte id, output digest SHA-512 of key 3, with the hardware's evidence) |
+
+Key 10 is present only where the agent's key was made in an enclave, and is
+then under the person's signature with the rest: it cannot be removed or
+swapped without breaking the mandate.
+
+A prompt is named by SHA-512 of its bytes, so whoever holds or publishes the
+prompt can show what a digest stands for.
+
+## 10. The mandate
+
+Canonical CBOR, a map:
+
+| Key | Value |
+|---|---|
+| 1 | version, 1 |
+| 2 | the terms (bytes: their CBOR, 9) |
+| 3 | a person's signature (bytes: section 3) over the terms, in the context `enclaveme/agent-mandate` |
+
+The **mandate id** is the first 32 bytes of
+SHA-512(`"enclaveme/v1/agent-mandate"` ‖ `00` ‖ key 2).
+
+The agent's key must not be the person's own ML-DSA key (same algorithm and
+public key): such a mandate is not made, and fails 12.1.
+
+## 11. The agent's signature
+
+For a message M in a context C, with a claimed model D (0 to 255 bytes), a
+claimed prompt digest P (64 bytes) and a time T (Unix seconds), the
+**statement** is
+
+`"enclaveme/v1/agent-signature"` ‖ `00` ‖ mandate id (32) ‖ length of C (1
+byte) ‖ C ‖ length of D (1 byte) ‖ D ‖ P ‖ T (8 bytes, big-endian) ‖
+SHA-512(M)
+
+and the signature, canonical CBOR, a map:
+
+| Key | Value |
+|---|---|
+| 0 | `"agent"` (text) |
+| 1 | version, 1 |
+| 2 | mandate id (32 bytes) |
+| 3 | model D (text) |
+| 4 | prompt digest P (64 bytes) |
+| 5 | time T |
+| 6 | ML-DSA signature by the agent's key over the statement (empty context string) |
+
+Key 0 tells it from a person's signature (section 3), which has none; a
+reader of either refuses the other.
+
+## 12. Checking
+
+1. **The mandate**, against a person checked as in section 4: key 3 is a
+   good signature (section 5) by that person over key 2 in the context
+   `enclaveme/agent-mandate`, and the terms' key is not the person's.
+2. **The enclave**, where the checker requires one. Its policy must ask for
+   evidence (a level above none, or a measurement), and should name the
+   agent's code by measurement. Key 10 is present, is about the terms' key
+   (label, algorithm and key as in section 9), and its evidence meets the
+   policy as `enclaveme-verify` checks it: the hardware maker's chain, the
+   report data binding the attestation, the measurement and the level.
+3. **Each signature**, against a checked mandate: key 2 is the mandate's
+   id; T is within keys 8 and 9; C is allowed by key 7, D by key 5 and P by
+   key 6 (where those lists are not empty); and key 6 verifies under the
+   agent's key over the statement. All must hold.
+
+The checker is given the agent's name, D, P, T, the person's signer id and,
+after step 2, the enclave code's measurement.
+
+## 13. What the agent profile does not give
+
+- **Without an enclave, model and prompt are the key holder's word.** The
+  signature binds them to the message, and the mandate limits them, but
+  whoever has the agent's key can claim any model and prompt the mandate
+  allows. Narrow mandates (one model, one prompt digest) say the most.
+- **With an enclave, they are the measured code's word.** The code is
+  trusted to send the prompt it names and to name the model it asked for;
+  that the model provider ran that model is still the provider's word,
+  which no provider signs today. The enclave's evidence is as strong as the
+  hardware (the `enclaveme-verify` crate's limits apply: no firmware-version
+  policy or revocation checks); a Nitro enclave is its operator's word.
+- **T is the agent's word.** After a mandate ends, whoever still has the
+  agent's key can sign with an earlier T. A checker that sees signatures as
+  they are made can require T to be recent.
+- **No revocation.** A mandate holds until key 9; keep mandates short.
+- **Without an enclave, the agent's key is in software**, wherever the
+  agent keeps it.
+- **The person's part is as in section 7**: classical, and the hardware's
+  word for UV.
