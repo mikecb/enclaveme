@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use enclaveme_core::{ComputeEnclave, Error, KeyName, KeyStore, Result};
+use zeroize::Zeroizing;
 
 use crate::Enclave;
 use crate::store::FileStore;
@@ -19,6 +20,7 @@ pub struct Config {
     app_id: Option<String>,
     dir: Option<PathBuf>,
     store: Option<Arc<dyn KeyStore>>,
+    app_secret: Option<Arc<Zeroizing<Vec<u8>>>>,
 }
 
 impl Config {
@@ -50,6 +52,23 @@ impl Config {
         self
     }
 
+    /// A secret of the application's own to mix into every key it creates,
+    /// so that a key's record and the hardware are not enough to use the key
+    /// without it. Use it where other local processes can reach the same
+    /// hardware, as any process with TPM access can. It has to be
+    /// high-entropy and at least 32 bytes: a secret the service manager
+    /// hands the application (a systemd credential, say), not a PIN.
+    ///
+    /// Only the TPM backend uses one today. Rather than leave it out
+    /// silently, [`detect`](Self::detect) fails with [`Error::Unsupported`]
+    /// if it finds an enclave that cannot use it, as [`tee`](Self::tee) and
+    /// `software` always do. It fails with [`Error::InvalidInput`] if the
+    /// secret is too short.
+    pub fn app_secret(mut self, secret: &[u8]) -> Self {
+        self.app_secret = Some(Arc::new(Zeroizing::new(secret.to_vec())));
+        self
+    }
+
     /// Finds the best enclave available to this process.
     ///
     /// Fails with [`Error::NoEnclave`] if there is none. It never falls back
@@ -70,6 +89,7 @@ impl Config {
         #[cfg(target_os = "linux")]
         {
             if let Some(vm) = enclaveme_cvm::Cvm::detect() {
+                self.no_app_secret()?;
                 let vm: Arc<dyn ComputeEnclave> = Arc::new(vm);
                 if let Ok(enclave) = self.clone().tee(vm.clone()) {
                     return Ok(enclave);
@@ -84,7 +104,10 @@ impl Config {
                     Enclave::from_parts(Arc::new(keys), Some(vm)).with_store(self.key_store().ok())
                 );
             }
-            let seeds = enclaveme_tpm::TpmSeeds::open()?;
+            let mut seeds = enclaveme_tpm::TpmSeeds::open()?;
+            if let Some(secret) = &self.app_secret {
+                seeds = seeds.with_app_secret(secret)?;
+            }
             let store = self.key_store()?;
             let keys = enclaveme_tpm::TpmEnclave::new(seeds, store.clone());
             Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
@@ -103,6 +126,7 @@ impl Config {
     /// Fails if `tee` cannot derive keys (often [`Error::Unsupported`]) or
     /// there is nowhere to keep the records.
     pub fn tee(self, tee: Arc<dyn ComputeEnclave>) -> Result<Enclave> {
+        self.no_app_secret()?;
         // Asked once now, so that a TEE that cannot derive keys is found
         // out here and not at the first key.
         tee.derive_key(b"enclaveme probe")?;
@@ -117,9 +141,20 @@ impl Config {
     /// [`Protection::Software`](crate::Protection::Software).
     #[cfg(feature = "software")]
     pub fn software(self) -> Result<Enclave> {
+        self.no_app_secret()?;
         let store = self.key_store()?;
         let keys = crate::SoftwareEnclave::new(crate::SoftwareSeeds, store.clone());
         Ok(Enclave::from_parts(Arc::new(keys), None).with_store(Some(store)))
+    }
+
+    /// For backends that cannot mix in an application secret.
+    fn no_app_secret(&self) -> Result<()> {
+        match self.app_secret {
+            Some(_) => Err(Error::Unsupported {
+                capability: "application secret",
+            }),
+            None => Ok(()),
+        }
     }
 
     // Used by backends that keep records in the library's store.

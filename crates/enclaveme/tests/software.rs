@@ -19,6 +19,17 @@ fn detect_never_falls_back_to_software() {
 }
 
 #[test]
+fn an_app_secret_is_not_silently_ignored() {
+    let config = Config::new().store(MemoryStore::new()).app_secret(&[7; 32]);
+    assert!(matches!(
+        config.software(),
+        Err(Error::Unsupported {
+            capability: "application secret"
+        })
+    ));
+}
+
+#[test]
 fn signing_key_is_created_on_first_use_and_reused() {
     let enclave = in_memory();
     let key = enclave.signing_key("release").unwrap();

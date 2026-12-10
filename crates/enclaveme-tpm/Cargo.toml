@@ -12,6 +12,7 @@ readme = "README.md"
 
 [dependencies]
 enclaveme-core = { workspace = true, features = ["soft"] }
+hmac = "0.13.0"
 sha2 = { version = "0.11.3", default-features = false }
 tpm2-protocol = "1.2.5"
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }

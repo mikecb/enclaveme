@@ -15,6 +15,17 @@ use std::time::{Duration, Instant};
 use enclaveme_core::Error;
 use enclaveme_core::seeded::{SeedSource, Use};
 use enclaveme_tpm::{TpmSeeds, Transport};
+use tpm2_protocol::TpmWriter;
+use tpm2_protocol::basic::{TpmHandle, TpmUint16};
+use tpm2_protocol::data::{
+    Tpm2bAuth, Tpm2bData, Tpm2bDigest, Tpm2bNonce, Tpm2bSensitiveData, Tpm2bSymKey, TpmAlgId,
+    TpmRh, TpmSt, TpmaObject, TpmaSession, TpmlPcrSelection, TpmsAuthCommand, TpmsSensitiveCreate,
+    TpmsSymcipherParms, TpmtPublic, TpmtSymDef, TpmuPublicId, TpmuPublicParms, TpmuSymKeyBits,
+    TpmuSymMode,
+};
+use tpm2_protocol::frame::{
+    TpmCreatePrimaryCommand, TpmEvictControlCommand, TpmFrame, tpm_marshal_command,
+};
 
 /// A running software TPM. Its state lives in a directory, so it can be
 /// stopped and started again as the same TPM.
@@ -109,6 +120,83 @@ fn set_owner_password(socket: &Path) {
     stream.read_exact(&mut header).unwrap();
     assert_eq!(header[6..], [0, 0, 0, 0], "setting the owner password");
 }
+
+/// Sends one command authorised by the empty password and returns the
+/// handle in its response, if any.
+fn send(socket: &Path, command: &impl TpmFrame) -> u32 {
+    let mut out = [0u8; 4096];
+    let mut writer = TpmWriter::new(&mut out);
+    let password = TpmsAuthCommand {
+        session_handle: TpmHandle::new(TpmRh::Pw.value()),
+        nonce: Tpm2bNonce::default(),
+        session_attributes: TpmaSession::empty(),
+        hmac: Tpm2bAuth::default(),
+    };
+    tpm_marshal_command(command, TpmSt::Sessions, &[password], &mut writer).unwrap();
+    let len = writer.len();
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(&out[..len]).unwrap();
+    let mut response = [0u8; 4096];
+    stream.read_exact(&mut response[..10]).unwrap();
+    let size = u32::from_be_bytes(response[2..6].try_into().unwrap()) as usize;
+    stream.read_exact(&mut response[10..size]).unwrap();
+    assert_eq!(response[6..10], [0, 0, 0, 0], "TPM command failed");
+    u32::from_be_bytes(response[10..14].try_into().unwrap())
+}
+
+/// Sets up a storage root key at 0x81000001, as an operating system does
+/// when it takes ownership of the TPM. This one is an AES key; Windows uses
+/// RSA, which makes no difference to keys made under it.
+fn make_storage_root_key(socket: &Path) {
+    let mut attributes = TpmaObject::empty();
+    attributes.set_bits(
+        (TpmaObject::FIXED_TPM
+            | TpmaObject::FIXED_PARENT
+            | TpmaObject::SENSITIVE_DATA_ORIGIN
+            | TpmaObject::USER_WITH_AUTH
+            | TpmaObject::NO_DA
+            | TpmaObject::RESTRICTED
+            | TpmaObject::DECRYPT)
+            .bits(),
+    );
+    let template = TpmtPublic {
+        object_type: TpmAlgId::SymCipher,
+        name_alg: TpmAlgId::Sha256,
+        object_attributes: attributes,
+        auth_policy: Tpm2bDigest::default(),
+        parameters: TpmuPublicParms::SymCipher(TpmsSymcipherParms {
+            sym: TpmtSymDef {
+                algorithm: TpmAlgId::Aes,
+                key_bits: TpmuSymKeyBits::Aes(TpmUint16::new(128)),
+                mode: TpmuSymMode::Aes(TpmAlgId::Cfb),
+            },
+        }),
+        unique: TpmuPublicId::SymCipher(Tpm2bSymKey::default()),
+    };
+    let key = send(
+        socket,
+        &TpmCreatePrimaryCommand {
+            handles: [TpmHandle::new(TpmRh::Owner.value())],
+            in_sensitive: TpmsSensitiveCreate {
+                user_auth: Tpm2bAuth::default(),
+                data: Tpm2bSensitiveData::default(),
+            }
+            .into(),
+            in_public: template.into(),
+            outside_info: Tpm2bData::default(),
+            creation_pcr: TpmlPcrSelection::default(),
+        },
+    );
+    send(
+        socket,
+        &TpmEvictControlCommand {
+            handles: [TpmHandle::new(TpmRh::Owner.value()), TpmHandle::new(key)],
+            persistent_handle: TpmHandle::new(0x8100_0001),
+        },
+    );
+}
+
+const SECRET: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
 
 #[test]
 fn seeds_come_back_and_differ() {
@@ -224,8 +312,21 @@ fn damaged_records_are_refused() {
     let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
     let (stored, _) = seeds.create(b"key/one").unwrap();
     let mut newer = stored.to_vec();
-    newer[0] = 2;
-    for bad in [&[][..], &stored[..32], &newer] {
+    newer[0] = 3;
+    let seeds = seeds.with_app_secret(SECRET).unwrap();
+    let (stored_2, _) = seeds.create(b"key/one").unwrap();
+    let mut unknown_flag = stored_2.to_vec();
+    unknown_flag[1] |= 0x80;
+    let mut trailing = stored_2.to_vec();
+    trailing.push(0);
+    for bad in [
+        &[][..],
+        &stored[..32],
+        &newer,
+        &stored_2[..40],
+        &unknown_flag,
+        &trailing,
+    ] {
         assert!(matches!(
             seeds.recover(b"key/one", bad, Use::Seal),
             Err(Error::Store(_))
@@ -241,6 +342,119 @@ fn an_owner_password_is_reported() {
     set_owner_password(&swtpm.socket());
     assert!(matches!(
         TpmSeeds::socket(swtpm.socket()),
+        Err(Error::AuthRequired)
+    ));
+}
+
+// swtpm serves one connection at a time, so each connection below is closed
+// before the next is opened.
+
+#[test]
+fn an_app_secret_is_needed_for_its_keys() {
+    let Some(swtpm) = Swtpm::start() else {
+        return;
+    };
+    let open = |secret: Option<&[u8]>| {
+        let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
+        match secret {
+            Some(secret) => seeds.with_app_secret(secret).unwrap(),
+            None => seeds,
+        }
+    };
+    let (old, old_seed) = open(None).create(b"key/one").unwrap();
+
+    let seeds = open(Some(SECRET));
+    let (stored, seed) = seeds.create(b"key/one").unwrap();
+    assert_eq!(stored[..2], [2, 1]);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
+    // Keys made before the secret was given keep working.
+    assert_eq!(
+        seeds.recover(b"key/one", &old, Use::Seal).unwrap(),
+        old_seed
+    );
+    // The seed differs from one made without a secret, even with the same
+    // nonce.
+    let mut as_old = vec![1];
+    as_old.extend_from_slice(&stored[2..34]);
+    assert_ne!(seeds.recover(b"key/one", &as_old, Use::Seal).unwrap(), seed);
+    drop(seeds);
+
+    // The record and the TPM are not enough without the right secret.
+    assert!(matches!(
+        open(None).recover(b"key/one", &stored, Use::Seal),
+        Err(Error::AuthRequired)
+    ));
+    let mut other = *SECRET;
+    other[0] ^= 1;
+    assert!(matches!(
+        open(Some(&other)).recover(b"key/one", &stored, Use::Seal),
+        Err(Error::AuthRequired)
+    ));
+
+    assert!(matches!(
+        open(None).with_app_secret(&SECRET[..31]),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn an_owner_password_falls_back_to_the_storage_root_key() {
+    let Some(mut swtpm) = Swtpm::start() else {
+        return;
+    };
+    let (old, _) = TpmSeeds::socket(swtpm.socket())
+        .unwrap()
+        .create(b"key/one")
+        .unwrap();
+    make_storage_root_key(&swtpm.socket());
+    set_owner_password(&swtpm.socket());
+
+    let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
+    let (stored, seed) = seeds.create(b"key/one").unwrap();
+    assert_eq!(stored[..2], [2, 2]);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
+    assert_ne!(seeds.recover(b"key/two", &stored, Use::Seal).unwrap(), seed);
+    let (_, seed_again) = seeds.create(b"key/one").unwrap();
+    assert_ne!(seed_again, seed);
+
+    // Keys made under the derived primary key need the owner password.
+    assert!(matches!(
+        seeds.recover(b"key/one", &old, Use::Seal),
+        Err(Error::AuthRequired)
+    ));
+
+    // A wrapped key that was changed is refused by the TPM, and one cut
+    // short is refused before it gets there.
+    let mut tampered = stored.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(seeds.recover(b"key/one", &tampered, Use::Seal).is_err());
+    assert!(matches!(
+        seeds.recover(b"key/one", &stored[..stored.len() - 1], Use::Seal),
+        Err(Error::Store(_))
+    ));
+
+    // Loading wrapped keys leaves no slots taken.
+    for _ in 0..8 {
+        assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
+    }
+
+    // The record is all that is needed after the TPM restarts.
+    drop(seeds);
+    swtpm.restart();
+    let seeds = TpmSeeds::socket(swtpm.socket()).unwrap();
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
+
+    // With an application secret as well.
+    let seeds = seeds.with_app_secret(SECRET).unwrap();
+    let (stored, seed) = seeds.create(b"key/one").unwrap();
+    assert_eq!(stored[..2], [2, 3]);
+    assert_eq!(seeds.recover(b"key/one", &stored, Use::Seal).unwrap(), seed);
+    drop(seeds);
+    assert!(matches!(
+        TpmSeeds::socket(swtpm.socket())
+            .unwrap()
+            .recover(b"key/one", &stored, Use::Seal),
         Err(Error::AuthRequired)
     ));
 }
