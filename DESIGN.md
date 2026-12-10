@@ -1199,7 +1199,9 @@ party's refusal cannot be overridden by any other machine.
 
 The cost is in the "Output" row, and it is real. A quorum signature is not
 one signature that a stock verifier accepts, and it is *t* times as large.
-Where one standard signature is required, 7.6 gives a narrower answer.
+Decision: **that cost is accepted.** A bundle of signatures and an
+envelope format of our own are what applications get. Where one standard
+signature is required, 7.6 gives a narrower answer, built last.
 
 ### 7.3 Parties
 
@@ -1439,10 +1441,6 @@ design has gone wrong again.
 
 ### 7.12 Open
 
-- Is a bundle of signatures, and an envelope format of our own, acceptable
-  to the applications in mind, or is one standard signature a hard
-  requirement? If it is, the gate moves first and everything rests on
-  attestation again.
 - Does any near-term use need rollback-proof state? If so it is designed
   as its own piece.
 - Should an existing envelope format carry the per-party wrapping (HPKE
@@ -1804,6 +1802,7 @@ enclave SDK.
 | 88 | Signing as a person | A signature is ML-DSA by the passkey-derived key plus the security key's ES256 assertion with UP and UV over the same statement; the security key vouches for the ML-DSA key at registration; a checker trusts a signer only through its `packed` attestation chaining to roots it gives, or by explicitly taking unattested keys. Not tied to MPC; a context string says what is signed. The person's part is classical (5.10) |
 | 89 | TPM application secret and owner password | A high-entropy (32+ byte) application secret keys the TPM's input, with a check value in the record; with an owner password, keys are wrapped under the storage root key at `0x81000001` and kept in their records (8.1) |
 | 90 | The virtual enclave is withdrawn | `enclaveme-mpc` and decisions 17 to 19, 26 to 28, 44, 45, 53 to 61, 63, 64, 66 to 83 and 85 are withdrawn and removed from this table: a combiner that reassembled every key carried all of their trust. Quorum keys replace them: independent keys combined by the verifier (signatures) or the sender (encryption), with no dealer, no combiner and no protocol of our own between parties (section 7) |
+| 91 | What a quorum produces | A bundle of *t* independent signatures, and an envelope format of our own. One standard signature is not a requirement; the gate that gives one is built last (7.2, 7.6) |
 
 ## 15. Open questions
 
