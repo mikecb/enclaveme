@@ -453,6 +453,7 @@ name = "enclaveme-tpm"
 version = "0.1.0-dev"
 dependencies = [
  "enclaveme-core",
+ "hmac",
  "sha2",
  "tempfile",
  "tpm2-protocol",

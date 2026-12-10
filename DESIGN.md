@@ -2443,21 +2443,50 @@ everything:
   key's seed. TPM-derived keys therefore protect against the disk being
   copied or stolen, and tie keys to this machine. They do **not** separate
   one local process from another: that separation is only the file
-  permissions on the key store. Crate documentation says the same.
-- **An application secret (planned option).** An application that holds a
-  secret from elsewhere (typed by a user, or handed to it by its service
-  manager) can have it mixed into every derivation, so the record and the
-  TPM together are no longer enough. It has to be high-entropy: an
+  permissions on the key store, unless the application supplies a secret
+  (below). Crate documentation says the same.
+- **An application secret (decision).** An application that holds a
+  secret from elsewhere (handed to it by its service manager, such as a
+  systemd credential, or typed by a user) passes it to
+  `TpmSeeds::with_app_secret` or `Config::app_secret`. The TPM's input then
+  becomes `HMAC-SHA-512(secret, label ‖ nonce ‖ context)` in place of the
+  plain hash, so the record and the TPM together are no longer enough. The
+  record carries a flag and a 16-byte check value,
+  `HMAC-SHA-512(secret, check-label ‖ nonce)` truncated, so that a missing
+  or wrong secret is `AuthRequired` rather than a wrong key. Keys created
+  without a secret keep working when one is given. It has to be
+  high-entropy, at least 32 bytes, because nothing limits guesses: an
   authorisation value on the HMAC key itself would not help, because a
   primary key can be re-created from its template by anyone without it. A
   short PIN that the TPM defends by locking out guesses needs a stored TPM
-  object in place of the derived primary key, and is a later option.
-- **When the owner hierarchy has a password.** A machine that Windows has
-  provisioned usually has one, and the derived primary key cannot then be
-  created; today that is reported as `AuthRequired`. Planned fallback: an
-  HMAC key created under the storage root key the operating system has
-  already set up, with its wrapped blob (symmetric wrapping) kept in the
-  key store. To be confirmed on real machines.
+  object in place of the derived primary key, and is a later option. The
+  other backends do not take a secret yet, and `Config` refuses one
+  (`Unsupported`) rather than dropping it silently.
+- **When the owner hierarchy has a password (decision).** A machine that
+  Windows (BitLocker) or an administrator has provisioned usually has one,
+  and the derived primary key cannot then be created. The backend then
+  checks for a storage root key at the TCG-reserved handle `0x81000001`
+  (where Windows and `systemd-cryptenroll` put theirs): a restricted
+  decryption key. If there is one, each new key gets its own HMAC-SHA-256
+  key, made by the TPM under the storage root key with the same attributes
+  as the primary (fixed to the TPM, no dictionary-attack counting, empty
+  password). The wrapped key (its public area and its private area,
+  encrypted by the TPM with the parent's symmetric key) goes in the key
+  record, and is loaded, used and flushed at each use. If there is no
+  storage root key, opening fails with `AuthRequired` as before. Keys made
+  either way keep working while the other is in use, as far as the TPM
+  allows: records from the primary key need an owner hierarchy without a
+  password, and wrapped keys need the same storage root key, so they are
+  lost if it is replaced. Asking for the owner password instead is not
+  supported: it would mean holding a machine-wide administrator secret.
+  Tested against `swtpm` with an AES storage root key; to be confirmed on
+  real Windows-provisioned machines, whose storage root key is RSA-2048
+  (the wrapping is symmetric either way).
+- **Key records.** Version 1 is `01 ‖ nonce`, for a key from the primary
+  key with no secret, as before. Version 2 is
+  `02 ‖ flags ‖ nonce ‖ [check] ‖ [wrapped key]`, where the flags say
+  whether there is an application secret and whether there is a wrapped
+  key. Unknown flags are refused.
 - **Policy gating is hash-based.** PCR policy (boot state), auth values and
   dictionary-attack lockout do not depend on elliptic curves and keep working
   after a break. These can gate the HMAC key. Not built yet.
@@ -2478,9 +2507,9 @@ everything:
   hardware ships, this is the exception.
 
 *Implemented:* Linux (`/dev/tpmrm0`), tested against the `swtpm` software
-TPM. *Not yet:* Windows (TBS), an owner hierarchy with a password (reported
-as `AuthRequired`), an application secret, encrypted sessions, PCR policy,
-native PQC.
+TPM; an application secret; the storage-root-key fallback when the owner
+hierarchy has a password. *Not yet:* Windows (TBS), a TPM-defended PIN,
+encrypted sessions, PCR policy, native PQC.
 
 TPM quotes and EK/AK certificates are classical signatures and are forgeable
 after a break, like all other attestation (10.1).
@@ -2781,7 +2810,7 @@ PQ Threshold mode.
 | 48 | Identity protocols | Blind signatures, OPRFs and credentials are out of scope for now |
 | 49 | Keys inside a confidential VM | Held in VM memory; a vTPM run by the host is not used for them. Not stored where the VM has no key to derive them from; for SEV-SNP see 84 (5.5) |
 | 50 | Azure vTPM | Runs inside the VM's protected memory and is vouched for by the hardware report, so it may be used, unlike a host-run vTPM (4, 5.5) |
-| 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access. Stated plainly. An application secret mixed into the derivation is a planned option (8.1) |
+| 51 | What TPM-derived keys protect | Disk theft and copying, and binding to the machine; not one local process from another with TPM access, unless an application secret is mixed in. Stated plainly (8.1) |
 | 52 | Checking without the data | `matches_digests` is first-class beside `matches`; salted commitments for guessable inputs are the application's; the nonce is for freshness only (5.9) |
 | 53 | Verifiable secret sharing | Shamir over a prime field with hash commitments and one hashed challenge; everyone accepts or the dealing is redone; a version on every dealing and share, with reshare as the way to another scheme; nothing curve-based is published about a secret. Feldman and Pedersen are not used (7.8) |
 | 54 | Party channel | TLS 1.3 through `rustls`, with every choice fixed: X25519 + ML-KEM-768, ML-DSA-87 identity keys as raw public keys, AES-256-GCM. Not a protocol of our own. Accepted costs: a C dependency (`aws-lc-rs`) in `enclaveme-mpc`, and a key exchange one category below the default until the library offers P-384 + ML-KEM-1024 (7.5) |
@@ -2819,7 +2848,8 @@ PQ Threshold mode.
 | 86 | Approver keys from passkeys | An approver's ML-DSA key may be derived (HKDF-SHA-512) from a passkey's PRF output, asked with user verification for a fixed input; the `hmac-secret` salt matches what browsers send. Members are unchanged. Passkeys' own ECDSA/Ed25519 signatures are not accepted as approvals (7.14; specification 13.9) |
 | 87 | Security keys over USB | Our own CTAP2 client (`enclaveme-fido`): CTAPHID over Linux hidraw, canonical CBOR, PIN/UV auth protocols one and two, makeCredential and getAssertion with `hmac-secret`, always with a PIN token and the UV flag required. Non-resident credentials, kept in a non-secret file by the `enclaveme-passkey` program. No MPL or C dependencies (7.14) |
 | 88 | Signing as a person | A signature is ML-DSA by the passkey-derived key plus the security key's ES256 assertion with UP and UV over the same statement; the security key vouches for the ML-DSA key at registration; a checker trusts a signer only through its `packed` attestation chaining to roots it gives, or by explicitly taking unattested keys. Not tied to MPC; a context string says what is signed. The person's part is classical (5.10) |
-| 89 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message. Optionally the key is made in an enclave and the mandate carries its attestation, which a checker may require with an `enclaveme-verify` policy; the claims are then the measured code's, otherwise the key holder's. Agent and person signatures have distinct labels and layouts (5.11) |
+| 89 | TPM application secret and owner password | A high-entropy (32+ byte) application secret keys the TPM's input, with a check value in the record; with an owner password, keys are wrapped under the storage root key at `0x81000001` and kept in their records (8.1) |
+| 90 | Signing as an agent | An agent signs with its own software ML-DSA key under a mandate a person signs as in 88 (UV), which limits models, prompt digests, contexts and time. Each signature claims a model name and the prompt's SHA-512 alongside the message. Optionally the key is made in an enclave and the mandate carries its attestation, which a checker may require with an `enclaveme-verify` policy; the claims are then the measured code's, otherwise the key holder's. Agent and person signatures have distinct labels and layouts (5.11) |
 
 ## 15. Open questions
 
