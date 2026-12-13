@@ -214,7 +214,7 @@ const KNOWN: [(&str, &str); 4] = [
 /// and a 4-byte length, ended by an all-zero entry.
 pub fn certificate_table(table: &[u8]) -> Vec<TableEntry> {
     let mut entries = Vec::new();
-    for entry in table.chunks_exact(24) {
+    for entry in table.as_chunks::<24>().0 {
         let guid: [u8; 16] = entry[..16].try_into().unwrap();
         if guid.iter().all(|&byte| byte == 0) {
             break;
