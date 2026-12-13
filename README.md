@@ -34,6 +34,7 @@ meant to make possible and [DESIGN.md](DESIGN.md) for the whole plan.
 | Signing as an agent: an AI agent's own ML-DSA signature under a person's mandate, saying which model and prompt it ran with, optionally from a key held in an attested enclave (`enclaveme-fido`, `enclaveme-passkey agent-sign` / `agent-verify`) | working; [specified](crates/enclaveme-fido/SPEC.md); model and prompt are claims, the measured code's where an enclave is required, otherwise the key holder's; the enclave path is tested without hardware evidence only; no revocation |
 | SEV-SNP / TDX guests: evidence | written, not yet run on real hardware |
 | SEV-SNP derived keys: keys in an SEV-SNP VM kept across restarts, bound to the chip and the VM's measurement | written, not yet run on real hardware |
+| Hardware test harness (`hwcheck`, [crates/enclaveme-hwcheck](crates/enclaveme-hwcheck/README.md)): the TPM and SEV-SNP checks of issues 38 and 39, with a workflow that runs the SEV-SNP ones on a Google Cloud Confidential VM | working against a software TPM; not yet run on real hardware |
 | Azure confidential VMs, Nitro Enclaves, TPM 2.0 on Windows | not started |
 | Quorum keys: signatures that need several independent keys, and encryption that several independent parties must open ([DESIGN.md](DESIGN.md), section 7) | designed only; left for the far future. It replaces the "virtual enclave" (`enclaveme-mpc`), which was removed |
 | Everything after v0.1 | not started |

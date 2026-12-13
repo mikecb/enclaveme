@@ -1760,6 +1760,9 @@ Crate names reserved on crates.io (as `0.0.0` placeholders):
 3. **Hardware tests** — everything built so far, run on a real TPM, in real
    SEV-SNP VMs and with real security keys (issues 37 to 41). Nothing new
    is built on attestation until these pass.
+   *Done so far:* the harness, `hwcheck` (`crates/enclaveme-hwcheck`), and
+   a workflow that runs the SEV-SNP checks on a Google Cloud Confidential
+   VM once credentials are set up. Not yet run on real hardware.
 4. **v0.2** — `enclaveme-apple` (macOS and iOS), `enclaveme-win` key side;
    Azure TDX; `enclaveme-nvidia` evidence collection and ready-state.
 5. **v0.3 (mobile)** — `enclaveme-android`, `enclaveme-ffi` Swift and Kotlin

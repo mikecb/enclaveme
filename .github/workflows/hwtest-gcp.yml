@@ -1,0 +1,74 @@
+# The SEV-SNP checks of issue #39, on a Google Cloud Confidential VM.
+#
+# Run by hand only (Actions > Hardware tests on Google Cloud > Run
+# workflow), from main. It does nothing until the repository variables
+# GCP_PROJECT, GCP_WIF_PROVIDER and GCP_SA_EMAIL are set: see "Running on
+# Google Cloud" in crates/enclaveme-hwcheck/README.md. No key is stored
+# anywhere; GitHub signs in to Google Cloud with Workload Identity
+# Federation.
+name: Hardware tests on Google Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      zone:
+        description: A zone with SEV-SNP N2D machines
+        default: us-central1-a
+      machine_type:
+        description: An N2D machine type
+        default: n2d-standard-4
+      keep_vm:
+        description: Leave the VM running afterwards, to look at it
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # to sign in to Google Cloud
+
+concurrency:
+  group: hwtest-gcp
+  cancel-in-progress: false
+
+jobs:
+  sev-snp:
+    if: vars.GCP_PROJECT != '' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_SA_EMAIL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+      GCP_ZONE: ${{ inputs.zone }}
+      MACHINE_TYPE: ${{ inputs.machine_type }}
+      KEEP_VM: ${{ inputs.keep_vm && '1' || '' }}
+      VM_NAME: hwcheck-${{ github.run_id }}-${{ github.run_attempt }}
+      COMMIT: ${{ github.sha }}
+      REPO: ${{ github.server_url }}/${{ github.repository }}
+      HWCHECK: target/release/hwcheck
+      OUT: hwcheck-gcp
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      # The verifier's own copy, built from the same commit the VM builds.
+      - run: cargo build --release --locked -p enclaveme-hwcheck
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: ci/hwtest/gcp-run.sh
+      - if: always()
+        run: |
+          if [ -f "$OUT/summary.txt" ]; then
+            { echo '```'; cat "$OUT/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # The raw evidence, for checking by hand and for turning genuine
+      # reports into test fixtures.
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwcheck-gcp-${{ github.run_id }}
+          path: hwcheck-gcp
+          if-no-files-found: ignore
+      # The script deletes the VM itself; this is for a cancelled run.
+      - if: cancelled() && inputs.keep_vm != true
+        run: gcloud --quiet --project "$GCP_PROJECT" compute instances delete "$VM_NAME" --zone "$GCP_ZONE" || true

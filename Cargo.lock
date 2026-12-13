@@ -371,6 +371,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "enclaveme-hwcheck"
+version = "0.1.0-dev"
+dependencies = [
+ "enclaveme",
+ "enclaveme-core",
+ "enclaveme-cvm",
+ "enclaveme-tpm",
+ "enclaveme-verify",
+ "ml-dsa",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "enclaveme-nitro"
 version = "0.1.0-dev"
 
