@@ -46,15 +46,17 @@ jobs:
       HWCHECK: target/release/hwcheck
       OUT: hwcheck-gcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       # The verifier's own copy, built from the same commit the VM builds.
       - run: cargo build --release --locked -p enclaveme-hwcheck
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_SA_EMAIL }}
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
       - run: ci/hwtest/gcp-run.sh
       - if: always()
         run: |
@@ -64,7 +66,7 @@ jobs:
       # The raw evidence, for checking by hand and for turning genuine
       # reports into test fixtures.
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hwcheck-gcp-${{ github.run_id }}
           path: hwcheck-gcp

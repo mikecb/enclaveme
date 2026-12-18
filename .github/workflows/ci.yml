@@ -21,7 +21,9 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: ci/check-readmes.sh
       - run: cargo fmt --all --check
@@ -40,7 +42,9 @@ jobs:
             toolchain: "1.95" # the minimum supported Rust version
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
       - run: rustup default ${{ matrix.toolchain }}
       # The TPM tests run against a software TPM, and must not be skipped here.
