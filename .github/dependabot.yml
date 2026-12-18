@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # New versions arrive as pull requests, so they pass CI before they are used.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
