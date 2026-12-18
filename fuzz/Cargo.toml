@@ -1,0 +1,45 @@
+[package]
+name = "enclaveme-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+enclaveme-core = { path = "../crates/enclaveme-core" }
+enclaveme-verify = { path = "../crates/enclaveme-verify" }
+enclaveme-fido = { path = "../crates/enclaveme-fido" }
+
+# Not a member of the main workspace: `cargo fuzz` needs a nightly compiler.
+[workspace]
+
+[[bin]]
+name = "evidence"
+path = "fuzz_targets/evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "person"
+path = "fuzz_targets/person.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent"
+path = "fuzz_targets/agent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
