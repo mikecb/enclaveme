@@ -56,3 +56,21 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       - run: cargo test --workspace --locked
       - run: cargo build -p enclaveme-core --no-default-features --locked
+
+  passed:
+    # The one check for branch protection to require. It passes only when every
+    # other job in this workflow has, so a new job needs adding to `needs` here
+    # and nothing changing in the repository's settings.
+    name: CI passed
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
