@@ -74,6 +74,27 @@ cargo test --workspace --all-features
 The TPM tests run against [`swtpm`](https://github.com/stefanberger/swtpm)
 and are skipped if it is not installed (`apt-get install swtpm`).
 
+## Releases
+
+EnclaveMe is a library, so a release is its source: one archive of the
+tagged commit, with signed build provenance. To check that an archive was
+produced in this repository, by the release workflow, from that tag:
+
+```sh
+gh attestation verify enclaveme-0.1.0.tar.gz \
+  --repo mikecb/enclaveme \
+  --signer-workflow mikecb/enclaveme/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0
+```
+
+To release, set the workspace `version` in `Cargo.toml` in a pull request,
+then tag the merged commit `v<version>`. The Release workflow publishes only
+if the tag matches that version and is on main, CI and the fuzz targets pass
+on it, the archive builds on its own, and its provenance verifies. A version
+with a hyphen, such as `0.1.0-rc.1`, is published as a pre-release.
+
+A release does not change the notice at the top of this file.
+
 ## Licence
 
 Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
