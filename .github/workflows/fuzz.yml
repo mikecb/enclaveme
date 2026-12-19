@@ -6,6 +6,8 @@ on:
     # Weekly, for a longer search than a pull request gets.
     - cron: "0 7 * * 1"
   workflow_dispatch:
+  # The release workflow runs this on the tagged commit.
+  workflow_call:
 
 permissions:
   contents: read
